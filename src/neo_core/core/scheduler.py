@@ -152,7 +152,7 @@ class NeoScheduler:
         if self._ha is not None and lights_cfg.get("enabled", True):
             try:
                 await self._ha.trigger_wake_routine(
-                    light_target=lights_cfg.get("target", "salon"),
+                    light_target=lights_cfg.get("target", "living_room"),
                     brightness_pct=int(lights_cfg.get("brightness_pct", 40)),
                     media_player_entity=(
                         music_cfg.get("media_player", "") if music_cfg.get("enabled") else ""
@@ -180,7 +180,7 @@ class NeoScheduler:
         """Compile night events, weather advice, and today's agenda into a natural briefing."""
         current = (now or datetime.now(self._tz)).astimezone(self._tz)
         events = await self._store.get_queued_events(limit=30)
-        agenda = await self._store.list_agenda_items(status="pendiente", limit=15)
+        agenda = await self._store.list_agenda_items(status="pending", limit=15)
         try:
             weather: dict[str, Any] = await fetch_weather(self._settings)
         except Exception as exc:
@@ -190,10 +190,10 @@ class NeoScheduler:
             await self._store.mark_events_delivered([int(e["id"]) for e in events], current)
 
         raw_payload = {
-            "fecha": current.strftime("%Y-%m-%d %H:%M (%A)"),
-            "eventos_madrugada": events,
-            "clima": weather,
-            "agenda_pendiente": agenda,
+            "date": current.strftime("%Y-%m-%d %H:%M (%A)"),
+            "night_events": events,
+            "weather": weather,
+            "pending_agenda": agenda,
         }
 
         if self._settings.llm_configured:
@@ -203,11 +203,11 @@ class NeoScheduler:
                         ChatMessage(
                             role="user",
                             text=(
-                                "Redacta el parte matinal para despertar a Nelson con estilo "
-                                "JARVIS (natural, claro, breve y útil). Incluye: qué pasó durante "
-                                "la madrugada si hubo eventos, el clima con recomendaciones "
-                                "prácticas para salir hoy, y sus compromisos pendientes.\n\n"
-                                f"DATOS REALES:\n{json.dumps(raw_payload, ensure_ascii=False)}"
+                                f"Compose the wake-up morning briefing in natural, calm "
+                                f"{self._settings.user_language} with JARVIS tone. Summarize "
+                                "any overnight events, current weather with practical clothing or "
+                                "umbrella advice, and pending agenda items.\n\n"
+                                f"VERIFIED DATA:\n{json.dumps(raw_payload, ensure_ascii=False)}"
                             ),
                         )
                     ],
@@ -224,11 +224,11 @@ class NeoScheduler:
 
 
 def _format_fallback_briefing(user_title: str, data: dict[str, Any]) -> str:
-    events = data["eventos_madrugada"]
-    weather = data["clima"]
-    agenda = data["agenda_pendiente"]
+    events = data["night_events"]
+    weather = data["weather"]
+    agenda = data["pending_agenda"]
 
-    lines = [f"Buenos días, {user_title}. Resumen de {data['fecha']}:"]
+    lines = [f"Buenos días, {user_title}. Resumen de {data['date']}:"]
     if events:
         lines.append("\nEventos de madrugada:")
         lines.extend(f"- [{e['severity']}] {e['source']}: {e['title']}" for e in events)

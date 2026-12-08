@@ -178,7 +178,7 @@ class LLMRouter:
         endpoint = self.resolve_endpoint(tier=tier, private_mode=private_mode)
         if endpoint.tier != ModelTier.LOCAL and not self._settings.llm_configured:
             raise RuntimeError(
-                "La API key del modelo no está configurada. Define NEO_LLM_API_KEY en .env."
+                "LLM API key is not configured. Set NEO_LLM_API_KEY in your .env file."
             )
 
         if endpoint.provider == "anthropic":

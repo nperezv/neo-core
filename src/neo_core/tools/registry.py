@@ -48,8 +48,8 @@ class ToolRegistry:
             ToolDefinition(
                 name="control_lights",
                 description=(
-                    "Enciende, apaga o ajusta brillo/color de luces en Home Assistant y verifica "
-                    "el estado físico real en la misma llamada. Objetivos válidos: "
+                    "Turn on, turn off, or adjust brightness/color of Home Assistant lights "
+                    "and atomically verify physical state in the same call. Valid targets: "
                     + ", ".join(target_keys)
                 ),
                 input_schema={
@@ -61,7 +61,7 @@ class ToolRegistry:
                         "color": {
                             "type": "string",
                             "description": (
-                                "calida (2700K), neutra (4000K), fria (6000K) o blue, red, "
+                                "warm (2700K), neutral (4000K), cool (6000K), or blue, red, "
                                 "green, white, purple, pink, yellow, orange"
                             ),
                         },
@@ -71,15 +71,15 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="get_lights_status",
-                description="Consulta el estado real de las seis luces configuradas de la casa.",
+                description="Fetch the live state of all six configured smart lights.",
                 input_schema={"type": "object", "properties": {}},
             ),
             ToolDefinition(
                 name="party_control",
                 description=(
-                    "Controla o consulta el modo global Party (Off, Disco Sync, Rainbow Wave, "
-                    "Breath, Neon Party, Color Chase, Chill Sunset, Tapo Party, Tapo Relax, "
-                    "Navidad), velocidad (0.5-10s), intensidad (10-100 paso 5) o temporizador."
+                    "Control or inspect the global Party Controller mode (Off, Disco Sync, "
+                    "Rainbow Wave, Breath, Neon Party, Color Chase, Chill Sunset, Tapo Party, "
+                    "Tapo Relax, Navidad), speed (0.5-10s), brightness (10-100 step 5), or timer."
                 ),
                 input_schema={
                     "type": "object",
@@ -95,7 +95,7 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="get_ha_entity",
-                description="Consulta el estado bruto de cualquier entidad en Home Assistant.",
+                description="Inspect the raw state JSON of any Home Assistant entity.",
                 input_schema={
                     "type": "object",
                     "properties": {"entity_id": {"type": "string"}},
@@ -105,24 +105,22 @@ class ToolRegistry:
             ToolDefinition(
                 name="get_weather",
                 description=(
-                    "Obtiene clima actual y previsión de 3 días en Madrid (Open-Meteo) "
-                    "con recomendaciones prácticas."
+                    "Fetch current weather and 3-day forecast for the configured city "
+                    "(Open-Meteo) with practical clothing/rain advice."
                 ),
                 input_schema={"type": "object", "properties": {}},
             ),
             ToolDefinition(
                 name="create_agenda_item",
-                description="Crea una tarea (fecha opcional), evento o recordatorio en PostgreSQL.",
+                description="Create a task (optional date), event, or reminder in PostgreSQL.",
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "kind": {"type": "string", "enum": ["tarea", "evento", "recordatorio"]},
+                        "kind": {"type": "string", "enum": ["task", "event", "reminder"]},
                         "title": {"type": "string"},
                         "due_at_iso": {
                             "type": "string",
-                            "description": (
-                                "Fecha/hora ISO 8601 (obligatoria para evento/recordatorio)."
-                            ),
+                            "description": "ISO 8601 timestamp (required for event/reminder).",
                         },
                         "details": {"type": "string"},
                         "project_slug": {"type": "string"},
@@ -132,13 +130,13 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="list_agenda_items",
-                description="Lista elementos de agenda (pendiente, completado, cancelado o todas).",
+                description="List agenda items filtered by status.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "status": {
                             "type": "string",
-                            "enum": ["pendiente", "completado", "cancelado", "notificado", "todas"],
+                            "enum": ["pending", "completed", "cancelled", "notified", "all"],
                         },
                         "limit": {"type": "integer", "minimum": 1, "maximum": 50},
                     },
@@ -146,14 +144,12 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="close_agenda_item",
-                description=(
-                    "Marca una tarea/evento/recordatorio pendiente como completado o cancelado."
-                ),
+                description="Mark a pending task, event, or reminder as completed or cancelled.",
                 input_schema={
                     "type": "object",
                     "properties": {
                         "item_id": {"type": "integer"},
-                        "status": {"type": "string", "enum": ["completado", "cancelado"]},
+                        "status": {"type": "string", "enum": ["completed", "cancelled"]},
                     },
                     "required": ["item_id", "status"],
                 },
@@ -161,19 +157,19 @@ class ToolRegistry:
             ToolDefinition(
                 name="schedule_wake_up",
                 description=(
-                    "Programa un despertador conversacional (recurrente por días de semana "
-                    "1=Lunes..7=Domingo o fecha puntual), con opciones de luces, música y briefing."
+                    "Schedule a conversational wake-up alarm (recurring by weekday "
+                    "1=Monday..7=Sunday or one-shot date) with lights, music, and briefing flags."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "wake_time_hhmm": {"type": "string", "description": "Hora HH:MM"},
+                        "wake_time_hhmm": {"type": "string", "description": "Time in HH:MM"},
                         "label": {"type": "string"},
                         "days_of_week": {
                             "type": "array",
                             "items": {"type": "integer", "minimum": 1, "maximum": 7},
                         },
-                        "one_shot_date": {"type": "string", "description": "YYYY-MM-DD opcional"},
+                        "one_shot_date": {"type": "string", "description": "Optional YYYY-MM-DD"},
                         "lights_enabled": {"type": "boolean"},
                         "light_target": {"type": "string"},
                         "brightness_pct": {"type": "integer"},
@@ -187,14 +183,14 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="list_wake_schedules",
-                description="Lista las alarmas/rutinas de despertador configuradas.",
+                description="List all configured wake-up alarm schedules.",
                 input_schema={"type": "object", "properties": {}},
             ),
             ToolDefinition(
                 name="log_night_event",
                 description=(
-                    "Registra un evento en la cola de eventos respetando Quiet Hours para "
-                    "incluirlo en el próximo resumen matinal."
+                    "Enqueue an operational or home event respecting Quiet Hours so it appears "
+                    "in the next morning briefing."
                 ),
                 input_schema={
                     "type": "object",
@@ -213,16 +209,14 @@ class ToolRegistry:
             ToolDefinition(
                 name="get_morning_digest",
                 description=(
-                    "Compila el briefing matinal actual: eventos nocturnos acumulados, "
-                    "clima de Madrid con recomendaciones y agenda pendiente."
+                    "Compile the current morning digest: overnight queued events, weather "
+                    "forecast with practical tips, and pending agenda items."
                 ),
                 input_schema={"type": "object", "properties": {}},
             ),
             ToolDefinition(
                 name="open_project",
-                description=(
-                    "Crea o actualiza un expediente de proyecto vivo («Index as: Mark II»)."
-                ),
+                description='Create or update a living project record ("Index as: Mark II").',
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -237,12 +231,12 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="list_projects",
-                description="Lista proyectos vivos registrados.",
+                description="List active living projects.",
                 input_schema={"type": "object", "properties": {}},
             ),
             ToolDefinition(
                 name="save_memory",
-                description="Guarda un hecho, preferencia, decisión técnica o nota duradera.",
+                description="Store a durable fact, user preference, technical decision, or note.",
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -259,9 +253,7 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="search_memories",
-                description=(
-                    "Busca recuerdos, notas y decisiones previas usando búsqueda Full-Text."
-                ),
+                description="Search stored memories and decisions using full-text search.",
                 input_schema={
                     "type": "object",
                     "properties": {
@@ -273,8 +265,8 @@ class ToolRegistry:
             ToolDefinition(
                 name="create_draft",
                 description=(
-                    "Guarda un borrador de correo, mensaje o playbook AWX en estado pending_review "
-                    "para que el usuario lo revise antes de enviarse o ejecutarse."
+                    "Save an email, message, or AWX playbook draft in pending_review status "
+                    "for mandatory user inspection before sending or running."
                 ),
                 input_schema={
                     "type": "object",
@@ -292,7 +284,7 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="list_drafts",
-                description="Lista borradores pendientes de revisión o historial de borradores.",
+                description="List drafts filtered by review status.",
                 input_schema={
                     "type": "object",
                     "properties": {"status": {"type": "string"}},
@@ -301,7 +293,7 @@ class ToolRegistry:
             ToolDefinition(
                 name="set_protocol",
                 description=(
-                    "Cambia el protocolo operativo activo (standard, deep_work, away_guard, "
+                    "Switch the active operational protocol (standard, deep_work, away_guard, "
                     "sleep_mode, incident_room, private_server, clean_slate)."
                 ),
                 input_schema={
@@ -349,7 +341,7 @@ class ToolRegistry:
 
     def _require_ha(self) -> HomeAssistantClient:
         if self._ha is None:
-            raise RuntimeError("Home Assistant no está configurado (falta NEO_HA_TOKEN en .env).")
+            raise RuntimeError("Home Assistant is not configured (missing NEO_HA_TOKEN in .env).")
         return self._ha
 
     async def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -389,8 +381,8 @@ class ToolRegistry:
         if name == "create_agenda_item":
             kind = args["kind"]
             due_raw = args.get("due_at_iso")
-            if kind in {"evento", "recordatorio"} and not due_raw:
-                raise ValueError(f"Un {kind} requiere fecha y hora (due_at_iso).")
+            if kind in {"event", "reminder"} and not due_raw:
+                raise ValueError(f"An item of kind {kind!r} requires a due_at_iso timestamp.")
             due_dt = _parse_iso_dt(due_raw, self._tz) if due_raw else None
             row = await self._store.create_agenda_item(
                 kind=kind,
@@ -403,7 +395,7 @@ class ToolRegistry:
 
         if name == "list_agenda_items":
             items = await self._store.list_agenda_items(
-                status=args.get("status", "pendiente"),
+                status=args.get("status", "pending"),
                 limit=int(args.get("limit", 20)),
             )
             return {"ok": True, "items": items}
@@ -411,7 +403,7 @@ class ToolRegistry:
         if name == "close_agenda_item":
             row = await self._store.close_agenda_item(int(args["item_id"]), args["status"])
             if not row:
-                return {"ok": False, "error": "Elemento no encontrado o ya cerrado."}
+                return {"ok": False, "error": "Agenda item not found or already closed."}
             return {"ok": True, "item": row}
 
         if name == "schedule_wake_up":
@@ -425,7 +417,7 @@ class ToolRegistry:
                 "lights": {
                     "enabled": args.get("lights_enabled", True),
                     "mode": "gradual",
-                    "target": args.get("light_target", "salon"),
+                    "target": args.get("light_target", "living_room"),
                     "brightness_pct": args.get("brightness_pct", 40),
                 },
                 "music": {
@@ -439,7 +431,7 @@ class ToolRegistry:
             }
             sched = await self._store.create_wake_schedule(
                 time(hour=hh, minute=mm),
-                label=args.get("label", "Despertador principal"),
+                label=args.get("label", "Primary Wake-up"),
                 days_of_week=args.get("days_of_week"),
                 one_shot_date=one_shot,
                 actions=actions,
@@ -473,7 +465,7 @@ class ToolRegistry:
 
         if name == "get_morning_digest":
             events = await self._store.get_queued_events()
-            agenda = await self._store.list_agenda_items(status="pendiente", limit=15)
+            agenda = await self._store.list_agenda_items(status="pending", limit=15)
             try:
                 weather: dict[str, Any] = await fetch_weather(self._settings)
             except Exception as exc:
@@ -524,9 +516,7 @@ class ToolRegistry:
             return {
                 "ok": True,
                 "draft": draft,
-                "note": (
-                    "Borrador guardado en pending_review. Muéstralo al usuario antes de enviar."
-                ),
+                "note": "Draft saved in pending_review. Present it to the user before sending.",
             }
 
         if name == "list_drafts":
@@ -542,4 +532,4 @@ class ToolRegistry:
                 return {"ok": False, "requires_confirmation": True, "message": str(exc)}
             return {"ok": True, "protocol": asdict(spec)}
 
-        raise ValueError(f"Herramienta desconocida: {name!r}")
+        raise ValueError(f"Unknown tool: {name!r}")

@@ -8,16 +8,15 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_LIGHT_TARGETS: dict[str, list[str]] = {
-    "primera": ["light.kitchen_light_1"],
-    "segunda": ["light.kitchen_light_2"],
-    "dicroico1": ["light.dicroico_1"],
-    "dicroico2": ["light.dicroico_2"],
-    "dicroico3": ["light.dicroico_3"],
-    "entrada": ["light.entrance"],
-    "cocina": ["light.kitchen_light_1", "light.kitchen_light_2"],
-    "ambas": ["light.kitchen_light_1", "light.kitchen_light_2"],
-    "salon": ["light.dicroico_1", "light.dicroico_2", "light.dicroico_3"],
-    "todas": [
+    "kitchen_1": ["light.kitchen_light_1"],
+    "kitchen_2": ["light.kitchen_light_2"],
+    "spot_1": ["light.dicroico_1"],
+    "spot_2": ["light.dicroico_2"],
+    "spot_3": ["light.dicroico_3"],
+    "entrance": ["light.entrance"],
+    "kitchen": ["light.kitchen_light_1", "light.kitchen_light_2"],
+    "living_room": ["light.dicroico_1", "light.dicroico_2", "light.dicroico_3"],
+    "all": [
         "light.dicroico_1",
         "light.dicroico_2",
         "light.dicroico_3",
@@ -25,38 +24,38 @@ DEFAULT_LIGHT_TARGETS: dict[str, list[str]] = {
         "light.kitchen_light_1",
         "light.kitchen_light_2",
     ],
-    "todas_menos_salon": [
+    "all_except_living_room": [
         "light.entrance",
         "light.kitchen_light_1",
         "light.kitchen_light_2",
     ],
-    "todas_menos_cocina": [
+    "all_except_kitchen": [
         "light.dicroico_1",
         "light.dicroico_2",
         "light.dicroico_3",
         "light.entrance",
     ],
-    "todas_menos_entrada": [
-        "light.dicroico_1",
-        "light.dicroico_2",
-        "light.dicroico_3",
-        "light.kitchen_light_1",
-        "light.kitchen_light_2",
-    ],
-    "salon_cocina": [
+    "all_except_entrance": [
         "light.dicroico_1",
         "light.dicroico_2",
         "light.dicroico_3",
         "light.kitchen_light_1",
         "light.kitchen_light_2",
     ],
-    "salon_entrada": [
+    "living_room_kitchen": [
+        "light.dicroico_1",
+        "light.dicroico_2",
+        "light.dicroico_3",
+        "light.kitchen_light_1",
+        "light.kitchen_light_2",
+    ],
+    "living_room_entrance": [
         "light.dicroico_1",
         "light.dicroico_2",
         "light.dicroico_3",
         "light.entrance",
     ],
-    "cocina_entrada": [
+    "kitchen_entrance": [
         "light.kitchen_light_1",
         "light.kitchen_light_2",
         "light.entrance",
@@ -87,6 +86,7 @@ class Settings(BaseSettings):
     env: str = "development"
     user_name: str = "Nelson Pérez"
     user_title: str = "señor"
+    user_language: str = "Spanish"
     timezone: str = "Europe/Madrid"
     host: str = "0.0.0.0"
     port: int = 8080
@@ -147,17 +147,22 @@ class Settings(BaseSettings):
     @property
     def ha_configured(self) -> bool:
         """Return True when a real Home Assistant token is configured."""
-        return bool(self.ha_token and "reemplazar" not in self.ha_token.lower())
+        lowered = self.ha_token.lower()
+        return bool(self.ha_token and "replace" not in lowered and "reemplazar" not in lowered)
 
     @property
     def llm_configured(self) -> bool:
         """Return True when a real LLM API key is configured."""
-        return bool(self.llm_api_key and "reemplazar" not in self.llm_api_key.lower())
+        lowered = self.llm_api_key.lower()
+        return bool(self.llm_api_key and "replace" not in lowered and "reemplazar" not in lowered)
 
     @property
     def pg_configured(self) -> bool:
         """Return True when a real Postgres DSN is configured."""
-        return bool(self.pg_dsn and "cambiar_password" not in self.pg_dsn.lower())
+        lowered = self.pg_dsn.lower()
+        return bool(
+            self.pg_dsn and "change_secure" not in lowered and "cambiar_password" not in lowered
+        )
 
     @property
     def telegram_configured(self) -> bool:

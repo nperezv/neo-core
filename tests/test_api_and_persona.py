@@ -15,22 +15,23 @@ def test_build_system_prompt_injects_live_context() -> None:
     cfg = Settings(user_name="Nelson Pérez", user_title="señor", timezone="Europe/Madrid")
     ctx = LiveContext(
         active_protocol="deep_work",
-        presence="en casa",
+        presence="home",
         active_project="awx-homelab",
-        lights_summary="cocina apagada, salón al 40%",
+        lights_summary="kitchen off, living_room at 40%",
         pending_night_events=2,
         pending_agenda_items=3,
         quiet_hours_active=True,
-        extra_notes=["Nodo proxmox-01 al 82% de RAM"],
+        extra_notes=["Node proxmox-01 at 82% RAM"],
     )
     fixed_now = datetime(2026, 12, 8, 9, 15, tzinfo=ZoneInfo("Europe/Madrid"))
     prompt = build_system_prompt(cfg, ctx, now=fixed_now)
 
     assert "Nelson Pérez" in prompt
-    assert "Protocolo activo: deep_work" in prompt
-    assert "Proyecto activo: awx-homelab" in prompt
-    assert "Eventos nocturnos acumulados para briefing: 2" in prompt
-    assert "Nodo proxmox-01 al 82% de RAM" in prompt
+    assert "Spanish" in prompt
+    assert "Active protocol: deep_work" in prompt
+    assert "Active project: awx-homelab" in prompt
+    assert "Night events queued for morning briefing: 2" in prompt
+    assert "Node proxmox-01 at 82% RAM" in prompt
 
 
 def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:
@@ -49,7 +50,7 @@ def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:
                     ToolCall(
                         id="call_1",
                         name="create_agenda_item",
-                        arguments={"kind": "tarea", "title": "Revisar backups Proxmox"},
+                        arguments={"kind": "task", "title": "Review Proxmox backups"},
                     )
                 ],
                 model="claude-haiku-5-5",
@@ -87,7 +88,7 @@ def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:
 
         agenda = client.get("/v1/agenda").json()["items"]
         assert len(agenda) == 1
-        assert agenda[0]["title"] == "Revisar backups Proxmox"
+        assert agenda[0]["title"] == "Review Proxmox backups"
 
         conflict = client.post("/v1/protocols/clean_slate/activate")
         assert conflict.status_code == 409

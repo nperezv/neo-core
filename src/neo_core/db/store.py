@@ -26,7 +26,7 @@ def default_wake_actions() -> dict[str, Any]:
         "lights": {
             "enabled": True,
             "mode": "gradual",
-            "target": "salon",
+            "target": "living_room",
             "brightness_pct": 40,
         },
         "music": {"enabled": False, "media_player": "", "source": ""},
@@ -82,7 +82,7 @@ class NeoStore(Protocol):
         project_slug: str | None = None,
     ) -> dict[str, Any]: ...
     async def list_agenda_items(
-        self, status: str = "pendiente", limit: int = 20
+        self, status: str = "pending", limit: int = 20
     ) -> list[dict[str, Any]]: ...
     async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None: ...
     async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]: ...
@@ -92,7 +92,7 @@ class NeoStore(Protocol):
         self,
         wake_time: time,
         *,
-        label: str = "Despertador principal",
+        label: str = "Primary Wake-up",
         days_of_week: list[int] | None = None,
         one_shot_date: date | None = None,
         actions: dict[str, Any] | None = None,
@@ -270,7 +270,7 @@ class InMemoryStore:
             "details": details,
             "project_slug": project_slug,
             "due_at": due_at.isoformat() if due_at else None,
-            "status": "pendiente",
+            "status": "pending",
             "created_at": self._now().isoformat(),
             "closed_at": None,
         }
@@ -278,18 +278,18 @@ class InMemoryStore:
         return dict(record)
 
     async def list_agenda_items(
-        self, status: str = "pendiente", limit: int = 20
+        self, status: str = "pending", limit: int = 20
     ) -> list[dict[str, Any]]:
         items = (
             self.agenda
-            if status == "todas"
+            if status == "all"
             else [a for a in self.agenda if a["status"] == status]
         )
         return items[:limit]
 
     async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None:
         for item in self.agenda:
-            if item["id"] == item_id and item["status"] == "pendiente":
+            if item["id"] == item_id and item["status"] == "pending":
                 item["status"] = status
                 item["closed_at"] = self._now().isoformat()
                 return dict(item)
@@ -298,14 +298,14 @@ class InMemoryStore:
     async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]:
         claimed: list[dict[str, Any]] = []
         for item in self.agenda:
-            if item["kind"] != "recordatorio" or item["status"] != "pendiente":
+            if item["kind"] != "reminder" or item["status"] != "pending":
                 continue
             due_raw = item.get("due_at")
             if not due_raw:
                 continue
             due_dt = datetime.fromisoformat(due_raw)
             if due_dt <= now:
-                item["status"] = "notificado"
+                item["status"] = "notified"
                 item["closed_at"] = now.isoformat()
                 claimed.append(dict(item))
         return claimed
@@ -314,7 +314,7 @@ class InMemoryStore:
         self,
         wake_time: time,
         *,
-        label: str = "Despertador principal",
+        label: str = "Primary Wake-up",
         days_of_week: list[int] | None = None,
         one_shot_date: date | None = None,
         actions: dict[str, Any] | None = None,
@@ -614,11 +614,11 @@ class PostgresStore:
         return _normalize_row(row) if row else {}
 
     async def list_agenda_items(
-        self, status: str = "pendiente", limit: int = 20
+        self, status: str = "pending", limit: int = 20
     ) -> list[dict[str, Any]]:
         pool = self._require_pool()
         async with pool.connection() as conn:
-            if status == "todas":
+            if status == "all":
                 cur = await conn.execute(
                     "SELECT id, kind, title, due_at, details, status, created_at "
                     "FROM neo_v3.agenda ORDER BY due_at ASC NULLS LAST, id DESC LIMIT %s",
@@ -640,7 +640,7 @@ class PostgresStore:
             cur = await conn.execute(
                 """
                 UPDATE neo_v3.agenda SET status = %s, closed_at = now()
-                WHERE id = %s AND status = 'pendiente' AND %s IN ('completado', 'cancelado')
+                WHERE id = %s AND status = 'pending' AND %s IN ('completed', 'cancelled')
                 RETURNING id, kind, title, status, closed_at
                 """,
                 (status, item_id, status),
@@ -655,11 +655,11 @@ class PostgresStore:
                 """
                 WITH due AS (
                     SELECT id FROM neo_v3.agenda
-                    WHERE kind = 'recordatorio' AND status = 'pendiente' AND due_at <= %s
+                    WHERE kind = 'reminder' AND status = 'pending' AND due_at <= %s
                     ORDER BY due_at, id FOR UPDATE SKIP LOCKED
                 )
                 UPDATE neo_v3.agenda a
-                SET status = 'notificado', closed_at = %s
+                SET status = 'notified', closed_at = %s
                 FROM due WHERE a.id = due.id
                 RETURNING a.id, a.title, a.details, a.due_at, a.status
                 """,
@@ -672,7 +672,7 @@ class PostgresStore:
         self,
         wake_time: time,
         *,
-        label: str = "Despertador principal",
+        label: str = "Primary Wake-up",
         days_of_week: list[int] | None = None,
         one_shot_date: date | None = None,
         actions: dict[str, Any] | None = None,

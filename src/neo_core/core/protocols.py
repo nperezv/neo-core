@@ -41,46 +41,46 @@ class ProtocolSpec:
 DEFAULT_PROTOCOLS: dict[str, ProtocolSpec] = {
     "standard": ProtocolSpec(
         name="standard",
-        description="Modo operativo normal equilibrado con respeto a Quiet Hours.",
+        description="Balanced normal operational mode respecting Quiet Hours.",
         preferred_model_tier="fast",
     ),
     "deep_work": ProtocolSpec(
         name="deep_work",
         description=(
-            "Modo taller/concentración: silencia avisos menores y prioriza el proyecto activo."
+            "Workshop/focus mode: suppresses minor alerts and prioritizes the active project."
         ),
         preferred_model_tier="engineer",
         forces_quiet_hours=True,
     ),
     "away_guard": ProtocolSpec(
         name="away_guard",
-        description="Modo fuera de casa: vigilancia doméstica activa y alertas directas al móvil.",
+        description="Away mode: active home monitoring and immediate mobile notifications.",
         preferred_model_tier="fast",
         forces_quiet_hours=False,
     ),
     "sleep_mode": ProtocolSpec(
         name="sleep_mode",
-        description="Modo descanso: acumula eventos nocturnos para el parte matinal.",
+        description="Sleep mode: queues overnight events for the morning briefing.",
         preferred_model_tier="fast",
         forces_quiet_hours=True,
     ),
     "incident_room": ProtocolSpec(
         name="incident_room",
         description=(
-            "Sala de crisis: activa modelo ingeniero para diagnóstico rápido de infraestructura."
+            "Incident war room: escalates to the engineer model for rapid diagnostics."
         ),
         preferred_model_tier="engineer",
         forces_quiet_hours=False,
     ),
     "private_server": ProtocolSpec(
         name="private_server",
-        description="Servidor privado: enruta inferencia únicamente hacia el nodo local de Ollama.",
+        description="Private server mode: routes inference exclusively to local Ollama.",
         preferred_model_tier="local",
         private_mode=True,
     ),
     "clean_slate": ProtocolSpec(
         name="clean_slate",
-        description="Limpieza de contenedores experimentales y reinicio controlado de entorno.",
+        description="Controlled reset and cleanup of experimental sandbox containers.",
         preferred_model_tier="engineer",
         requires_confirmation=True,
     ),

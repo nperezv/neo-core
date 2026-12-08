@@ -52,13 +52,27 @@ async def test_set_lights_atomic_success_and_kelvin_mapping() -> None:
     ha, calls = _make_mock_ha(states)
     async with ha:
         report = await ha.set_lights(
-            "cocina", turn_on=True, brightness_pct=80, color="calida"
+            "kitchen", turn_on=True, brightness_pct=80, color="warm"
         )
 
     assert report.ok is True
     assert len(report.verified) == 2
     assert report.verified[0].brightness_pct == 80
     assert calls[0]["path"] == "/api/services/light/turn_on"
+    assert calls[0]["body"]["color_temp_kelvin"] == 2700
+
+
+@pytest.mark.asyncio
+async def test_set_lights_supports_spanish_aliases() -> None:
+    states = {
+        "light.kitchen_light_1": {"entity_id": "light.kitchen_light_1", "state": "on"},
+        "light.kitchen_light_2": {"entity_id": "light.kitchen_light_2", "state": "on"},
+    }
+    ha, calls = _make_mock_ha(states)
+    async with ha:
+        report = await ha.set_lights("cocina", turn_on=True, brightness_pct=50, color="calida")
+
+    assert report.ok is True
     assert calls[0]["body"]["color_temp_kelvin"] == 2700
 
 
@@ -75,7 +89,7 @@ async def test_set_lights_detects_unavailable_and_mismatch() -> None:
     }
     ha, _ = _make_mock_ha(states)
     async with ha:
-        report = await ha.set_lights("salon", turn_on=False)
+        report = await ha.set_lights("living_room", turn_on=False)
 
     assert report.ok is False
     assert [e.entity_id for e in report.verified] == ["light.dicroico_1"]
@@ -90,7 +104,7 @@ async def test_brightness_zero_turns_off() -> None:
     }
     ha, calls = _make_mock_ha(states)
     async with ha:
-        report = await ha.set_lights("entrada", turn_on=True, brightness_pct=0)
+        report = await ha.set_lights("entrance", turn_on=True, brightness_pct=0)
 
     assert report.ok is True
     assert calls[0]["path"] == "/api/services/light/turn_off"

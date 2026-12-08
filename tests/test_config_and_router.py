@@ -17,8 +17,8 @@ from neo_core.llm.router import (
 
 def test_settings_placeholder_and_provider_detection() -> None:
     cfg = Settings(
-        llm_api_key="sk-ant-reemplazar-por-tu-clave",
-        ha_token="reemplazar_por_long_lived_access_token",
+        llm_api_key="sk-ant-replace-with-your-key",
+        ha_token="replace_with_long_lived_access_token",
     )
     assert cfg.llm_configured is False
     assert cfg.ha_configured is False
@@ -66,7 +66,7 @@ def test_message_converters_handle_images_and_tools() -> None:
     msgs = [
         ChatMessage(
             role="user",
-            text="Mira este error",
+            text="Check this error",
             images=[ImageAttachment(media_type="image/png", base64_data="AAAA")],
         ),
         ChatMessage(

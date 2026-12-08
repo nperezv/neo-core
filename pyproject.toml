@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "neo-core"
 version = "0.2.0"
-description = "NEO — Neural Executive Orchestrator: núcleo cognitivo y orientado a eventos estilo JARVIS"
+description = "NEO — Neural Executive Orchestrator: event-driven JARVIS-style core"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

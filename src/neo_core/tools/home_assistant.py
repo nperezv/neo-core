@@ -13,11 +13,34 @@ COLOR_NAME_MAP: frozenset[str] = frozenset(
     {"blue", "red", "green", "white", "purple", "pink", "yellow", "orange"}
 )
 COLOR_TEMP_PRESETS: dict[str, int] = {
-    "calida": 2700,
-    "cálida": 2700,
-    "neutra": 4000,
-    "fria": 6000,
-    "fría": 6000,
+    "warm": 2700,
+    "neutral": 4000,
+    "cool": 6000,
+}
+COLOR_ALIASES: dict[str, str] = {
+    "calida": "warm",
+    "cálida": "warm",
+    "neutra": "neutral",
+    "fria": "cool",
+    "fría": "cool",
+}
+LIGHT_TARGET_ALIASES: dict[str, str] = {
+    "primera": "kitchen_1",
+    "segunda": "kitchen_2",
+    "dicroico1": "spot_1",
+    "dicroico2": "spot_2",
+    "dicroico3": "spot_3",
+    "entrada": "entrance",
+    "cocina": "kitchen",
+    "ambas": "kitchen",
+    "salon": "living_room",
+    "todas": "all",
+    "todas_menos_salon": "all_except_living_room",
+    "todas_menos_cocina": "all_except_kitchen",
+    "todas_menos_entrada": "all_except_entrance",
+    "salon_cocina": "living_room_kitchen",
+    "salon_entrada": "living_room_entrance",
+    "cocina_entrada": "kitchen_entrance",
 }
 
 
@@ -96,12 +119,13 @@ class HomeAssistantClient:
             await self._client.aclose()
 
     def resolve_entities(self, target: str) -> list[str]:
-        """Resolve a target key (e.g., 'cocina', 'todas_menos_salon') into entity IDs."""
+        """Resolve a target key (or alias) into Home Assistant entity IDs."""
         key = target.strip().lower()
-        if key not in self._settings.light_targets:
+        canonical = LIGHT_TARGET_ALIASES.get(key, key)
+        if canonical not in self._settings.light_targets:
             valid = ", ".join(sorted(self._settings.light_targets))
             raise ValueError(f"Unknown light target {target!r}. Valid options: {valid}")
-        return list(self._settings.light_targets[key])
+        return list(self._settings.light_targets[canonical])
 
     async def get_entity_state(self, entity_id: str) -> EntityState:
         """Fetch and normalize the current state of one Home Assistant entity."""
@@ -148,7 +172,7 @@ class HomeAssistantClient:
                     raise ValueError("brightness_pct must be between 1 and 100.")
                 payload["brightness_pct"] = brightness_pct
             if color:
-                normalized_color = color.strip().lower()
+                normalized_color = COLOR_ALIASES.get(color.strip().lower(), color.strip().lower())
                 if normalized_color in COLOR_NAME_MAP:
                     payload["color_name"] = normalized_color
                 elif normalized_color in COLOR_TEMP_PRESETS:
@@ -194,7 +218,7 @@ class HomeAssistantClient:
     async def trigger_wake_routine(
         self,
         *,
-        light_target: str = "salon",
+        light_target: str = "living_room",
         brightness_pct: int = 35,
         media_player_entity: str = "",
         media_source_id: str = "",
@@ -204,7 +228,7 @@ class HomeAssistantClient:
             light_target,
             turn_on=True,
             brightness_pct=brightness_pct,
-            color="calida",
+            color="warm",
         )
         media_triggered = False
         media_error: str | None = None

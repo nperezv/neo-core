@@ -116,32 +116,32 @@ class NeoAgent:
             self._settings.quiet_hours_start,
             self._settings.quiet_hours_end,
         )
-        lights_summary = "no configurado"
+        lights_summary = "not configured"
         if self._ha is not None:
             try:
                 snapshot = await self._ha.get_lights_snapshot()
                 on_names = [s.entity_id.split(".", 1)[-1] for s in snapshot if s.state == "on"]
                 unavail = [s.entity_id for s in snapshot if s.state in {"unavailable", "unknown"}]
                 if not on_names and not unavail:
-                    lights_summary = "todas apagadas"
+                    lights_summary = "all off"
                 else:
                     parts = []
                     if on_names:
-                        parts.append("encendidas: " + ", ".join(on_names))
+                        parts.append("on: " + ", ".join(on_names))
                     if unavail:
-                        parts.append("no disponibles: " + ", ".join(unavail))
+                        parts.append("unavailable: " + ", ".join(unavail))
                     lights_summary = "; ".join(parts)
             except Exception:
-                lights_summary = "error consultando Home Assistant"
+                lights_summary = "error querying Home Assistant"
 
         queued_events = await self._store.get_queued_events(limit=50)
-        pending_agenda = await self._store.list_agenda_items(status="pendiente", limit=50)
+        pending_agenda = await self._store.list_agenda_items(status="pending", limit=50)
         presence = (
-            "fuera de casa"
+            "away"
             if self._protocols.active_protocol == "away_guard"
-            else "descansando"
+            else "sleeping"
             if self._protocols.active_protocol == "sleep_mode"
-            else "en casa"
+            else "home"
         )
         return LiveContext(
             active_protocol=self._protocols.active_protocol,
@@ -180,7 +180,7 @@ class NeoAgent:
         messages.append(
             ChatMessage(
                 role="user",
-                text=f"{live_block}\n\n[MENSAJE DEL USUARIO]\n{user_text}",
+                text=f"{live_block}\n\n[USER MESSAGE]\n{user_text}",
                 images=img_list,
             )
         )

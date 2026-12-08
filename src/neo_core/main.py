@@ -147,7 +147,7 @@ def create_app(
     app = FastAPI(
         title="NEO Core",
         version=__version__,
-        description="Neural Executive Orchestrator — Núcleo JARVIS en Python",
+        description="Neural Executive Orchestrator — Python JARVIS-style core",
         lifespan=lifespan,
     )
     app.state.container = container
@@ -259,7 +259,7 @@ def create_app(
 
     @app.get("/v1/agenda")
     async def get_agenda() -> dict[str, object]:
-        return {"items": await container.store.list_agenda_items(status="pendiente", limit=30)}
+        return {"items": await container.store.list_agenda_items(status="pending", limit=30)}
 
     @app.get("/v1/wake-schedules")
     async def get_wake_schedules() -> dict[str, object]:

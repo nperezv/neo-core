@@ -28,7 +28,7 @@ async def test_agent_select_tier_auto_escalates_for_engineering() -> None:
     assert agent.select_tier("Mira esta captura", has_images=True) == (ModelTier.ENGINEER, False)
 
     protocols.activate("private_server")
-    assert agent.select_tier("Cualquier mensaje") == (ModelTier.LOCAL, True)
+    assert agent.select_tier("Any message") == (ModelTier.LOCAL, True)
 
 
 @pytest.mark.asyncio
@@ -47,7 +47,7 @@ async def test_tools_night_events_wake_schedule_and_morning_briefing() -> None:
         {
             "source": "watchdog",
             "severity": "high",
-            "title": "Contenedor postgres reiniciado a las 03:14",
+            "title": "Postgres container restarted at 03:14",
         },
         session_id="s1",
         model_used="m",
@@ -72,7 +72,7 @@ async def test_tools_night_events_wake_schedule_and_morning_briefing() -> None:
     past_due = (datetime.now(tz) - timedelta(minutes=1)).isoformat()
     _, is_err = await tools.execute(
         "create_agenda_item",
-        {"kind": "recordatorio", "title": "Revisar playbook AWX", "due_at_iso": past_due},
+        {"kind": "reminder", "title": "Review AWX playbook", "due_at_iso": past_due},
         session_id="s1",
         model_used="m",
     )
@@ -88,7 +88,7 @@ async def test_tools_night_events_wake_schedule_and_morning_briefing() -> None:
     assert is_err is False
     _, is_err = await tools.execute(
         "save_memory",
-        {"kind": "decision", "title": "Inventario AWX", "body": "Usar Vault para secretos."},
+        {"kind": "decision", "title": "AWX Inventory", "body": "Use Vault for secrets."},
         session_id="s1",
         model_used="m",
     )
@@ -96,11 +96,11 @@ async def test_tools_night_events_wake_schedule_and_morning_briefing() -> None:
     mem_out, _ = await tools.execute(
         "search_memories", {"query": "Vault"}, session_id="s1", model_used="m"
     )
-    assert "Inventario AWX" in mem_out
+    assert "AWX Inventory" in mem_out
 
     draft_out, _ = await tools.execute(
         "create_draft",
-        {"channel": "email", "recipient": "ops@example.com", "subject": "Aviso", "body": "Hola"},
+        {"channel": "email", "recipient": "ops@example.com", "subject": "Notice", "body": "Hello"},
         session_id="s1",
         model_used="m",
     )

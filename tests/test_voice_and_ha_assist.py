@@ -11,7 +11,12 @@ from neo_core.config import Settings
 from neo_core.llm.router import LLMResponse, TokenUsage
 from neo_core.main import create_app
 from neo_core.tools.home_assistant import HomeAssistantClient
-from neo_core.voice.tts import AudioClipStore, VoiceBroadcaster, clean_text_for_speech
+from neo_core.voice.tts import (
+    AudioClipStore,
+    VoiceBroadcaster,
+    clean_text_for_speech,
+    split_ready_sentences,
+)
 
 
 class DummySynthesizer:
@@ -335,3 +340,105 @@ def test_voice_speak_supports_per_request_pitch_and_voice_overrides() -> None:
             json={"text": "Fallo esperado.", "pitch": "grave"},
         )
         assert bad.status_code == 422
+
+
+def test_split_ready_sentences_protects_ips_and_abbreviations() -> None:
+    buf = "El servidor 10.100.30.106 está a 21.5 grados Sr. Pérez. Todo en orden por aquí. Falta"
+    ready, rest = split_ready_sentences(buf, min_chars=18)
+    assert ready == [
+        "El servidor 10.100.30.106 está a 21.5 grados Sr. Pérez.",
+        "Todo en orden por aquí.",
+    ]
+    assert rest == "Falta"
+
+
+@pytest.mark.asyncio
+async def test_progressive_clip_streaming_yields_chunks_before_completion() -> None:
+    gate = asyncio.Event()
+
+    async def chunk_gen():
+        yield b"CHUNK1-"
+        await gate.wait()
+        yield b"CHUNK2"
+
+    store = AudioClipStore(max_clips=4)
+    task, cached = store.start_or_get_stream("streamclip1", chunk_gen)
+    assert cached is False and task is not None
+
+    stream_buf = store.get_stream("streamclip1")
+    assert stream_buf is not None
+
+    received: list[bytes] = []
+
+    async def reader() -> None:
+        async for ch in stream_buf.iter_chunks():
+            received.append(ch)
+            if ch == b"CHUNK1-":
+                # Proves chunk 1 arrived BEFORE chunk 2 gate was released
+                gate.set()
+
+    await asyncio.gather(reader(), task)
+    assert received == [b"CHUNK1-", b"CHUNK2"]
+    assert store.get("streamclip1") == b"CHUNK1-CHUNK2"
+
+
+def test_chat_stream_sse_emits_deltas_and_sentence_audio(monkeypatch) -> None:
+    class StreamingSynth(DummySynthesizer):
+        async def stream_mp3_with_options(
+            self, text: str, *, voice: str = "", rate: str = "", pitch: str = ""
+        ):
+            self.calls += 1
+            cleaned = clean_text_for_speech(text)
+            yield b"MP3:"
+            yield cleaned.encode()
+
+    synth = StreamingSynth()
+    cfg = Settings(
+        llm_api_key="sk-ant-test",
+        ha_token="",
+        tts_voice="es-US-AlonsoNeural",
+    )
+    app = create_app(cfg, synthesizer=synth, enable_background=False)
+
+    async def fake_stream(messages, **kwargs):
+        cb = kwargs.get("on_text_delta")
+        parts = [
+            "Buenas noches, señor. Todos ",
+            "los sistemas están listos. ",
+            "Luces comprobadas.",
+        ]
+        for p in parts:
+            if cb:
+                await cb(p)
+        return LLMResponse(
+            text="".join(parts),
+            tool_calls=[],
+            model="claude-haiku-5-5",
+            provider="anthropic",
+            usage=TokenUsage(input_tokens=45, output_tokens=16),
+        )
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.container.router, "complete_stream", fake_stream)
+        with client.stream(
+            "POST",
+            "/v1/chat/stream",
+            json={"message": "estado", "speak_mode": "browser"},
+        ) as resp:
+            assert resp.status_code == 200
+            events = [
+                json.loads(line[6:])
+                for line in resp.iter_lines()
+                if line.startswith("data: ")
+            ]
+
+        types = [ev["type"] for ev in events]
+        assert "delta" in types
+        assert "audio" in types
+        assert types[-1] == "done"
+
+        audio_events = [ev for ev in events if ev["type"] == "audio"]
+        assert len(audio_events) >= 2
+        clip = client.get(audio_events[0]["url"])
+        assert clip.status_code == 200
+        assert clip.content.startswith(b"MP3:")

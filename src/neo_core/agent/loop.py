@@ -1,5 +1,6 @@
 """Unconstrained cognitive loop with live context injection and tool execution."""
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -161,8 +162,10 @@ class NeoAgent:
         channel: str = "web",
         images: list[ImageAttachment] | None = None,
         requested_tier: str = "auto",
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
+        on_tool_start: Callable[[str], Awaitable[None]] | None = None,
     ) -> AgentReply:
-        """Process a user turn with open reasoning, tool calls, and persistent history."""
+        """Process a user turn with open reasoning, tool calls, and optional token streaming."""
         img_list = images or []
         tier, private_mode = self.select_tier(
             user_text, requested_tier=requested_tier, has_images=bool(img_list)
@@ -196,14 +199,25 @@ class NeoAgent:
         final_text = ""
 
         for _ in range(self._settings.max_tool_iterations):
-            resp = await self._router.complete(
-                messages,
-                system_prompt=static_prompt,
-                tools=tool_defs,
-                tier=tier,
-                private_mode=private_mode,
-                max_tokens=2048,
-            )
+            if on_text_delta is not None:
+                resp = await self._router.complete_stream(
+                    messages,
+                    system_prompt=static_prompt,
+                    tools=tool_defs,
+                    tier=tier,
+                    private_mode=private_mode,
+                    max_tokens=2048,
+                    on_text_delta=on_text_delta,
+                )
+            else:
+                resp = await self._router.complete(
+                    messages,
+                    system_prompt=static_prompt,
+                    tools=tool_defs,
+                    tier=tier,
+                    private_mode=private_mode,
+                    max_tokens=2048,
+                )
             model_used = resp.model
             provider = resp.provider
             total_in += resp.usage.input_tokens
@@ -221,6 +235,8 @@ class NeoAgent:
             results: list[ToolResult] = []
             for tc in resp.tool_calls:
                 tools_used.append(tc.name)
+                if on_tool_start is not None:
+                    await on_tool_start(tc.name)
                 output, is_err = await self._tools.execute(
                     tc.name,
                     tc.arguments,

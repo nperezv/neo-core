@@ -1,6 +1,7 @@
 """Unified multi-provider LLM router (Anthropic native with Prompt Caching + OpenAI-compatible)."""
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -175,6 +176,67 @@ class LLMRouter:
         max_tokens: int = 2048,
     ) -> LLMResponse:
         """Execute a chat completion with optional tool calling and prompt caching."""
+        return await self._dispatch_completion(
+            messages,
+            system_prompt=system_prompt,
+            tools=tools,
+            tier=tier,
+            private_mode=private_mode,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            on_text_delta=None,
+        )
+
+    async def complete_stream(
+        self,
+        messages: list[ChatMessage],
+        *,
+        system_prompt: str = "",
+        tools: list[ToolDefinition] | None = None,
+        tier: ModelTier = ModelTier.FAST,
+        private_mode: bool = False,
+        temperature: float = 0.4,
+        max_tokens: int = 2048,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
+    ) -> LLMResponse:
+        """Execute a streaming completion, invoking on_text_delta as tokens arrive."""
+        # Respect test monkeypatches on instance `complete` if `complete_stream` isn't mocked.
+        if "complete" in self.__dict__ and "complete_stream" not in self.__dict__:
+            resp = await self.complete(
+                messages,
+                system_prompt=system_prompt,
+                tools=tools,
+                tier=tier,
+                private_mode=private_mode,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            if resp.text and on_text_delta is not None:
+                await on_text_delta(resp.text)
+            return resp
+        return await self._dispatch_completion(
+            messages,
+            system_prompt=system_prompt,
+            tools=tools,
+            tier=tier,
+            private_mode=private_mode,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            on_text_delta=on_text_delta,
+        )
+
+    async def _dispatch_completion(
+        self,
+        messages: list[ChatMessage],
+        *,
+        system_prompt: str,
+        tools: list[ToolDefinition] | None,
+        tier: ModelTier,
+        private_mode: bool,
+        temperature: float,
+        max_tokens: int,
+        on_text_delta: Callable[[str], Awaitable[None]] | None,
+    ) -> LLMResponse:
         endpoint = self.resolve_endpoint(tier=tier, private_mode=private_mode)
         if endpoint.tier != ModelTier.LOCAL and not self._settings.llm_configured:
             raise RuntimeError(
@@ -188,6 +250,7 @@ class LLMRouter:
                 system_prompt=system_prompt,
                 tools=tools or [],
                 max_tokens=max_tokens,
+                on_text_delta=on_text_delta,
             )
 
         return await self._complete_openai(
@@ -197,6 +260,7 @@ class LLMRouter:
             tools=tools or [],
             temperature=temperature,
             max_tokens=max_tokens,
+            on_text_delta=on_text_delta,
         )
 
     async def _complete_anthropic(
@@ -207,6 +271,7 @@ class LLMRouter:
         system_prompt: str,
         tools: list[ToolDefinition],
         max_tokens: int,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         client = self._get_anthropic_client(endpoint)
         anthropic_messages = _to_anthropic_messages(messages)
@@ -236,31 +301,16 @@ class LLMRouter:
             serialized_tools[-1]["cache_control"] = {"type": "ephemeral"}
             kwargs["tools"] = serialized_tools
 
-        raw = await client.messages.create(**kwargs)
-        text_parts: list[str] = []
-        tool_calls: list[ToolCall] = []
-        for block in raw.content:
-            btype = getattr(block, "type", "")
-            if btype == "text":
-                text_parts.append(block.text)
-            elif btype == "tool_use":
-                args = block.input if isinstance(block.input, dict) else {}
-                tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=args))
+        if on_text_delta is not None:
+            async with client.messages.stream(**kwargs) as stream:
+                async for delta in stream.text_stream:
+                    if delta:
+                        await on_text_delta(delta)
+                raw = await stream.get_final_message()
+        else:
+            raw = await client.messages.create(**kwargs)
 
-        usage_obj = getattr(raw, "usage", None)
-        usage = TokenUsage(
-            input_tokens=getattr(usage_obj, "input_tokens", 0) or 0,
-            output_tokens=getattr(usage_obj, "output_tokens", 0) or 0,
-            cache_read_tokens=getattr(usage_obj, "cache_read_input_tokens", 0) or 0,
-            cache_creation_tokens=getattr(usage_obj, "cache_creation_input_tokens", 0) or 0,
-        )
-        return LLMResponse(
-            text="\n".join(p for p in text_parts if p).strip(),
-            tool_calls=tool_calls,
-            model=getattr(raw, "model", endpoint.model),
-            provider="anthropic",
-            usage=usage,
-        )
+        return _parse_anthropic_message(raw, endpoint.model)
 
     async def _complete_openai(
         self,
@@ -271,6 +321,7 @@ class LLMRouter:
         tools: list[ToolDefinition],
         temperature: float,
         max_tokens: int,
+        on_text_delta: Callable[[str], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         client = self._get_openai_client(endpoint)
         openai_messages = _to_openai_messages(messages, system_prompt)
@@ -295,21 +346,51 @@ class LLMRouter:
             ]
             kwargs["tool_choice"] = "auto"
 
+        if on_text_delta is not None:
+            kwargs["stream"] = True
+            text_parts: list[str] = []
+            tc_acc: dict[int, dict[str, str]] = {}
+            model_name = endpoint.model
+            usage = TokenUsage()
+            stream = await client.chat.completions.create(**kwargs)
+            async for chunk in stream:
+                if getattr(chunk, "model", None):
+                    model_name = chunk.model
+                if getattr(chunk, "usage", None):
+                    usage = TokenUsage(
+                        input_tokens=getattr(chunk.usage, "prompt_tokens", 0) or 0,
+                        output_tokens=getattr(chunk.usage, "completion_tokens", 0) or 0,
+                    )
+                if not chunk.choices:
+                    continue
+                delta = chunk.choices[0].delta
+                content = getattr(delta, "content", None) or ""
+                if content:
+                    text_parts.append(content)
+                    await on_text_delta(content)
+                for tc_delta in getattr(delta, "tool_calls", None) or []:
+                    idx = getattr(tc_delta, "index", 0) or 0
+                    slot = tc_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                    if getattr(tc_delta, "id", None):
+                        slot["id"] = tc_delta.id
+                    fn = getattr(tc_delta, "function", None)
+                    if fn is not None:
+                        if getattr(fn, "name", None):
+                            slot["name"] += fn.name
+                        if getattr(fn, "arguments", None):
+                            slot["arguments"] += fn.arguments
+            tool_calls = _parse_openai_tool_acc(tc_acc)
+            return LLMResponse(
+                text="".join(text_parts).strip(),
+                tool_calls=tool_calls,
+                model=model_name,
+                provider=endpoint.provider,
+                usage=usage,
+            )
+
         raw = await client.chat.completions.create(**kwargs)
         choice = raw.choices[0].message
-        tool_calls: list[ToolCall] = []
-        for tc in getattr(choice, "tool_calls", None) or []:
-            try:
-                parsed_args = json.loads(tc.function.arguments or "{}")
-            except json.JSONDecodeError:
-                parsed_args = {}
-            tool_calls.append(
-                ToolCall(
-                    id=tc.id,
-                    name=tc.function.name,
-                    arguments=parsed_args if isinstance(parsed_args, dict) else {},
-                )
-            )
+        tool_calls = _parse_openai_raw_tool_calls(getattr(choice, "tool_calls", None) or [])
 
         usage_obj = getattr(raw, "usage", None)
         usage = TokenUsage(
@@ -332,6 +413,64 @@ class LLMRouter:
         for client in self._anthropic_clients.values():
             await client.close()
         self._anthropic_clients.clear()
+
+
+def _parse_anthropic_message(raw: Any, fallback_model: str) -> LLMResponse:
+    text_parts: list[str] = []
+    tool_calls: list[ToolCall] = []
+    for block in raw.content:
+        btype = getattr(block, "type", "")
+        if btype == "text":
+            text_parts.append(block.text)
+        elif btype == "tool_use":
+            args = block.input if isinstance(block.input, dict) else {}
+            tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=args))
+
+    usage_obj = getattr(raw, "usage", None)
+    usage = TokenUsage(
+        input_tokens=getattr(usage_obj, "input_tokens", 0) or 0,
+        output_tokens=getattr(usage_obj, "output_tokens", 0) or 0,
+        cache_read_tokens=getattr(usage_obj, "cache_read_input_tokens", 0) or 0,
+        cache_creation_tokens=getattr(usage_obj, "cache_creation_input_tokens", 0) or 0,
+    )
+    return LLMResponse(
+        text="\n".join(p for p in text_parts if p).strip(),
+        tool_calls=tool_calls,
+        model=getattr(raw, "model", fallback_model),
+        provider="anthropic",
+        usage=usage,
+    )
+
+
+def _safe_parse_json_args(raw_args: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw_args or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _parse_openai_raw_tool_calls(raw_calls: list[Any]) -> list[ToolCall]:
+    return [
+        ToolCall(
+            id=tc.id,
+            name=tc.function.name,
+            arguments=_safe_parse_json_args(tc.function.arguments or "{}"),
+        )
+        for tc in raw_calls
+    ]
+
+
+def _parse_openai_tool_acc(tc_acc: dict[int, dict[str, str]]) -> list[ToolCall]:
+    return [
+        ToolCall(
+            id=tc_acc[idx]["id"],
+            name=tc_acc[idx]["name"],
+            arguments=_safe_parse_json_args(tc_acc[idx]["arguments"]),
+        )
+        for idx in sorted(tc_acc)
+        if tc_acc[idx]["name"]
+    ]
 
 
 def _to_anthropic_messages(messages: list[ChatMessage]) -> list[dict[str, Any]]:

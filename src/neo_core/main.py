@@ -27,7 +27,13 @@ from neo_core.db.store import InMemoryStore, NeoStore, PostgresStore
 from neo_core.llm.router import ImageAttachment, LLMRouter
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.registry import ToolRegistry
-from neo_core.voice.tts import AudioClipStore, EdgeTTSEngine, Synthesizer, VoiceBroadcaster
+from neo_core.voice.tts import (
+    AudioClipStore,
+    EdgeTTSEngine,
+    Synthesizer,
+    VoiceBroadcaster,
+    split_ready_sentences,
+)
 
 logger = logging.getLogger(__name__)
 _PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -411,11 +417,118 @@ def create_app(
             "speaker_cast": speaker_cast,
         }
 
+    @app.post("/v1/chat/stream")
+    async def chat_stream(req: ChatRequest) -> StreamingResponse:
+        """Stream LLM tokens via SSE while starting TTS on each completed sentence."""
+        imgs = [
+            ImageAttachment(media_type=i.media_type, base64_data=i.base64_data)
+            for i in req.images
+        ]
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def _producer() -> None:
+            sentence_buf = ""
+            audio_count = 0
+
+            async def _queue_audio(text_piece: str) -> None:
+                nonlocal audio_count
+                if req.speak_mode not in {"browser", "both"}:
+                    return
+                try:
+                    url = await container.broadcaster.render_clip_url(text_piece, wait=False)
+                except Exception as exc:
+                    logger.warning("Streaming TTS scheduling failed: %s", exc)
+                    return
+                if url:
+                    await queue.put({"type": "audio", "index": audio_count, "url": url})
+                    audio_count += 1
+
+            async def _on_tool(tool_name: str) -> None:
+                nonlocal sentence_buf, audio_count
+                sentence_buf = ""
+                audio_count = 0
+                await queue.put({"type": "tool", "name": tool_name})
+
+            async def _on_delta(delta: str) -> None:
+                nonlocal sentence_buf
+                await queue.put({"type": "delta", "text": delta})
+                if req.speak_mode in {"browser", "both"}:
+                    sentence_buf += delta
+                    ready, sentence_buf = split_ready_sentences(sentence_buf)
+                    for sentence in ready:
+                        await _queue_audio(sentence)
+
+            try:
+                reply = await container.agent.chat(
+                    req.message,
+                    session_id=req.session_id,
+                    channel="web",
+                    images=imgs,
+                    requested_tier=req.tier,
+                    on_text_delta=_on_delta,
+                    on_tool_start=_on_tool,
+                )
+                if req.speak_mode in {"browser", "both"}:
+                    tail = reply.text if audio_count == 0 else sentence_buf.strip()
+                    if tail:
+                        await _queue_audio(tail)
+
+                speaker_cast: dict[str, object] | None = None
+                if req.speak_mode in {"speaker", "both"}:
+                    speaker_cast = container.dispatch_house_speaker(reply.text)
+
+                await queue.put(
+                    {
+                        "type": "done",
+                        "reply": reply.text,
+                        "model_used": reply.model_used,
+                        "provider": reply.provider,
+                        "tier": reply.tier,
+                        "tools_used": reply.tools_used,
+                        "usage": asdict(reply.usage),
+                        "speaker_cast": speaker_cast,
+                    }
+                )
+            except Exception as exc:
+                await queue.put({"type": "error", "detail": str(exc)})
+            finally:
+                await queue.put(None)
+
+        async def _sse_events():
+            worker = asyncio.create_task(_producer(), name="chat-sse")
+            try:
+                while True:
+                    event = await queue.get()
+                    if event is None:
+                        break
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            finally:
+                if not worker.done():
+                    worker.cancel()
+
+        return StreamingResponse(
+            _sse_events(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.get("/v1/voice/clips/{clip_id}.mp3")
     async def get_voice_clip(
         clip_id: str,
         range_header: str | None = Header(default=None, alias="Range"),
     ) -> Response:
+        cached = container.clips.get(clip_id)
+        if cached is not None:
+            return _build_mp3_response(cached, range_header)
+
+        stream_buf = container.clips.get_stream(clip_id)
+        if stream_buf is not None and (range_header is None or range_header.strip() == "bytes=0-"):
+            return StreamingResponse(
+                stream_buf.iter_chunks(),
+                media_type="audio/mpeg",
+                headers={"Cache-Control": "no-store"},
+            )
+
         try:
             audio = await container.clips.get_or_wait(clip_id)
         except Exception as exc:

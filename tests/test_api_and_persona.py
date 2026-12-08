@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from neo_core.config import Settings
 from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
-from neo_core.main import create_app
+from neo_core.main import _resolve_schema_sql, create_app
 from neo_core.prompts.jarvis_persona import LiveContext, build_system_prompt
 
 
@@ -99,3 +99,10 @@ def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:
 
         lights = client.get("/v1/home/lights")
         assert lights.status_code == 503
+
+
+def test_resolve_schema_sql_finds_init_script() -> None:
+    schema_path = _resolve_schema_sql()
+    assert schema_path is not None
+    assert schema_path.name == "001_init.sql"
+    assert schema_path.exists()

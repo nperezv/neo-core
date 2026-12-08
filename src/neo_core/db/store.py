@@ -1,6 +1,7 @@
 """Unified async persistence layer with PostgresStore (neo_v3) and InMemoryStore fallback."""
 
 import json
+import logging
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Protocol
@@ -8,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
+
+logger = logging.getLogger(__name__)
 
 
 def _iso(val: Any) -> Any:
@@ -447,6 +450,9 @@ class PostgresStore:
             sql = self._schema_sql_path.read_text(encoding="utf-8")
             async with self._pool.connection() as conn:
                 await conn.execute(sql)
+            logger.info("Initialized PostgreSQL schema from %s", self._schema_sql_path)
+        else:
+            logger.warning("PostgreSQL schema file not found: %s", self._schema_sql_path)
 
     async def close(self) -> None:
         if self._pool:

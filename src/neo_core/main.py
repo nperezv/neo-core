@@ -27,6 +27,19 @@ _PACKAGE_ROOT = Path(__file__).resolve().parent
 _REPO_ROOT = _PACKAGE_ROOT.parent.parent
 
 
+def _resolve_schema_sql() -> Path | None:
+    """Locate sql/001_init.sql in Docker WORKDIR (/app), repo root, or package dir."""
+    candidates = (
+        Path.cwd() / "sql" / "001_init.sql",
+        _REPO_ROOT / "sql" / "001_init.sql",
+        _PACKAGE_ROOT / "sql" / "001_init.sql",
+    )
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
 class ProtocolActivateRequest(BaseModel):
     """Request body for protocol activation."""
 
@@ -85,7 +98,7 @@ class AppContainer:
     async def startup(self, *, enable_background: bool = True) -> None:
         """Connect persistence backend and start scheduler/channels."""
         if self._explicit_store is None and self.settings.pg_configured:
-            schema_file = _REPO_ROOT / "sql" / "001_init.sql"
+            schema_file = _resolve_schema_sql()
             pg = PostgresStore(self.settings.pg_dsn, schema_sql_path=schema_file)
             try:
                 await pg.initialize()

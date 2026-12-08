@@ -1,22 +1,37 @@
-"""Tests for typed Settings and multi-tier LLMRouter."""
+"""Tests for typed Settings and multi-provider LLMRouter."""
 
 import pytest
 
 from neo_core.config import Settings
-from neo_core.llm.router import LLMRouter, ModelTier
+from neo_core.llm.router import (
+    ChatMessage,
+    ImageAttachment,
+    LLMRouter,
+    ModelTier,
+    ToolCall,
+    ToolResult,
+    _to_anthropic_messages,
+    _to_openai_messages,
+)
 
 
-def test_settings_placeholder_detection() -> None:
+def test_settings_placeholder_and_provider_detection() -> None:
     cfg = Settings(
-        llm_api_key="sk-or-v1-reemplazar-por-tu-clave",
+        llm_api_key="sk-ant-reemplazar-por-tu-clave",
         ha_token="reemplazar_por_long_lived_access_token",
     )
     assert cfg.llm_configured is False
     assert cfg.ha_configured is False
+    assert cfg.resolved_provider == "anthropic"
 
-    configured = Settings(llm_api_key="sk-real-key", ha_token="real-ha-token")
-    assert configured.llm_configured is True
-    assert configured.ha_configured is True
+    or_cfg = Settings(
+        llm_api_key="sk-or-v1-real",
+        llm_base_url="https://openrouter.ai/api/v1",
+        ha_token="real-ha-token",
+    )
+    assert or_cfg.llm_configured is True
+    assert or_cfg.ha_configured is True
+    assert or_cfg.resolved_provider == "openai"
 
 
 def test_settings_invalid_quiet_hours_raises() -> None:
@@ -26,23 +41,52 @@ def test_settings_invalid_quiet_hours_raises() -> None:
 
 def test_llm_router_selects_tier_and_private_fallback() -> None:
     cfg = Settings(
-        llm_api_key="sk-test",
-        model_fast="google/gemini-3.8-flash",
-        model_engineer="anthropic/claude-sonnet-5.5",
+        llm_api_key="sk-ant-real",
+        model_fast="claude-haiku-5-5",
+        model_engineer="claude-sonnet-5.5",
         local_model="qwen3.5:9b",
         local_ollama_url="http://10.100.99.100:11434/v1",
     )
     router = LLMRouter(cfg)
 
     fast = router.resolve_endpoint(ModelTier.FAST)
-    assert fast.model == "google/gemini-3.8-flash"
-    assert fast.tier == ModelTier.FAST
+    assert fast.provider == "anthropic"
+    assert fast.model == "claude-haiku-5-5"
 
     eng = router.resolve_endpoint(ModelTier.ENGINEER)
-    assert eng.model == "anthropic/claude-sonnet-5.5"
-    assert eng.tier == ModelTier.ENGINEER
+    assert eng.model == "claude-sonnet-5.5"
 
     priv = router.resolve_endpoint(ModelTier.ENGINEER, private_mode=True)
+    assert priv.provider == "openai"
     assert priv.tier == ModelTier.LOCAL
     assert priv.model == "qwen3.5:9b"
-    assert priv.base_url == "http://10.100.99.100:11434/v1"
+
+
+def test_message_converters_handle_images_and_tools() -> None:
+    msgs = [
+        ChatMessage(
+            role="user",
+            text="Mira este error",
+            images=[ImageAttachment(media_type="image/png", base64_data="AAAA")],
+        ),
+        ChatMessage(
+            role="assistant",
+            text="",
+            tool_calls=[ToolCall(id="tc_1", name="get_weather", arguments={})],
+        ),
+        ChatMessage(
+            role="tool_results",
+            tool_results=[ToolResult(tool_call_id="tc_1", name="get_weather", content="{}")],
+        ),
+    ]
+
+    ant = _to_anthropic_messages(msgs)
+    assert ant[0]["content"][0]["type"] == "image"
+    assert ant[1]["content"][0]["type"] == "tool_use"
+    assert ant[2]["content"][0]["type"] == "tool_result"
+
+    oai = _to_openai_messages(msgs, "sys")
+    assert oai[0] == {"role": "system", "content": "sys"}
+    assert oai[1]["content"][0]["type"] == "image_url"
+    assert oai[2]["tool_calls"][0]["function"]["name"] == "get_weather"
+    assert oai[3]["role"] == "tool"

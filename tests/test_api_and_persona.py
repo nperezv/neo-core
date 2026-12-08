@@ -1,4 +1,4 @@
-"""Tests for persona prompt builder and FastAPI Step 0 endpoints."""
+"""Tests for persona prompt builder, Web HUD, and FastAPI endpoints."""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from fastapi.testclient import TestClient
 
 from neo_core.config import Settings
+from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
 from neo_core.main import create_app
 from neo_core.prompts.jarvis_persona import LiveContext, build_system_prompt
 
@@ -19,6 +20,7 @@ def test_build_system_prompt_injects_live_context() -> None:
         lights_summary="cocina apagada, salón al 40%",
         pending_night_events=2,
         pending_agenda_items=3,
+        quiet_hours_active=True,
         extra_notes=["Nodo proxmox-01 al 82% de RAM"],
     )
     fixed_now = datetime(2026, 12, 8, 9, 15, tzinfo=ZoneInfo("Europe/Madrid"))
@@ -27,24 +29,65 @@ def test_build_system_prompt_injects_live_context() -> None:
     assert "Nelson Pérez" in prompt
     assert "Protocolo activo: deep_work" in prompt
     assert "Proyecto activo: awx-homelab" in prompt
-    assert "Eventos acumulados para briefing matinal: 2" in prompt
+    assert "Eventos nocturnos acumulados para briefing: 2" in prompt
     assert "Nodo proxmox-01 al 82% de RAM" in prompt
 
 
-def test_fastapi_step0_endpoints() -> None:
-    cfg = Settings(llm_api_key="", ha_token="")
-    app = create_app(cfg)
+def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:
+    cfg = Settings(llm_api_key="sk-ant-test", ha_token="")
+    app = create_app(cfg, enable_background=False)
+
+    call_count = 0
+
+    async def fake_complete(messages, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        name="create_agenda_item",
+                        arguments={"kind": "tarea", "title": "Revisar backups Proxmox"},
+                    )
+                ],
+                model="claude-haiku-5-5",
+                provider="anthropic",
+                usage=TokenUsage(input_tokens=100, output_tokens=30, cache_read_tokens=80),
+            )
+        return LLMResponse(
+            text="Anotado, señor. Tarea registrada para revisar los backups de Proxmox.",
+            tool_calls=[],
+            model="claude-haiku-5-5",
+            provider="anthropic",
+            usage=TokenUsage(input_tokens=120, output_tokens=25, cache_read_tokens=90),
+        )
 
     with TestClient(app) as client:
-        health = client.get("/health")
-        assert health.status_code == 200
-        assert health.json()["status"] == "ok"
+        monkeypatch.setattr(app.state.container.router, "complete", fake_complete)
+
+        hud = client.get("/")
+        assert hud.status_code == 200
+        assert "NEO // MARK I" in hud.text
 
         status = client.get("/v1/status")
         assert status.status_code == 200
-        data = status.json()
-        assert data["active_protocol"] == "standard"
-        assert data["integrations"]["llm_configured"] is False
+        assert status.json()["integrations"]["storage_backend"] == "memory"
+
+        chat_res = client.post(
+            "/v1/chat",
+            json={"message": "Añade una tarea para revisar backups Proxmox"},
+        )
+        assert chat_res.status_code == 200
+        body = chat_res.json()
+        assert "Anotado, señor" in body["reply"]
+        assert body["tools_used"] == ["create_agenda_item"]
+        assert body["usage"]["cache_read_tokens"] == 170
+
+        agenda = client.get("/v1/agenda").json()["items"]
+        assert len(agenda) == 1
+        assert agenda[0]["title"] == "Revisar backups Proxmox"
 
         conflict = client.post("/v1/protocols/clean_slate/activate")
         assert conflict.status_code == 409

@@ -1,0 +1,142 @@
+"""Lightweight async Telegram Bot connector supporting text, photos, and proactive alerts."""
+
+import asyncio
+import base64
+import contextlib
+import logging
+from typing import Any
+
+import httpx
+
+from neo_core.agent.loop import NeoAgent
+from neo_core.config import Settings
+from neo_core.core.scheduler import ProactiveNotification
+from neo_core.llm.router import ImageAttachment
+
+logger = logging.getLogger(__name__)
+
+
+class TelegramChannel:
+    """Long-polling Telegram Bot API client strictly gated by allowed_telegram_ids."""
+
+    def __init__(self, settings: Settings, agent: NeoAgent) -> None:
+        self._settings = settings
+        self._agent = agent
+        self._base_url = f"https://api.telegram.org/bot{settings.telegram_bot_token}"
+        self._file_url = f"https://api.telegram.org/file/bot{settings.telegram_bot_token}"
+        self._client = httpx.AsyncClient(timeout=40.0)
+        self._task: asyncio.Task[None] | None = None
+        self._offset = 0
+
+    def start(self) -> None:
+        """Start background polling loop when bot token is configured."""
+        if not self._settings.telegram_configured:
+            return
+        self._task = asyncio.create_task(self._poll_loop())
+
+    async def stop(self) -> None:
+        """Stop polling loop and close HTTP client."""
+        if self._task is not None:
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        await self._client.aclose()
+
+    async def _poll_loop(self) -> None:
+        while True:
+            try:
+                resp = await self._client.get(
+                    f"{self._base_url}/getUpdates",
+                    params={"offset": self._offset, "timeout": 25},
+                )
+                resp.raise_for_status()
+                updates = resp.json().get("result") or []
+                for upd in updates:
+                    self._offset = max(self._offset, int(upd["update_id"]) + 1)
+                    await self._handle_update(upd)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Telegram polling error: %s", exc)
+                await asyncio.sleep(5)
+
+    async def _handle_update(self, upd: dict[str, Any]) -> None:
+        msg = upd.get("message")
+        if not msg:
+            return
+        chat = msg.get("chat") or {}
+        sender = msg.get("from") or {}
+        user_id = sender.get("id")
+        chat_id = chat.get("id")
+        if user_id is None or chat_id is None:
+            return
+
+        allowed = self._settings.allowed_telegram_ids
+        if int(user_id) not in allowed:
+            await self.send_text(
+                int(chat_id),
+                f"Acceso denegado. Tu user_id es `{user_id}`; añádelo a "
+                "NEO_TELEGRAM_ALLOWED_USER_IDS para autorizarlo.",
+            )
+            return
+
+        text = (msg.get("text") or msg.get("caption") or "").strip()
+        images: list[ImageAttachment] = []
+        photos = msg.get("photo") or []
+        if photos:
+            best_photo = photos[-1]
+            img = await self._download_photo(best_photo["file_id"])
+            if img:
+                images.append(img)
+                if not text:
+                    text = "Analiza esta imagen, señor."
+
+        if not text:
+            return
+
+        try:
+            reply = await self._agent.chat(
+                text,
+                session_id=f"tg_{user_id}",
+                channel="telegram",
+                images=images,
+            )
+            await self.send_text(int(chat_id), reply.text)
+        except Exception as exc:
+            await self.send_text(int(chat_id), f"Error procesando la petición: {exc}")
+
+    async def _download_photo(self, file_id: str) -> ImageAttachment | None:
+        try:
+            meta = await self._client.get(
+                f"{self._base_url}/getFile", params={"file_id": file_id}
+            )
+            meta.raise_for_status()
+            file_path = meta.json()["result"]["file_path"]
+            raw = await self._client.get(f"{self._file_url}/{file_path}")
+            raw.raise_for_status()
+            media_type = "image/png" if file_path.lower().endswith(".png") else "image/jpeg"
+            encoded = base64.b64encode(raw.content).decode("ascii")
+            return ImageAttachment(media_type=media_type, base64_data=encoded)
+        except Exception:
+            return None
+
+    async def send_text(self, chat_id: int, text: str) -> None:
+        """Send a message to Telegram, splitting safely above 4000 characters."""
+        chunks = [text[i : i + 3900] for i in range(0, max(len(text), 1), 3900)]
+        for chunk in chunks:
+            await self._client.post(
+                f"{self._base_url}/sendMessage",
+                json={"chat_id": chat_id, "text": chunk},
+            )
+
+    async def broadcast_notification(self, notif: ProactiveNotification) -> None:
+        """Deliver proactive reminders and morning briefings to authorized Telegram chats."""
+        if not self._settings.telegram_configured:
+            return
+        message = f"[{notif.title}]\n\n{notif.body}"
+        for user_id in self._settings.allowed_telegram_ids:
+            try:
+                await self.send_text(user_id, message)
+            except Exception as exc:
+                logger.warning("Failed sending Telegram notification to %s: %s", user_id, exc)

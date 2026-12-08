@@ -237,3 +237,97 @@ class HomeAssistantClient:
                 "error": media_error,
             },
         }
+
+    async def get_raw_entity(self, entity_id: str) -> dict[str, Any]:
+        """Return raw state JSON for any Home Assistant entity (sensors, presence, etc.)."""
+        resp = await self._client.get(f"/api/states/{quote(entity_id.strip(), safe='')}")
+        resp.raise_for_status()
+        return resp.json()
+
+    async def get_party_status(self) -> dict[str, Any]:
+        """Read current Party Controller mode, speed, brightness, and timer states."""
+        controls = {
+            "mode": "input_select.party_mode",
+            "speed": "input_number.party_speed",
+            "brightness": "input_number.party_brightness",
+            "timer": "timer.party_timer",
+        }
+        out: dict[str, Any] = {}
+        for label, eid in controls.items():
+            try:
+                data = await self.get_raw_entity(eid)
+                out[label] = data.get("state")
+            except httpx.HTTPError as exc:
+                out[label] = f"error: {exc}"
+        return out
+
+    async def set_party_mode(
+        self,
+        *,
+        mode: str | None = None,
+        speed: float | None = None,
+        brightness: int | None = None,
+        timer_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically configure Party Controller options and return observed status."""
+        allowed_modes = {
+            "Off", "Disco Sync", "Rainbow Wave", "Breath", "Neon Party",
+            "Color Chase", "Chill Sunset", "Tapo Party", "Tapo Relax", "Navidad",
+        }
+        if brightness is not None:
+            if not 10 <= brightness <= 100 or brightness % 5 != 0:
+                raise ValueError("brightness must be 10..100 in steps of 5.")
+            resp = await self._client.post(
+                "/api/services/input_number/set_value",
+                json={"entity_id": "input_number.party_brightness", "value": brightness},
+            )
+            resp.raise_for_status()
+
+        if speed is not None:
+            if not 0.5 <= speed <= 10 or (speed * 2) % 1 != 0:
+                raise ValueError("speed interval must be 0.5..10 in steps of 0.5.")
+            resp = await self._client.post(
+                "/api/services/input_number/set_value",
+                json={"entity_id": "input_number.party_speed", "value": speed},
+            )
+            resp.raise_for_status()
+
+        if mode is not None:
+            if mode not in allowed_modes:
+                raise ValueError(f"Unsupported Party mode: {mode!r}")
+            resp = await self._client.post(
+                "/api/services/input_select/select_option",
+                json={"entity_id": "input_select.party_mode", "option": mode},
+            )
+            resp.raise_for_status()
+            if mode == "Off" and timer_seconds is None:
+                timer_seconds = 0
+
+        if timer_seconds is not None:
+            if timer_seconds == 0:
+                resp = await self._client.post(
+                    "/api/services/timer/cancel",
+                    json={"entity_id": "timer.party_timer"},
+                )
+            elif 1 <= timer_seconds <= 86400:
+                resp = await self._client.post(
+                    "/api/services/timer/start",
+                    json={"entity_id": "timer.party_timer", "duration": timer_seconds},
+                )
+            else:
+                raise ValueError("timer_seconds must be 0 (cancel) or 1..86400.")
+            resp.raise_for_status()
+
+        if self._verify_delay_s > 0:
+            await asyncio.sleep(self._verify_delay_s)
+        return {"ok": True, "observed": await self.get_party_status()}
+
+    async def create_persistent_notification(
+        self, title: str, message: str, notification_id: str = "neo_notice"
+    ) -> None:
+        """Send a persistent notification inside Home Assistant."""
+        resp = await self._client.post(
+            "/api/services/persistent_notification/create",
+            json={"notification_id": notification_id, "title": title, "message": message},
+        )
+        resp.raise_for_status()

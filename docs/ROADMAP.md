@@ -12,11 +12,11 @@
 ---
 
 ## Fase 1 — Mark I: El Núcleo Vivo (Chat + Domótica + Agenda + Despertador)
-- [ ] Bucle agéntico completo con *tool calling* real e inyección de contexto vivo en cada turno.
-- [ ] Persistencia real contra PostgreSQL (conexión pool `psycopg`).
-- [ ] Motor de despertador conversacional + cola nocturna + generación real del **Briefing de Mañana** (eventos de madrugada + clima Madrid + sugerencias para salir + agenda).
-- [ ] Activación real de Protocolos (`sleep_mode`, `deep_work`, `away_guard`).
-- [ ] Canales iniciales funcionando en paralelo sobre el mismo núcleo: **Web HUD** (streaming WebSocket) + **Bot de Telegram** (texto + imágenes/capturas).
+- [x] Bucle agéntico completo con *tool calling* real e inyección de contexto vivo en cada turno + soporte nativo Anthropic Prompt Caching.
+- [x] Persistencia real contra PostgreSQL (`psycopg_pool`, esquema aislado `neo_v3`) con fallback en memoria.
+- [x] Motor de despertador conversacional + cola nocturna + generación real del **Briefing de Mañana** (eventos de madrugada + clima Madrid + sugerencias para salir + agenda).
+- [x] Activación real de Protocolos (`sleep_mode`, `deep_work`, `away_guard`, `incident_room`, `private_server`, `clean_slate`).
+- [x] Canales iniciales funcionando en paralelo sobre el mismo núcleo: **Web HUD** (`/` con soporte de imágenes/Visión) + **Bot de Telegram** (texto, fotos y avisos proactivos). *(Pendiente probar contra CT/Proxmox real).*
 
 ---
 

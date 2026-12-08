@@ -1,11 +1,10 @@
 -- ==============================================================================
--- NEO v3 — Esquema base PostgreSQL (Paso 0)
--- Diseñado para trabajar con memoria viva por proyectos, agenda exacta,
--- despertador conversacional, cola nocturna (Quiet Hours) y borradores HITL.
+-- NEO v3 — Esquema PostgreSQL (Paso 1)
+-- Compatible con Postgres 15/16+ con o sin extensión pgvector instalada.
+-- Totalmente aislado en el esquema neo_v3 (no interfiere con neo_v2).
 -- ==============================================================================
 
 CREATE SCHEMA IF NOT EXISTS neo_v3;
-CREATE EXTENSION IF NOT EXISTS vector;
 
 -- 1. Proyectos Vivos ("Index as: Mark II")
 CREATE TABLE IF NOT EXISTS neo_v3.projects (
@@ -20,14 +19,13 @@ CREATE TABLE IF NOT EXISTS neo_v3.projects (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 2. Memoria Semántica y Episódica (preparada para pgvector + búsqueda Full-Text)
+-- 2. Memoria Episódica y Semántica (búsqueda Full-Text en español + lista para pgvector)
 CREATE TABLE IF NOT EXISTS neo_v3.memories (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     project_id BIGINT REFERENCES neo_v3.projects(id) ON DELETE SET NULL,
     kind TEXT NOT NULL CHECK (kind IN ('fact', 'preference', 'note', 'decision', 'incident')),
     title TEXT NOT NULL CHECK (length(btrim(title)) BETWEEN 1 AND 200),
     body TEXT NOT NULL CHECK (length(btrim(body)) BETWEEN 1 AND 20000),
-    embedding VECTOR(1536),
     search_tsv TSVECTOR GENERATED ALWAYS AS (
         to_tsvector('spanish', coalesce(title, '') || ' ' || coalesce(body, ''))
     ) STORED,
@@ -64,10 +62,10 @@ CREATE TABLE IF NOT EXISTS neo_v3.wake_schedules (
     label TEXT NOT NULL DEFAULT 'Despertador principal',
     wake_time TIME NOT NULL,
     days_of_week SMALLINT[] NOT NULL DEFAULT '{1,2,3,4,5}', -- 1=Lunes ... 7=Domingo
-    one_shot_date DATE,                                     -- Si no es nulo, alarma puntual
+    one_shot_date DATE,
     enabled BOOLEAN NOT NULL DEFAULT true,
     actions JSONB NOT NULL DEFAULT '{
-        "lights": {"enabled": true, "mode": "gradual", "target": "salon"},
+        "lights": {"enabled": true, "mode": "gradual", "target": "salon", "brightness_pct": 40},
         "music": {"enabled": false, "media_player": "", "source": ""},
         "morning_briefing": true,
         "include_night_events": true,
@@ -80,7 +78,7 @@ CREATE TABLE IF NOT EXISTS neo_v3.wake_schedules (
 -- 5. Cola de Eventos y Silencio Nocturno (Event-Driven + Quiet Digest)
 CREATE TABLE IF NOT EXISTS neo_v3.events_queue (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    source TEXT NOT NULL,         -- 'home_assistant', 'watchdog', 'awx', 'mail', 'scheduler'
+    source TEXT NOT NULL,
     severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'high', 'critical')),
     title TEXT NOT NULL,
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -93,11 +91,11 @@ CREATE TABLE IF NOT EXISTS neo_v3.events_queue (
 CREATE INDEX IF NOT EXISTS neo_events_delivery_idx
     ON neo_v3.events_queue (delivery_status, occurred_at);
 
--- 6. Borradores con Aprobación Obligatoria (Human-in-the-Loop para correo/mensajes)
+-- 6. Borradores con Aprobación Obligatoria (Human-in-the-Loop para correo/mensajes/AWX)
 CREATE TABLE IF NOT EXISTS neo_v3.drafts (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    channel TEXT NOT NULL CHECK (channel IN ('email', 'telegram', 'message')),
-    recipient TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK (channel IN ('email', 'telegram', 'message', 'playbook')),
+    recipient TEXT NOT NULL DEFAULT '',
     subject TEXT NOT NULL DEFAULT '',
     body TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending_review'
@@ -110,7 +108,20 @@ CREATE TABLE IF NOT EXISTS neo_v3.drafts (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 7. Estado de Protocolos Activos e Historial
+-- 7. Historial Conversacional Unificado (Web HUD, Telegram, Voz)
+CREATE TABLE IF NOT EXISTS neo_v3.chat_history (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'web',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS neo_chat_history_session_idx
+    ON neo_v3.chat_history (session_id, id DESC);
+
+-- 8. Estado de Protocolos Activos e Historial
 CREATE TABLE IF NOT EXISTS neo_v3.protocol_state (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     active_protocol TEXT NOT NULL DEFAULT 'standard',
@@ -124,7 +135,7 @@ INSERT INTO neo_v3.protocol_state (id, active_protocol)
 VALUES (1, 'standard')
 ON CONFLICT (id) DO NOTHING;
 
--- 8. Auditoría de Herramientas (sin censurar texto conversacional)
+-- 9. Auditoría de Herramientas y Consumo
 CREATE TABLE IF NOT EXISTS neo_v3.tool_audit (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     session_id TEXT NOT NULL,

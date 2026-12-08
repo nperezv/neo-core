@@ -6,13 +6,14 @@
 
 ---
 
-## Por qué nace `neo-core` (Paso 0)
+## Por qué nace `neo-core` (Paso 0 -> Mark I)
 
 Este proyecto sustituye la arquitectura previa basada en n8n (`NEO-Command-Center-v2.5.1-Stability.json`) por un núcleo limpio en **Python**:
 
 - **Sin jaulas lógicas ni respuestas preprogramadas:** desaparecen los enrutadores por regex, las respuestas de plantilla fija y los bloqueos post-respuesta que impedían pensar al modelo.
 - **Sin depender del PC Gaming 24/7:** el cerebro cognitivo corre vía API con tope de gasto mensual y `neo-core` vive en un contenedor ligero en tu servidor siempre encendido (junto a PostgreSQL y Home Assistant).
 - **Determinismo donde corresponde:** la verificación física de dispositivos, la seguridad de envío de correos (*borrador -> lectura -> aprobación -> envío*) y los permisos de sistema viven en el código de las herramientas, dejando al modelo total libertad para razonar y conversar.
+- **Mark I listo para probar:** adaptador nativo de Anthropic (`Haiku` + `Sonnet` con *Prompt Caching*), bucle agéntico abierto, **Web HUD** (`/`), conector opcional de **Telegram** (con soporte de imágenes), despertador conversacional, cola nocturna y guía de despliegue en Proxmox ([`deploy/PROXMOX_DEPLOY.md`](deploy/PROXMOX_DEPLOY.md)).
 
 ---
 

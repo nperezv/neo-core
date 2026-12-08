@@ -1,9 +1,11 @@
-"""Multi-tier LLM router supporting OpenRouter, direct OpenAI-compatible APIs, and local Ollama."""
+"""Unified multi-provider LLM router (Anthropic native with Prompt Caching + OpenAI-compatible)."""
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
 from neo_core.config import Settings
@@ -18,9 +20,78 @@ class ModelTier(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class ImageAttachment:
+    """Base64 image payload for multimodal vision queries."""
+
+    media_type: str
+    base64_data: str
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDefinition:
+    """Provider-neutral JSON-Schema tool specification."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCall:
+    """Normalized tool invocation requested by an LLM."""
+
+    id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResult:
+    """Normalized tool output returned to the LLM."""
+
+    tool_call_id: str
+    name: str
+    content: str
+    is_error: bool = False
+
+
+@dataclass(slots=True)
+class ChatMessage:
+    """Provider-neutral conversation turn."""
+
+    role: str  # "user" | "assistant" | "tool_results"
+    text: str = ""
+    images: list[ImageAttachment] = field(default_factory=list)
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    tool_results: list[ToolResult] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class TokenUsage:
+    """Normalized token and prompt-cache usage metrics."""
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_creation_tokens: int = 0
+
+
+@dataclass(slots=True)
+class LLMResponse:
+    """Normalized model output across Anthropic and OpenAI-compatible backends."""
+
+    text: str
+    tool_calls: list[ToolCall]
+    model: str
+    provider: str
+    usage: TokenUsage
+
+
+@dataclass(frozen=True, slots=True)
 class ModelEndpoint:
     """Resolved model identifier and API endpoint parameters."""
 
+    provider: str
     tier: ModelTier
     model: str
     base_url: str
@@ -28,11 +99,12 @@ class ModelEndpoint:
 
 
 class LLMRouter:
-    """Routes chat and tool-calling requests across fast, engineer, and local tiers."""
+    """Routes completions across Anthropic native (cached) and OpenAI-compatible backends."""
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
-        self._clients: dict[tuple[str, str], AsyncOpenAI] = {}
+        self._openai_clients: dict[tuple[str, str], AsyncOpenAI] = {}
+        self._anthropic_clients: dict[tuple[str, str], AsyncAnthropic] = {}
 
     def resolve_endpoint(
         self,
@@ -40,9 +112,10 @@ class LLMRouter:
         *,
         private_mode: bool = False,
     ) -> ModelEndpoint:
-        """Select the target model and endpoint for the given tier and privacy mode."""
+        """Select provider, model, and endpoint parameters for the given tier and privacy mode."""
         if private_mode or tier == ModelTier.LOCAL:
             return ModelEndpoint(
+                provider="openai",
                 tier=ModelTier.LOCAL,
                 model=self._settings.local_model,
                 base_url=self._settings.local_ollama_url,
@@ -55,58 +128,308 @@ class LLMRouter:
             else self._settings.model_fast
         )
         return ModelEndpoint(
+            provider=self._settings.resolved_provider,
             tier=tier,
             model=model,
             base_url=self._settings.llm_base_url,
             api_key=self._settings.llm_api_key,
         )
 
-    def _get_client(self, endpoint: ModelEndpoint) -> AsyncOpenAI:
-        cache_key = (endpoint.base_url, endpoint.api_key)
-        if cache_key not in self._clients:
+    def _get_anthropic_client(self, endpoint: ModelEndpoint) -> AsyncAnthropic:
+        key = (endpoint.base_url, endpoint.api_key)
+        if key not in self._anthropic_clients:
+            kwargs: dict[str, Any] = {
+                "api_key": endpoint.api_key,
+                "timeout": self._settings.llm_timeout_seconds,
+            }
+            if endpoint.base_url and "anthropic.com" in endpoint.base_url:
+                kwargs["base_url"] = endpoint.base_url.rstrip("/")
+            self._anthropic_clients[key] = AsyncAnthropic(**kwargs)
+        return self._anthropic_clients[key]
+
+    def _get_openai_client(self, endpoint: ModelEndpoint) -> AsyncOpenAI:
+        key = (endpoint.base_url, endpoint.api_key)
+        if key not in self._openai_clients:
             headers = (
                 {"X-Title": "NEO-Core"}
                 if "openrouter.ai" in endpoint.base_url
-                else {}
+                else None
             )
-            self._clients[cache_key] = AsyncOpenAI(
+            self._openai_clients[key] = AsyncOpenAI(
                 base_url=endpoint.base_url,
                 api_key=endpoint.api_key or "missing-key",
                 timeout=self._settings.llm_timeout_seconds,
-                default_headers=headers or None,
+                default_headers=headers,
             )
-        return self._clients[cache_key]
+        return self._openai_clients[key]
 
     async def complete(
         self,
-        messages: list[dict[str, Any]],
+        messages: list[ChatMessage],
         *,
+        system_prompt: str = "",
+        tools: list[ToolDefinition] | None = None,
         tier: ModelTier = ModelTier.FAST,
         private_mode: bool = False,
-        tools: list[dict[str, Any]] | None = None,
         temperature: float = 0.4,
-    ) -> Any:
-        """Execute a chat completion request against the resolved tier endpoint."""
+        max_tokens: int = 2048,
+    ) -> LLMResponse:
+        """Execute a chat completion with optional tool calling and prompt caching."""
         endpoint = self.resolve_endpoint(tier=tier, private_mode=private_mode)
         if endpoint.tier != ModelTier.LOCAL and not self._settings.llm_configured:
             raise RuntimeError(
-                "LLM API key is not configured. Set NEO_LLM_API_KEY in your .env file."
+                "La API key del modelo no está configurada. Define NEO_LLM_API_KEY en .env."
             )
 
-        client = self._get_client(endpoint)
+        if endpoint.provider == "anthropic":
+            return await self._complete_anthropic(
+                endpoint=endpoint,
+                messages=messages,
+                system_prompt=system_prompt,
+                tools=tools or [],
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+        return await self._complete_openai(
+            endpoint=endpoint,
+            messages=messages,
+            system_prompt=system_prompt,
+            tools=tools or [],
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+
+    async def _complete_anthropic(
+        self,
+        *,
+        endpoint: ModelEndpoint,
+        messages: list[ChatMessage],
+        system_prompt: str,
+        tools: list[ToolDefinition],
+        temperature: float,
+        max_tokens: int,
+    ) -> LLMResponse:
+        client = self._get_anthropic_client(endpoint)
+        anthropic_messages = _to_anthropic_messages(messages)
+
         kwargs: dict[str, Any] = {
             "model": endpoint.model,
-            "messages": messages,
+            "max_tokens": max_tokens,
             "temperature": temperature,
+            "messages": anthropic_messages,
+        }
+        if system_prompt:
+            kwargs["system"] = [
+                {
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        if tools:
+            serialized_tools = [
+                {
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
+                }
+                for t in tools
+            ]
+            serialized_tools[-1]["cache_control"] = {"type": "ephemeral"}
+            kwargs["tools"] = serialized_tools
+
+        raw = await client.messages.create(**kwargs)
+        text_parts: list[str] = []
+        tool_calls: list[ToolCall] = []
+        for block in raw.content:
+            btype = getattr(block, "type", "")
+            if btype == "text":
+                text_parts.append(block.text)
+            elif btype == "tool_use":
+                args = block.input if isinstance(block.input, dict) else {}
+                tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=args))
+
+        usage_obj = getattr(raw, "usage", None)
+        usage = TokenUsage(
+            input_tokens=getattr(usage_obj, "input_tokens", 0) or 0,
+            output_tokens=getattr(usage_obj, "output_tokens", 0) or 0,
+            cache_read_tokens=getattr(usage_obj, "cache_read_input_tokens", 0) or 0,
+            cache_creation_tokens=getattr(usage_obj, "cache_creation_input_tokens", 0) or 0,
+        )
+        return LLMResponse(
+            text="\n".join(p for p in text_parts if p).strip(),
+            tool_calls=tool_calls,
+            model=getattr(raw, "model", endpoint.model),
+            provider="anthropic",
+            usage=usage,
+        )
+
+    async def _complete_openai(
+        self,
+        *,
+        endpoint: ModelEndpoint,
+        messages: list[ChatMessage],
+        system_prompt: str,
+        tools: list[ToolDefinition],
+        temperature: float,
+        max_tokens: int,
+    ) -> LLMResponse:
+        client = self._get_openai_client(endpoint)
+        openai_messages = _to_openai_messages(messages, system_prompt)
+
+        kwargs: dict[str, Any] = {
+            "model": endpoint.model,
+            "messages": openai_messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
         }
         if tools:
-            kwargs["tools"] = tools
+            kwargs["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    },
+                }
+                for t in tools
+            ]
             kwargs["tool_choice"] = "auto"
 
-        return await client.chat.completions.create(**kwargs)
+        raw = await client.chat.completions.create(**kwargs)
+        choice = raw.choices[0].message
+        tool_calls: list[ToolCall] = []
+        for tc in getattr(choice, "tool_calls", None) or []:
+            try:
+                parsed_args = json.loads(tc.function.arguments or "{}")
+            except json.JSONDecodeError:
+                parsed_args = {}
+            tool_calls.append(
+                ToolCall(
+                    id=tc.id,
+                    name=tc.function.name,
+                    arguments=parsed_args if isinstance(parsed_args, dict) else {},
+                )
+            )
+
+        usage_obj = getattr(raw, "usage", None)
+        usage = TokenUsage(
+            input_tokens=getattr(usage_obj, "prompt_tokens", 0) or 0,
+            output_tokens=getattr(usage_obj, "completion_tokens", 0) or 0,
+        )
+        return LLMResponse(
+            text=(choice.content or "").strip(),
+            tool_calls=tool_calls,
+            model=getattr(raw, "model", endpoint.model),
+            provider=endpoint.provider,
+            usage=usage,
+        )
 
     async def close(self) -> None:
         """Close underlying async HTTP clients."""
-        for client in self._clients.values():
+        for client in self._openai_clients.values():
             await client.close()
-        self._clients.clear()
+        self._openai_clients.clear()
+        for client in self._anthropic_clients.values():
+            await client.close()
+        self._anthropic_clients.clear()
+
+
+def _to_anthropic_messages(messages: list[ChatMessage]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for msg in messages:
+        if msg.role == "user":
+            blocks: list[dict[str, Any]] = [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img.media_type,
+                        "data": img.base64_data,
+                    },
+                }
+                for img in msg.images
+            ]
+            if msg.text:
+                blocks.append({"type": "text", "text": msg.text})
+            converted.append({"role": "user", "content": blocks or [{"type": "text", "text": ""}]})
+        elif msg.role == "assistant":
+            blocks = []
+            if msg.text:
+                blocks.append({"type": "text", "text": msg.text})
+            for tc in msg.tool_calls:
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": tc.id,
+                        "name": tc.name,
+                        "input": tc.arguments,
+                    }
+                )
+            converted.append(
+                {"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]}
+            )
+        elif msg.role == "tool_results":
+            converted.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": r.tool_call_id,
+                            "content": r.content,
+                            "is_error": r.is_error,
+                        }
+                        for r in msg.tool_results
+                    ],
+                }
+            )
+    return converted
+
+
+def _to_openai_messages(
+    messages: list[ChatMessage], system_prompt: str
+) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    if system_prompt:
+        converted.append({"role": "system", "content": system_prompt})
+
+    for msg in messages:
+        if msg.role == "user":
+            if msg.images:
+                parts: list[dict[str, Any]] = [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{img.media_type};base64,{img.base64_data}"},
+                    }
+                    for img in msg.images
+                ]
+                if msg.text:
+                    parts.append({"type": "text", "text": msg.text})
+                converted.append({"role": "user", "content": parts})
+            else:
+                converted.append({"role": "user", "content": msg.text})
+        elif msg.role == "assistant":
+            entry: dict[str, Any] = {"role": "assistant", "content": msg.text or None}
+            if msg.tool_calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)},
+                    }
+                    for tc in msg.tool_calls
+                ]
+            converted.append(entry)
+        elif msg.role == "tool_results":
+            for r in msg.tool_results:
+                converted.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": r.tool_call_id,
+                        "content": r.content,
+                    }
+                )
+    return converted

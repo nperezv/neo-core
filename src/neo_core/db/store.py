@@ -1,0 +1,830 @@
+"""Unified async persistence layer with PostgresStore (neo_v3) and InMemoryStore fallback."""
+
+import json
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+
+def _iso(val: Any) -> Any:
+    if isinstance(val, datetime | date | time):
+        return val.isoformat()
+    return val
+
+
+def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: _iso(v) for k, v in row.items()}
+
+
+def default_wake_actions() -> dict[str, Any]:
+    """Return default Home Assistant wake-up actions payload."""
+    return {
+        "lights": {
+            "enabled": True,
+            "mode": "gradual",
+            "target": "salon",
+            "brightness_pct": 40,
+        },
+        "music": {"enabled": False, "media_player": "", "source": ""},
+        "morning_briefing": True,
+        "include_night_events": True,
+        "include_weather_advice": True,
+    }
+
+
+class NeoStore(Protocol):
+    """Persistence interface shared by PostgresStore and InMemoryStore."""
+
+    async def initialize(self) -> None: ...
+    async def close(self) -> None: ...
+
+    # Chat history
+    async def append_message(
+        self, session_id: str, role: str, content: str, channel: str = "web"
+    ) -> None: ...
+    async def get_recent_messages(
+        self, session_id: str, limit: int = 16
+    ) -> list[dict[str, Any]]: ...
+
+    # Projects
+    async def upsert_project(
+        self,
+        slug: str,
+        name: str,
+        description: str = "",
+        repo_path: str = "",
+        status: str = "active",
+    ) -> dict[str, Any]: ...
+    async def list_projects(self, status: str | None = "active") -> list[dict[str, Any]]: ...
+
+    # Memories
+    async def save_memory(
+        self,
+        kind: str,
+        title: str,
+        body: str,
+        project_slug: str | None = None,
+        source: str = "conversation",
+    ) -> dict[str, Any]: ...
+    async def search_memories(self, query: str = "", limit: int = 8) -> list[dict[str, Any]]: ...
+
+    # Agenda & reminders
+    async def create_agenda_item(
+        self,
+        kind: str,
+        title: str,
+        due_at: datetime | None = None,
+        details: str = "",
+        project_slug: str | None = None,
+    ) -> dict[str, Any]: ...
+    async def list_agenda_items(
+        self, status: str = "pendiente", limit: int = 20
+    ) -> list[dict[str, Any]]: ...
+    async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None: ...
+    async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]: ...
+
+    # Wake schedules
+    async def create_wake_schedule(
+        self,
+        wake_time: time,
+        *,
+        label: str = "Despertador principal",
+        days_of_week: list[int] | None = None,
+        one_shot_date: date | None = None,
+        actions: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    async def list_wake_schedules(self, enabled_only: bool = True) -> list[dict[str, Any]]: ...
+    async def mark_wake_triggered(self, schedule_id: int, triggered_at: datetime) -> None: ...
+
+    # Night events & morning digest
+    async def enqueue_event(
+        self,
+        source: str,
+        severity: str,
+        title: str,
+        delivery_status: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    async def get_queued_events(self, limit: int = 30) -> list[dict[str, Any]]: ...
+    async def mark_events_delivered(self, event_ids: list[int], delivered_at: datetime) -> int: ...
+
+    # Drafts (HITL)
+    async def create_draft(
+        self, channel: str, recipient: str, subject: str, body: str
+    ) -> dict[str, Any]: ...
+    async def list_drafts(self, status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        ...
+
+    # Audit
+    async def record_tool_audit(
+        self,
+        session_id: str,
+        model_used: str,
+        tool_name: str,
+        ok: bool,
+        duration_ms: int,
+        summary: dict[str, Any] | None = None,
+    ) -> None: ...
+
+
+class InMemoryStore:
+    """Zero-dependency async store for local dev and unit tests without PostgreSQL."""
+
+    def __init__(self, timezone: str = "Europe/Madrid") -> None:
+        self._tz = ZoneInfo(timezone)
+        self._seq: dict[str, int] = {}
+        self.chat_history: list[dict[str, Any]] = []
+        self.projects: dict[str, dict[str, Any]] = {}
+        self.memories: list[dict[str, Any]] = []
+        self.agenda: list[dict[str, Any]] = []
+        self.wake_schedules: list[dict[str, Any]] = []
+        self.events_queue: list[dict[str, Any]] = []
+        self.drafts: list[dict[str, Any]] = []
+        self.tool_audit: list[dict[str, Any]] = []
+
+    def _next_id(self, table: str) -> int:
+        val = self._seq.get(table, 0) + 1
+        self._seq[table] = val
+        return val
+
+    def _now(self) -> datetime:
+        return datetime.now(self._tz)
+
+    async def initialize(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+    async def append_message(
+        self, session_id: str, role: str, content: str, channel: str = "web"
+    ) -> None:
+        self.chat_history.append(
+            {
+                "id": self._next_id("chat"),
+                "session_id": session_id,
+                "role": role,
+                "content": content,
+                "channel": channel,
+                "created_at": self._now().isoformat(),
+            }
+        )
+
+    async def get_recent_messages(
+        self, session_id: str, limit: int = 16
+    ) -> list[dict[str, Any]]:
+        filtered = [m for m in self.chat_history if m["session_id"] == session_id]
+        return filtered[-limit:]
+
+    async def upsert_project(
+        self,
+        slug: str,
+        name: str,
+        description: str = "",
+        repo_path: str = "",
+        status: str = "active",
+    ) -> dict[str, Any]:
+        now_iso = self._now().isoformat()
+        existing = self.projects.get(slug)
+        if existing:
+            existing.update(
+                {
+                    "name": name,
+                    "description": description or existing["description"],
+                    "repo_path": repo_path or existing["repo_path"],
+                    "status": status,
+                    "updated_at": now_iso,
+                }
+            )
+            return dict(existing)
+
+        record = {
+            "id": self._next_id("projects"),
+            "slug": slug,
+            "name": name,
+            "description": description,
+            "repo_path": repo_path,
+            "status": status,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+        self.projects[slug] = record
+        return dict(record)
+
+    async def list_projects(self, status: str | None = "active") -> list[dict[str, Any]]:
+        items = list(self.projects.values())
+        if status:
+            items = [p for p in items if p["status"] == status]
+        return items
+
+    async def save_memory(
+        self,
+        kind: str,
+        title: str,
+        body: str,
+        project_slug: str | None = None,
+        source: str = "conversation",
+    ) -> dict[str, Any]:
+        now_iso = self._now().isoformat()
+        record = {
+            "id": self._next_id("memories"),
+            "project_slug": project_slug,
+            "kind": kind,
+            "title": title,
+            "body": body,
+            "source": source,
+            "created_at": now_iso,
+        }
+        self.memories.append(record)
+        return dict(record)
+
+    async def search_memories(self, query: str = "", limit: int = 8) -> list[dict[str, Any]]:
+        terms = [t.lower() for t in query.split() if t.strip()]
+        if not terms:
+            return list(reversed(self.memories))[:limit]
+        matches = []
+        for m in reversed(self.memories):
+            hay = f"{m['title']} {m['body']} {m.get('project_slug') or ''}".lower()
+            if any(term in hay for term in terms):
+                matches.append(m)
+            if len(matches) >= limit:
+                break
+        return matches
+
+    async def create_agenda_item(
+        self,
+        kind: str,
+        title: str,
+        due_at: datetime | None = None,
+        details: str = "",
+        project_slug: str | None = None,
+    ) -> dict[str, Any]:
+        record = {
+            "id": self._next_id("agenda"),
+            "kind": kind,
+            "title": title,
+            "details": details,
+            "project_slug": project_slug,
+            "due_at": due_at.isoformat() if due_at else None,
+            "status": "pendiente",
+            "created_at": self._now().isoformat(),
+            "closed_at": None,
+        }
+        self.agenda.append(record)
+        return dict(record)
+
+    async def list_agenda_items(
+        self, status: str = "pendiente", limit: int = 20
+    ) -> list[dict[str, Any]]:
+        items = (
+            self.agenda
+            if status == "todas"
+            else [a for a in self.agenda if a["status"] == status]
+        )
+        return items[:limit]
+
+    async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None:
+        for item in self.agenda:
+            if item["id"] == item_id and item["status"] == "pendiente":
+                item["status"] = status
+                item["closed_at"] = self._now().isoformat()
+                return dict(item)
+        return None
+
+    async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]:
+        claimed: list[dict[str, Any]] = []
+        for item in self.agenda:
+            if item["kind"] != "recordatorio" or item["status"] != "pendiente":
+                continue
+            due_raw = item.get("due_at")
+            if not due_raw:
+                continue
+            due_dt = datetime.fromisoformat(due_raw)
+            if due_dt <= now:
+                item["status"] = "notificado"
+                item["closed_at"] = now.isoformat()
+                claimed.append(dict(item))
+        return claimed
+
+    async def create_wake_schedule(
+        self,
+        wake_time: time,
+        *,
+        label: str = "Despertador principal",
+        days_of_week: list[int] | None = None,
+        one_shot_date: date | None = None,
+        actions: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        record = {
+            "id": self._next_id("wake"),
+            "label": label,
+            "wake_time": wake_time.strftime("%H:%M:%S"),
+            "days_of_week": days_of_week if days_of_week is not None else [1, 2, 3, 4, 5],
+            "one_shot_date": one_shot_date.isoformat() if one_shot_date else None,
+            "enabled": True,
+            "actions": actions or default_wake_actions(),
+            "last_triggered_at": None,
+            "created_at": self._now().isoformat(),
+        }
+        self.wake_schedules.append(record)
+        return dict(record)
+
+    async def list_wake_schedules(self, enabled_only: bool = True) -> list[dict[str, Any]]:
+        if enabled_only:
+            return [w for w in self.wake_schedules if w["enabled"]]
+        return list(self.wake_schedules)
+
+    async def mark_wake_triggered(self, schedule_id: int, triggered_at: datetime) -> None:
+        for w in self.wake_schedules:
+            if w["id"] == schedule_id:
+                w["last_triggered_at"] = triggered_at.isoformat()
+                if w.get("one_shot_date"):
+                    w["enabled"] = False
+
+    async def enqueue_event(
+        self,
+        source: str,
+        severity: str,
+        title: str,
+        delivery_status: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        record = {
+            "id": self._next_id("events"),
+            "source": source,
+            "severity": severity,
+            "title": title,
+            "payload": payload or {},
+            "delivery_status": delivery_status,
+            "occurred_at": self._now().isoformat(),
+            "delivered_at": None,
+        }
+        self.events_queue.append(record)
+        return dict(record)
+
+    async def get_queued_events(self, limit: int = 30) -> list[dict[str, Any]]:
+        queued = [
+            e
+            for e in self.events_queue
+            if e["delivery_status"] in {"queued_for_morning", "pending"}
+        ]
+        return queued[:limit]
+
+    async def mark_events_delivered(self, event_ids: list[int], delivered_at: datetime) -> int:
+        id_set = set(event_ids)
+        count = 0
+        for e in self.events_queue:
+            if e["id"] in id_set:
+                e["delivery_status"] = "delivered"
+                e["delivered_at"] = delivered_at.isoformat()
+                count += 1
+        return count
+
+    async def create_draft(
+        self, channel: str, recipient: str, subject: str, body: str
+    ) -> dict[str, Any]:
+        record = {
+            "id": self._next_id("drafts"),
+            "channel": channel,
+            "recipient": recipient,
+            "subject": subject,
+            "body": body,
+            "status": "pending_review",
+            "created_at": self._now().isoformat(),
+        }
+        self.drafts.append(record)
+        return dict(record)
+
+    async def list_drafts(self, status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        items = [d for d in reversed(self.drafts) if not status or d["status"] == status]
+        return items[:limit]
+
+    async def record_tool_audit(
+        self,
+        session_id: str,
+        model_used: str,
+        tool_name: str,
+        ok: bool,
+        duration_ms: int,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        self.tool_audit.append(
+            {
+                "id": self._next_id("audit"),
+                "session_id": session_id,
+                "model_used": model_used,
+                "tool_name": tool_name,
+                "ok": ok,
+                "duration_ms": duration_ms,
+                "summary": summary or {},
+                "created_at": self._now().isoformat(),
+            }
+        )
+
+
+class PostgresStore:
+    """Async PostgreSQL repository backed by schema neo_v3."""
+
+    def __init__(self, dsn: str, schema_sql_path: Path | None = None) -> None:
+        self._dsn = dsn
+        self._schema_sql_path = schema_sql_path
+        self._pool: AsyncConnectionPool | None = None
+
+    async def initialize(self) -> None:
+        self._pool = AsyncConnectionPool(
+            conninfo=self._dsn,
+            min_size=1,
+            max_size=6,
+            open=False,
+            kwargs={"row_factory": dict_row},
+        )
+        await self._pool.open()
+        if self._schema_sql_path and self._schema_sql_path.exists():
+            sql = self._schema_sql_path.read_text(encoding="utf-8")
+            async with self._pool.connection() as conn:
+                await conn.execute(sql)
+
+    async def close(self) -> None:
+        if self._pool:
+            await self._pool.close()
+            self._pool = None
+
+    def _require_pool(self) -> AsyncConnectionPool:
+        if self._pool is None:
+            raise RuntimeError("PostgresStore has not been initialized.")
+        return self._pool
+
+    async def append_message(
+        self, session_id: str, role: str, content: str, channel: str = "web"
+    ) -> None:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            await conn.execute(
+                "INSERT INTO neo_v3.chat_history (session_id, role, content, channel) "
+                "VALUES (%s, %s, %s, %s)",
+                (session_id, role, content, channel),
+            )
+
+    async def get_recent_messages(
+        self, session_id: str, limit: int = 16
+    ) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id, session_id, role, content, channel, created_at "
+                "FROM neo_v3.chat_history WHERE session_id = %s "
+                "ORDER BY id DESC LIMIT %s",
+                (session_id, limit),
+            )
+            rows = await cur.fetchall()
+        return [_normalize_row(r) for r in reversed(rows)]
+
+    async def upsert_project(
+        self,
+        slug: str,
+        name: str,
+        description: str = "",
+        repo_path: str = "",
+        status: str = "active",
+    ) -> dict[str, Any]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO neo_v3.projects (slug, name, description, repo_path, status)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (slug) DO UPDATE SET
+                    name = EXCLUDED.name,
+                    description = CASE WHEN EXCLUDED.description <> '' THEN EXCLUDED.description
+                                       ELSE neo_v3.projects.description END,
+                    repo_path = CASE WHEN EXCLUDED.repo_path <> '' THEN EXCLUDED.repo_path
+                                     ELSE neo_v3.projects.repo_path END,
+                    status = EXCLUDED.status,
+                    updated_at = now()
+                RETURNING id, slug, name, description, repo_path, status, created_at, updated_at
+                """,
+                (slug, name, description, repo_path, status),
+            )
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else {}
+
+    async def list_projects(self, status: str | None = "active") -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            if status:
+                cur = await conn.execute(
+                    "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
+                    "FROM neo_v3.projects WHERE status = %s ORDER BY updated_at DESC",
+                    (status,),
+                )
+            else:
+                cur = await conn.execute(
+                    "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
+                    "FROM neo_v3.projects ORDER BY updated_at DESC"
+                )
+            rows = await cur.fetchall()
+        return [_normalize_row(r) for r in rows]
+
+    async def save_memory(
+        self,
+        kind: str,
+        title: str,
+        body: str,
+        project_slug: str | None = None,
+        source: str = "conversation",
+    ) -> dict[str, Any]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            project_id = None
+            if project_slug:
+                pcur = await conn.execute(
+                    "SELECT id FROM neo_v3.projects WHERE slug = %s", (project_slug,)
+                )
+                prow = await pcur.fetchone()
+                if prow:
+                    project_id = prow["id"]
+            cur = await conn.execute(
+                """
+                INSERT INTO neo_v3.memories (project_id, kind, title, body, source)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id, project_id, kind, title, body, source, created_at
+                """,
+                (project_id, kind, title, body, source),
+            )
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else {}
+
+    async def search_memories(self, query: str = "", limit: int = 8) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        cleaned = query.strip()
+        async with pool.connection() as conn:
+            if not cleaned:
+                cur = await conn.execute(
+                    "SELECT id, project_id, kind, title, body, source, created_at "
+                    "FROM neo_v3.memories ORDER BY created_at DESC LIMIT %s",
+                    (limit,),
+                )
+            else:
+                cur = await conn.execute(
+                    """
+                    SELECT id, project_id, kind, title, body, source, created_at
+                    FROM neo_v3.memories
+                    WHERE search_tsv @@ websearch_to_tsquery('spanish', %s)
+                       OR title ILIKE %s OR body ILIKE %s
+                    ORDER BY ts_rank(search_tsv, websearch_to_tsquery('spanish', %s)) DESC,
+                             created_at DESC
+                    LIMIT %s
+                    """,
+                    (cleaned, f"%{cleaned}%", f"%{cleaned}%", cleaned, limit),
+                )
+            rows = await cur.fetchall()
+        return [_normalize_row(r) for r in rows]
+
+    async def create_agenda_item(
+        self,
+        kind: str,
+        title: str,
+        due_at: datetime | None = None,
+        details: str = "",
+        project_slug: str | None = None,
+    ) -> dict[str, Any]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            project_id = None
+            if project_slug:
+                pcur = await conn.execute(
+                    "SELECT id FROM neo_v3.projects WHERE slug = %s", (project_slug,)
+                )
+                prow = await pcur.fetchone()
+                if prow:
+                    project_id = prow["id"]
+            cur = await conn.execute(
+                """
+                INSERT INTO neo_v3.agenda (project_id, kind, title, due_at, details)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id, project_id, kind, title, due_at, details, status, created_at
+                """,
+                (project_id, kind, title, due_at, details),
+            )
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else {}
+
+    async def list_agenda_items(
+        self, status: str = "pendiente", limit: int = 20
+    ) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            if status == "todas":
+                cur = await conn.execute(
+                    "SELECT id, kind, title, due_at, details, status, created_at "
+                    "FROM neo_v3.agenda ORDER BY due_at ASC NULLS LAST, id DESC LIMIT %s",
+                    (limit,),
+                )
+            else:
+                cur = await conn.execute(
+                    "SELECT id, kind, title, due_at, details, status, created_at "
+                    "FROM neo_v3.agenda WHERE status = %s "
+                    "ORDER BY due_at ASC NULLS LAST, id DESC LIMIT %s",
+                    (status, limit),
+                )
+            rows = await cur.fetchall()
+        return [_normalize_row(r) for r in rows]
+
+    async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE neo_v3.agenda SET status = %s, closed_at = now()
+                WHERE id = %s AND status = 'pendiente' AND %s IN ('completado', 'cancelado')
+                RETURNING id, kind, title, status, closed_at
+                """,
+                (status, item_id, status),
+            )
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else None
+
+    async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                WITH due AS (
+                    SELECT id FROM neo_v3.agenda
+                    WHERE kind = 'recordatorio' AND status = 'pendiente' AND due_at <= %s
+                    ORDER BY due_at, id FOR UPDATE SKIP LOCKED
+                )
+                UPDATE neo_v3.agenda a
+                SET status = 'notificado', closed_at = %s
+                FROM due WHERE a.id = due.id
+                RETURNING a.id, a.title, a.details, a.due_at, a.status
+                """,
+                (now, now),
+            )
+            rows = await cur.fetchall()
+        return [_normalize_row(r) for r in rows]
+
+    async def create_wake_schedule(
+        self,
+        wake_time: time,
+        *,
+        label: str = "Despertador principal",
+        days_of_week: list[int] | None = None,
+        one_shot_date: date | None = None,
+        actions: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        pool = self._require_pool()
+        days = days_of_week if days_of_week is not None else [1, 2, 3, 4, 5]
+        action_json = json.dumps(actions or default_wake_actions())
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO neo_v3.wake_schedules
+                    (label, wake_time, days_of_week, one_shot_date, actions)
+                VALUES (%s, %s, %s, %s, %s::jsonb)
+                RETURNING id, label, wake_time, days_of_week, one_shot_date, enabled,
+                          actions, last_triggered_at, created_at
+                """,
+                (label, wake_time, days, one_shot_date, action_json),
+            )
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else {}
+
+    async def list_wake_schedules(self, enabled_only: bool = True) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            if enabled_only:
+                cur = await conn.execute(
+                    "SELECT id, label, wake_time, days_of_week, one_shot_date, enabled, "
+                    "actions, last_triggered_at FROM neo_v3.wake_schedules "
+                    "WHERE enabled = true ORDER BY wake_time"
+                )
+            else:
+                cur = await conn.execute(
+                    "SELECT id, label, wake_time, days_of_week, one_shot_date, enabled, "
+                    "actions, last_triggered_at FROM neo_v3.wake_schedules ORDER BY wake_time"
+                )
+            rows = await cur.fetchall()
+        return [_normalize_row(r) for r in rows]
+
+    async def mark_wake_triggered(self, schedule_id: int, triggered_at: datetime) -> None:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            await conn.execute(
+                """
+                UPDATE neo_v3.wake_schedules
+                SET last_triggered_at = %s,
+                    enabled = CASE WHEN one_shot_date IS NOT NULL THEN false ELSE enabled END
+                WHERE id = %s
+                """,
+                (triggered_at, schedule_id),
+            )
+
+    async def enqueue_event(
+        self,
+        source: str,
+        severity: str,
+        title: str,
+        delivery_status: str,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO neo_v3.events_queue (source, severity, title, payload, delivery_status)
+                VALUES (%s, %s, %s, %s::jsonb, %s)
+                RETURNING id, source, severity, title, payload, delivery_status, occurred_at
+                """,
+                (source, severity, title, json.dumps(payload or {}), delivery_status),
+            )
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else {}
+
+    async def get_queued_events(self, limit: int = 30) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT id, source, severity, title, payload, delivery_status, occurred_at
+                FROM neo_v3.events_queue
+                WHERE delivery_status IN ('queued_for_morning', 'pending')
+                ORDER BY occurred_at ASC LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = await cur.fetchall()
+        return [_normalize_row(r) for r in rows]
+
+    async def mark_events_delivered(self, event_ids: list[int], delivered_at: datetime) -> int:
+        if not event_ids:
+            return 0
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE neo_v3.events_queue
+                SET delivery_status = 'delivered', delivered_at = %s
+                WHERE id = ANY(%s)
+                """,
+                (delivered_at, event_ids),
+            )
+            return cur.rowcount or 0
+
+    async def create_draft(
+        self, channel: str, recipient: str, subject: str, body: str
+    ) -> dict[str, Any]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                """
+                INSERT INTO neo_v3.drafts (channel, recipient, subject, body, status)
+                VALUES (%s, %s, %s, %s, 'pending_review')
+                RETURNING id, channel, recipient, subject, body, status, created_at
+                """,
+                (channel, recipient, subject, body),
+            )
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else {}
+
+    async def list_drafts(self, status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            if status:
+                cur = await conn.execute(
+                    "SELECT id, channel, recipient, subject, body, status, created_at "
+                    "FROM neo_v3.drafts WHERE status = %s ORDER BY id DESC LIMIT %s",
+                    (status, limit),
+                )
+            else:
+                cur = await conn.execute(
+                    "SELECT id, channel, recipient, subject, body, status, created_at "
+                    "FROM neo_v3.drafts ORDER BY id DESC LIMIT %s",
+                    (limit,),
+                )
+            rows = await cur.fetchall()
+        return [_normalize_row(r) for r in rows]
+
+    async def record_tool_audit(
+        self,
+        session_id: str,
+        model_used: str,
+        tool_name: str,
+        ok: bool,
+        duration_ms: int,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            await conn.execute(
+                """
+                INSERT INTO neo_v3.tool_audit
+                    (session_id, model_used, tool_name, ok, duration_ms, summary)
+                VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                """,
+                (session_id, model_used, tool_name, ok, duration_ms, json.dumps(summary or {})),
+            )

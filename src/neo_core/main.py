@@ -1,7 +1,9 @@
 """FastAPI entrypoint for NEO Core (Mark I + Voice & HA Satellite readiness)."""
 
+import asyncio
 import json
 import logging
+import re
 import time as time_mod
 import uuid
 from contextlib import asynccontextmanager
@@ -30,6 +32,41 @@ from neo_core.voice.tts import AudioClipStore, EdgeTTSEngine, Synthesizer, Voice
 logger = logging.getLogger(__name__)
 _PACKAGE_ROOT = Path(__file__).resolve().parent
 _REPO_ROOT = _PACKAGE_ROOT.parent.parent
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def _build_mp3_response(audio: bytes, range_header: str | None) -> Response:
+    """Serve MP3 audio with HTTP byte-range support for Chromecast and HTML5 audio."""
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=3600",
+    }
+    total = len(audio)
+    if range_header and total > 0:
+        match = _RANGE_RE.match(range_header.strip())
+        if match:
+            start_str, end_str = match.groups()
+            if start_str == "" and end_str != "":
+                start = max(0, total - int(end_str))
+                end = total - 1
+            elif start_str != "":
+                start = int(start_str)
+                end = int(end_str) if end_str else total - 1
+            else:
+                start, end = 0, total - 1
+            end = min(end, total - 1)
+            if start >= total or start > end:
+                return Response(
+                    status_code=416,
+                    headers={**base_headers, "Content-Range": f"bytes */{total}"},
+                )
+            return Response(
+                content=audio[start : end + 1],
+                status_code=206,
+                media_type="audio/mpeg",
+                headers={**base_headers, "Content-Range": f"bytes {start}-{end}/{total}"},
+            )
+    return Response(content=audio, media_type="audio/mpeg", headers=base_headers)
 
 
 def _resolve_schema_sql() -> Path | None:
@@ -146,8 +183,40 @@ class AppContainer:
             voice=settings.tts_voice, rate=settings.tts_rate
         )
         self.clips = AudioClipStore()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.broadcaster = VoiceBroadcaster(settings, self.tts, self.clips, self.ha)
         self._rebuild_runtime_services()
+
+    def dispatch_house_speaker(self, text: str) -> dict[str, object]:
+        """Queue non-blocking house-speaker playback so HUD responses return immediately."""
+        target = self.settings.ha_media_player.strip()
+        if self.ha is None or not target:
+            return {
+                "ok": False,
+                "reason": "Missing Home Assistant client or NEO_HA_MEDIA_PLAYER entity.",
+            }
+        clip_id = self.broadcaster.clip_id_for(text)
+        if clip_id is None:
+            return {"ok": False, "reason": "TTS is disabled or produced empty text."}
+
+        # Ensure synthesis begins immediately and shares any in-flight browser task.
+        self.broadcaster.prepare_clip(text)
+
+        async def _cast_task() -> None:
+            try:
+                await self.broadcaster.speak_on_house_speaker(text)
+            except Exception as exc:
+                logger.warning("Background speaker playback failed: %s", exc)
+
+        task = asyncio.create_task(_cast_task(), name=f"cast-{clip_id[:8]}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+        return {
+            "ok": True,
+            "queued": True,
+            "entity_id": target,
+            "audio_url": self.broadcaster.public_clip_url(clip_id),
+        }
 
     def _rebuild_runtime_services(self) -> None:
         self.broadcaster = VoiceBroadcaster(self.settings, self.tts, self.clips, self.ha)
@@ -208,9 +277,16 @@ class AppContainer:
 
     async def close(self) -> None:
         """Release async resources cleanly on shutdown."""
+        for bg in list(self._bg_tasks):
+            bg.cancel()
+        self._bg_tasks.clear()
+        self.clips.cancel_pending()
         self.scheduler.stop()
         await self.telegram.stop()
         await self.router.close()
+        close_tts = getattr(self.tts, "close", None)
+        if close_tts is not None:
+            await close_tts()
         if self.ha is not None:
             await self.ha.close()
         await self.store.close()
@@ -311,14 +387,11 @@ def create_app(
         speaker_cast: dict[str, object] | None = None
         if req.speak_mode in {"browser", "both"}:
             try:
-                audio_url = await container.broadcaster.render_clip_url(reply.text)
+                audio_url = await container.broadcaster.render_clip_url(reply.text, wait=False)
             except Exception as exc:
-                logger.warning("Browser TTS rendering failed: %s", exc)
+                logger.warning("Browser TTS scheduling failed: %s", exc)
         if req.speak_mode in {"speaker", "both"}:
-            try:
-                speaker_cast = await container.broadcaster.speak_on_house_speaker(reply.text)
-            except Exception as exc:
-                speaker_cast = {"ok": False, "error": str(exc)}
+            speaker_cast = container.dispatch_house_speaker(reply.text)
 
         return {
             "reply": reply.text,
@@ -332,11 +405,17 @@ def create_app(
         }
 
     @app.get("/v1/voice/clips/{clip_id}.mp3")
-    async def get_voice_clip(clip_id: str) -> Response:
-        audio = container.clips.get(clip_id)
+    async def get_voice_clip(
+        clip_id: str,
+        range_header: str | None = Header(default=None, alias="Range"),
+    ) -> Response:
+        try:
+            audio = await container.clips.get_or_wait(clip_id)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Speech synthesis failed: {exc}") from exc
         if audio is None:
             raise HTTPException(status_code=404, detail="Audio clip not found or expired.")
-        return Response(content=audio, media_type="audio/mpeg")
+        return _build_mp3_response(audio, range_header)
 
     @app.post("/v1/voice/speak")
     async def speak_aloud(req: SpeakRequest) -> dict[str, object]:
@@ -353,8 +432,8 @@ def create_app(
         authorization: str | None = Header(default=None),
     ) -> Response:
         _verify_assist_auth(authorization)
-        audio = await container.tts.synthesize_mp3(req.input)
-        return Response(content=audio, media_type="audio/mpeg")
+        audio = await container.broadcaster.synthesize_cached(req.input)
+        return _build_mp3_response(audio, None)
 
     @app.post("/v1/chat/completions")
     async def openai_chat_completions(

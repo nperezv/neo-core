@@ -1,5 +1,6 @@
 """Tests for voice synthesis, audio clip streaming, HA speaker cast, and Assist API."""
 
+import asyncio
 import json
 
 import httpx
@@ -14,9 +15,13 @@ from neo_core.voice.tts import AudioClipStore, VoiceBroadcaster, clean_text_for_
 
 
 class DummySynthesizer:
-    """Deterministic fake MP3 synthesizer for offline unit tests."""
+    """Deterministic fake MP3 synthesizer that tracks call count for cache tests."""
+
+    def __init__(self) -> None:
+        self.calls: int = 0
 
     async def synthesize_mp3(self, text: str) -> bytes:
+        self.calls += 1
         cleaned = clean_text_for_speech(text)
         return f"MP3:{cleaned}".encode()
 
@@ -136,3 +141,110 @@ def test_voice_chat_and_openai_assist_endpoints(monkeypatch) -> None:
         )
         assert tts_resp.status_code == 200
         assert b"Prueba de voz." in tts_resp.content
+
+
+@pytest.mark.asyncio
+async def test_voice_broadcaster_caches_repeated_phrases_and_overlaps_cast() -> None:
+    synth_started = asyncio.Event()
+    ha_started = asyncio.Event()
+    release_synth = asyncio.Event()
+    synth_calls = 0
+
+    class ConcurrentSynth:
+        async def synthesize_mp3(self, text: str) -> bytes:
+            nonlocal synth_calls
+            synth_calls += 1
+            synth_started.set()
+            await release_synth.wait()
+            return f"MP3:{text}".encode()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/services/media_player/play_media":
+            await synth_started.wait()
+            ha_started.set()
+            # Prove HA play_media receives the clip URL while synthesis is still in flight
+            release_synth.set()
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(base_url="http://ha.local", transport=httpx.MockTransport(handler))
+    cfg = Settings(
+        ha_url="http://ha.local",
+        ha_token="test-token",
+        public_base_url="http://10.100.30.106:8080",
+        ha_media_player="media_player.xiaomi_l05g",
+    )
+    ha = HomeAssistantClient(cfg, client=client, verify_delay_s=0.0)
+    clips = AudioClipStore(max_clips=4)
+    broadcaster = VoiceBroadcaster(cfg, ConcurrentSynth(), clips, ha)
+
+    async with ha:
+        first = await broadcaster.speak_on_house_speaker("Hola, señor.")
+        assert first["ok"] is True
+        assert first["cached"] is False
+        assert ha_started.is_set()
+        assert synth_calls == 1
+
+        # Repeating the exact phrase hits RAM cache (zero extra synthesis calls)
+        second = await broadcaster.speak_on_house_speaker("Hola, señor.")
+        assert second["ok"] is True
+        assert second["cached"] is True
+        assert second["audio_url"] == first["audio_url"]
+        assert synth_calls == 1
+
+
+def test_chat_both_mode_deduplicates_synthesis_and_supports_byte_range(monkeypatch) -> None:
+    synth = DummySynthesizer()
+    played: list[dict] = []
+
+    def ha_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/services/media_player/play_media":
+            played.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    cfg = Settings(
+        llm_api_key="sk-ant-test",
+        ha_url="http://ha.local",
+        ha_token="test-token",
+        ha_media_player="media_player.mi_smart_speaker_lite1372",
+        public_base_url="http://10.100.30.106:8080",
+    )
+    app = create_app(cfg, synthesizer=synth, enable_background=False)
+    app.state.container.ha = HomeAssistantClient(
+        cfg,
+        client=httpx.AsyncClient(
+            base_url="http://ha.local",
+            transport=httpx.MockTransport(ha_handler),
+        ),
+        verify_delay_s=0.0,
+    )
+    app.state.container._rebuild_runtime_services()
+
+    async def fake_complete(messages, **kwargs):
+        return LLMResponse(
+            text="Todo verificado.",
+            tool_calls=[],
+            model="claude-haiku-5-5",
+            provider="anthropic",
+            usage=TokenUsage(input_tokens=30, output_tokens=8),
+        )
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.container.router, "complete", fake_complete)
+        chat = client.post(
+            "/v1/chat",
+            json={"message": "estado", "speak_mode": "both"},
+        )
+        assert chat.status_code == 200
+        body = chat.json()
+        assert body["speaker_cast"]["queued"] is True
+        assert body["speaker_cast"]["audio_url"].endswith(body["audio_url"])
+
+        # Range request (used by Chromecast / HTML5 audio) waits cleanly if needed and serves 206
+        partial = client.get(body["audio_url"], headers={"Range": "bytes=0-3"})
+        assert partial.status_code == 206
+        assert partial.content == b"MP3:"
+        assert partial.headers["accept-ranges"] == "bytes"
+        assert partial.headers["content-range"].startswith("bytes 0-3/")
+        assert synth.calls == 1

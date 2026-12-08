@@ -12,7 +12,7 @@
    * Añade **`http://10.100.30.106:8080`**, ponlo en **Enabled** y reinicia el navegador.
 3. En el Web HUD:
    * Pulsa **`🎙️`** para hablarle a Neo.
-   * Selecciona la salida en el desplegable: **`Voz en navegador`**, **`Altavoz casa (HA)`** o **`Navegador + Casa`**.
+   * Selecciona la salida en el desplegable: **`Voz en navegador`**, **`Altavoz`** o **`Navegador + Altavoz`**.
 
 ---
 

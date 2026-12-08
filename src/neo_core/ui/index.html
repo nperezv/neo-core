@@ -261,12 +261,9 @@
       <select id="speak-select" title="Salida de voz">
         <option value="none">Solo texto</option>
         <option value="browser">Voz en navegador</option>
-        <option value="speaker">Altavoz casa (HA)</option>
-        <option value="both">Navegador + Casa</option>
+        <option value="speaker">Altavoz</option>
+        <option value="both">Navegador + Altavoz</option>
       </select>
-      <label style="display:flex;align-items:center;gap:4px;font-size:0.78rem;color:var(--muted);padding:0 4px;white-space:nowrap;" title="Muestra el texto sincronizado al empezar el audio en el navegador">
-        <input type="checkbox" id="sync-voice" checked /> Sync voz
-      </label>
       <input type="file" id="image-input" accept="image/*" style="display:none" />
       <button type="button" onclick="document.getElementById('image-input').click()" title="Adjuntar imagen">📷</button>
       <button type="button" id="mic-btn" onclick="toggleMic()" title="Hablar por micrófono">🎙️</button>
@@ -337,51 +334,15 @@
     }
 
     const audioEl = document.getElementById("neo-audio");
-    let audioQueue = [];
-    let audioPlaying = false;
-    let onFirstAudioPlay = null;
-
-    function triggerAudioReveal() {
-      if (onFirstAudioPlay) {
-        const cb = onFirstAudioPlay;
-        onFirstAudioPlay = null;
-        cb();
-      }
-    }
 
     function resetAudioQueue() {
-      audioQueue = [];
-      audioPlaying = false;
-      onFirstAudioPlay = null;
       audioEl.pause();
       audioEl.removeAttribute("src");
     }
 
-    function playNextClip() {
-      if (audioPlaying || audioQueue.length === 0) return;
-      const nextUrl = audioQueue.shift();
-      audioPlaying = true;
-      audioEl.onplaying = triggerAudioReveal;
-      audioEl.onended = () => {
-        audioPlaying = false;
-        playNextClip();
-      };
-      audioEl.onerror = () => {
-        triggerAudioReveal();
-        audioPlaying = false;
-        playNextClip();
-      };
-      audioEl.src = nextUrl;
-      audioEl.play().catch(() => {
-        triggerAudioReveal();
-        audioPlaying = false;
-        playNextClip();
-      });
-    }
-
-    function enqueueAudio(url) {
-      audioQueue.push(url);
-      playNextClip();
+    function playStreamUrl(url) {
+      audioEl.src = url;
+      audioEl.play().catch(() => {});
     }
 
     function toggleMic() {
@@ -547,40 +508,8 @@
       document.getElementById("image-input").value = "";
 
       resetAudioQueue();
-      const bubble = createLiveBubble("neo", "Pensando...");
-      const useBrowserVoice = payload.speak_mode === "browser" || payload.speak_mode === "both";
-      const shouldSync = useBrowserVoice && document.getElementById("sync-voice").checked;
+      const bubble = createLiveBubble("neo", "▌");
       let bufferedText = "";
-      let textRevealed = !shouldSync;
-      let doneEvent = null;
-      let fallbackTimer = null;
-
-      function renderBubble() {
-        if (!textRevealed) return;
-        if (fallbackTimer) {
-          clearTimeout(fallbackTimer);
-          fallbackTimer = null;
-        }
-        bubble.setText(bufferedText);
-        if (doneEvent) {
-          const toolsMeta = doneEvent.tools_used?.length
-            ? ` · tools: ${doneEvent.tools_used.join(", ")}` : "";
-          const cacheMeta = doneEvent.usage?.cache_read_tokens
-            ? ` · cache hit: ${doneEvent.usage.cache_read_tokens} tok` : "";
-          bubble.setMeta(`${doneEvent.model_used} (${doneEvent.tier})${toolsMeta}${cacheMeta}`);
-        }
-      }
-
-      if (shouldSync) {
-        onFirstAudioPlay = () => {
-          textRevealed = true;
-          renderBubble();
-        };
-        fallbackTimer = setTimeout(() => {
-          textRevealed = true;
-          renderBubble();
-        }, 4500);
-      }
 
       try {
         const res = await fetch("/v1/chat/stream", {
@@ -596,7 +525,6 @@
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let sseBuf = "";
-        let sawAudio = false;
 
         while (true) {
           const { value, done } = await reader.read();
@@ -611,21 +539,19 @@
               const ev = JSON.parse(line.slice(6));
               if (ev.type === "delta") {
                 bufferedText += ev.text;
-                if (textRevealed) renderBubble();
-                else bubble.setText("🔊 Preparando voz...");
+                bubble.setText(bufferedText);
               } else if (ev.type === "tool") {
                 bufferedText = "";
-                bubble.setText(`⚙️ Ejecutando ${ev.name}...`);
+                bubble.setText(`⚙️ ${ev.name}...`);
               } else if (ev.type === "audio" && ev.url) {
-                sawAudio = true;
-                enqueueAudio(ev.url);
+                playStreamUrl(ev.url);
               } else if (ev.type === "done") {
-                doneEvent = ev;
-                bufferedText = ev.reply || bufferedText;
-                if (!sawAudio || !shouldSync) {
-                  textRevealed = true;
-                }
-                renderBubble();
+                bubble.setText(ev.reply || bufferedText);
+                const toolsMeta = ev.tools_used?.length
+                  ? ` · tools: ${ev.tools_used.join(", ")}` : "";
+                const cacheMeta = ev.usage?.cache_read_tokens
+                  ? ` · cache hit: ${ev.usage.cache_read_tokens} tok` : "";
+                bubble.setMeta(`${ev.model_used} (${ev.tier})${toolsMeta}${cacheMeta}`);
               } else if (ev.type === "error") {
                 throw new Error(ev.detail || "Error en streaming");
               }
@@ -633,7 +559,6 @@
           }
         }
       } catch (err) {
-        if (fallbackTimer) clearTimeout(fallbackTimer);
         bubble.setText(`Señor, hubo un fallo: ${err.message}`);
       } finally {
         btn.disabled = false;

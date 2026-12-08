@@ -6,6 +6,7 @@ import logging
 import re
 import time as time_mod
 import uuid
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
@@ -31,6 +32,7 @@ from neo_core.voice.tts import (
     AudioClipStore,
     EdgeTTSEngine,
     Synthesizer,
+    TurnAudioStream,
     VoiceBroadcaster,
     split_ready_sentences,
 )
@@ -198,30 +200,53 @@ class AppContainer:
         self.broadcaster = VoiceBroadcaster(settings, self.tts, self.clips, self.ha)
         self._rebuild_runtime_services()
 
-    def dispatch_house_speaker(self, text: str) -> dict[str, object]:
-        """Queue non-blocking house-speaker playback so HUD responses return immediately."""
+    def _track_bg(self, coro: Awaitable[Any], *, name: str) -> None:
+        async def _runner() -> None:
+            try:
+                await coro
+            except Exception as exc:
+                logger.warning("Background task %s failed: %s", name, exc)
+
+        task = asyncio.create_task(_runner(), name=name)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _check_speaker_ready(self) -> tuple[str | None, str | None]:
         target = self.settings.ha_media_player.strip()
         if self.ha is None or not target:
-            return {
-                "ok": False,
-                "reason": "Missing Home Assistant client or NEO_HA_MEDIA_PLAYER entity.",
-            }
+            return None, "Missing Home Assistant client or NEO_HA_MEDIA_PLAYER entity."
+        if not self.settings.tts_enabled:
+            return None, "TTS is disabled."
+        return target, None
+
+    def dispatch_clip_cast(self, clip_id: str) -> dict[str, object]:
+        """Queue non-blocking Cast playback for an already-started clip/stream ID."""
+        target, err = self._check_speaker_ready()
+        if err is not None or target is None:
+            return {"ok": False, "reason": err}
+        self._track_bg(self.broadcaster.cast_clip_id(clip_id), name=f"cast-{clip_id[:8]}")
+        return {
+            "ok": True,
+            "queued": True,
+            "entity_id": target,
+            "audio_url": self.broadcaster.public_clip_url(clip_id),
+        }
+
+    def dispatch_house_speaker(self, text: str) -> dict[str, object]:
+        """Queue non-blocking speaker playback so HTTP chat replies return immediately."""
+        target, err = self._check_speaker_ready()
+        if err is not None or target is None:
+            return {"ok": False, "reason": err}
         clip_id = self.broadcaster.clip_id_for(text)
         if clip_id is None:
-            return {"ok": False, "reason": "TTS is disabled or produced empty text."}
+            return {"ok": False, "reason": "TTS produced empty text."}
 
         # Ensure synthesis begins immediately and shares any in-flight browser task.
         self.broadcaster.prepare_clip(text)
-
-        async def _cast_task() -> None:
-            try:
-                await self.broadcaster.speak_on_house_speaker(text)
-            except Exception as exc:
-                logger.warning("Background speaker playback failed: %s", exc)
-
-        task = asyncio.create_task(_cast_task(), name=f"cast-{clip_id[:8]}")
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        self._track_bg(
+            self.broadcaster.speak_on_house_speaker(text),
+            name=f"cast-{clip_id[:8]}",
+        )
         return {
             "ok": True,
             "queued": True,
@@ -427,36 +452,41 @@ def create_app(
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
         async def _producer() -> None:
+            wants_browser = req.speak_mode in {"browser", "both"}
+            wants_speaker = req.speak_mode in {"speaker", "both"}
+            wants_voice = wants_browser or wants_speaker
             sentence_buf = ""
-            audio_count = 0
+            turn_audio = TurnAudioStream(container.broadcaster)
+            speaker_cast: dict[str, object] | None = None
 
-            async def _queue_audio(text_piece: str) -> None:
-                nonlocal audio_count
-                if req.speak_mode not in {"browser", "both"}:
+            async def _push_voice_segment(piece: str) -> None:
+                nonlocal speaker_cast
+                if not wants_voice:
                     return
-                try:
-                    url = await container.broadcaster.render_clip_url(text_piece, wait=False)
-                except Exception as exc:
-                    logger.warning("Streaming TTS scheduling failed: %s", exc)
-                    return
-                if url:
-                    await queue.put({"type": "audio", "index": audio_count, "url": url})
-                    audio_count += 1
+                was_started = turn_audio.started
+                url = turn_audio.enqueue(piece)
+                if url and not was_started:
+                    if wants_browser:
+                        await queue.put({"type": "audio", "index": 0, "url": url})
+                    if wants_speaker:
+                        speaker_cast = container.dispatch_clip_cast(turn_audio.turn_id)
 
             async def _on_tool(tool_name: str) -> None:
-                nonlocal sentence_buf, audio_count
+                nonlocal sentence_buf
                 sentence_buf = ""
-                audio_count = 0
                 await queue.put({"type": "tool", "name": tool_name})
 
             async def _on_delta(delta: str) -> None:
                 nonlocal sentence_buf
                 await queue.put({"type": "delta", "text": delta})
-                if req.speak_mode in {"browser", "both"}:
+                if wants_voice:
                     sentence_buf += delta
-                    ready, sentence_buf = split_ready_sentences(sentence_buf)
-                    for sentence in ready:
-                        await _queue_audio(sentence)
+                    ready, sentence_buf = split_ready_sentences(
+                        sentence_buf,
+                        allow_clause_break=not turn_audio.started,
+                    )
+                    for segment in ready:
+                        await _push_voice_segment(segment)
 
             try:
                 reply = await container.agent.chat(
@@ -468,14 +498,11 @@ def create_app(
                     on_text_delta=_on_delta,
                     on_tool_start=_on_tool,
                 )
-                if req.speak_mode in {"browser", "both"}:
-                    tail = reply.text if audio_count == 0 else sentence_buf.strip()
+                if wants_voice:
+                    tail = reply.text if not turn_audio.started else sentence_buf.strip()
                     if tail:
-                        await _queue_audio(tail)
-
-                speaker_cast: dict[str, object] | None = None
-                if req.speak_mode in {"speaker", "both"}:
-                    speaker_cast = container.dispatch_house_speaker(reply.text)
+                        await _push_voice_segment(tail)
+                    await turn_audio.finish()
 
                 await queue.put(
                     {
@@ -489,7 +516,11 @@ def create_app(
                         "speaker_cast": speaker_cast,
                     }
                 )
+            except asyncio.CancelledError:
+                turn_audio.cancel()
+                raise
             except Exception as exc:
+                turn_audio.cancel()
                 await queue.put({"type": "error", "detail": str(exc)})
             finally:
                 await queue.put(None)

@@ -351,6 +351,11 @@ def test_split_ready_sentences_protects_ips_and_abbreviations() -> None:
     ]
     assert rest == "Falta"
 
+    clause_buf = "Ahora mismo el tiempo en Madrid está bastante despejado, y las luces listas. "
+    clause_ready, clause_rest = split_ready_sentences(clause_buf, allow_clause_break=True)
+    assert clause_ready == ["Ahora mismo el tiempo en Madrid está bastante despejado,"]
+    assert clause_rest == "y las luces listas. "
+
 
 @pytest.mark.asyncio
 async def test_progressive_clip_streaming_yields_chunks_before_completion() -> None:
@@ -382,23 +387,44 @@ async def test_progressive_clip_streaming_yields_chunks_before_completion() -> N
     assert store.get("streamclip1") == b"CHUNK1-CHUNK2"
 
 
-def test_chat_stream_sse_emits_deltas_and_sentence_audio(monkeypatch) -> None:
+def test_chat_stream_sse_joins_multi_sentence_audio_and_casts_early(monkeypatch) -> None:
     class StreamingSynth(DummySynthesizer):
         async def stream_mp3_with_options(
             self, text: str, *, voice: str = "", rate: str = "", pitch: str = ""
         ):
             self.calls += 1
             cleaned = clean_text_for_speech(text)
-            yield b"MP3:"
-            yield cleaned.encode()
+            # Fake ID3v2 header on segments to verify strip_id3v2 removes mid-stream headers
+            id3_prefix = b"ID3\x03\x00\x00\x00\x00\x00\x02hi"
+            yield id3_prefix + f"MP3:{cleaned}|".encode()
+
+    played: list[dict] = []
+
+    def ha_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/services/media_player/play_media":
+            played.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
 
     synth = StreamingSynth()
     cfg = Settings(
         llm_api_key="sk-ant-test",
-        ha_token="",
+        ha_url="http://ha.local",
+        ha_token="test-token",
+        ha_media_player="media_player.mi_smart_speaker_lite1372",
         tts_voice="es-US-AlonsoNeural",
+        public_base_url="http://10.100.30.106:8080",
     )
     app = create_app(cfg, synthesizer=synth, enable_background=False)
+    app.state.container.ha = HomeAssistantClient(
+        cfg,
+        client=httpx.AsyncClient(
+            base_url="http://ha.local",
+            transport=httpx.MockTransport(ha_handler),
+        ),
+        verify_delay_s=0.0,
+    )
+    app.state.container._rebuild_runtime_services()
 
     async def fake_stream(messages, **kwargs):
         cb = kwargs.get("on_text_delta")
@@ -423,7 +449,7 @@ def test_chat_stream_sse_emits_deltas_and_sentence_audio(monkeypatch) -> None:
         with client.stream(
             "POST",
             "/v1/chat/stream",
-            json={"message": "estado", "speak_mode": "browser"},
+            json={"message": "estado", "speak_mode": "both"},
         ) as resp:
             assert resp.status_code == 200
             events = [
@@ -438,7 +464,26 @@ def test_chat_stream_sse_emits_deltas_and_sentence_audio(monkeypatch) -> None:
         assert types[-1] == "done"
 
         audio_events = [ev for ev in events if ev["type"] == "audio"]
-        assert len(audio_events) >= 2
-        clip = client.get(audio_events[0]["url"])
+        assert len(audio_events) == 1
+        stream_url = audio_events[0]["url"]
+        assert stream_url.startswith("/v1/voice/clips/turn_")
+
+        done_ev = events[-1]
+        assert done_ev["speaker_cast"]["queued"] is True
+        assert done_ev["speaker_cast"]["audio_url"].endswith(stream_url)
+        assert len(played) == 1
+
+        clip = client.get(stream_url)
         assert clip.status_code == 200
-        assert clip.content.startswith(b"MP3:")
+        # Segment 0 keeps prefix, segments 1+ have ID3 tags stripped cleanly
+        assert clip.content.count(b"ID3") == 1
+        assert b"Buenas noches" in clip.content
+        assert b"Luces comprobadas." in clip.content
+        assert synth.calls == 3
+
+        hud = client.get("/")
+        assert hud.status_code == 200
+        assert "Altavoz casa" not in hud.text
+        assert "Sync voz" not in hud.text
+        assert ">Altavoz<" in hud.text
+        assert ">Navegador + Altavoz<" in hud.text

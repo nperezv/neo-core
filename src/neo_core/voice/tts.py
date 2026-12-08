@@ -18,9 +18,25 @@ from neo_core.config import Settings, normalize_tts_pitch, normalize_tts_rate
 _CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _INLINE_MD_RE = re.compile(r"[`*_#>~]+")
 _SENTENCE_BREAK_RE = re.compile(r"(?:\.(?=\s)|[!?]+(?=\s)|\n+)")
+_CLAUSE_OR_SENTENCE_BREAK_RE = re.compile(r"(?:\.(?=\s)|[,;:](?=\s)|[!?]+(?=\s)|\n+)")
 _ABBREV_END_RE = re.compile(
     r"(?:^|\s)(?:Sr|Sra|Dr|Dra|Ing|Ud|Uds|ej|etc|p\.\s?ej)\.$", re.IGNORECASE
 )
+
+
+def strip_id3v2(mp3_bytes: bytes) -> bytes:
+    """Strip a leading ID3v2 metadata tag so consecutive MP3 segments join seamlessly."""
+    if mp3_bytes.startswith(b"ID3") and len(mp3_bytes) >= 10:
+        size = (
+            ((mp3_bytes[6] & 0x7F) << 21)
+            | ((mp3_bytes[7] & 0x7F) << 14)
+            | ((mp3_bytes[8] & 0x7F) << 7)
+            | (mp3_bytes[9] & 0x7F)
+        )
+        offset = 10 + size
+        if offset <= len(mp3_bytes):
+            return mp3_bytes[offset:]
+    return mp3_bytes
 
 
 def clean_text_for_speech(text: str) -> str:
@@ -31,23 +47,39 @@ def clean_text_for_speech(text: str) -> str:
     return cleaned[:2000]
 
 
-def split_ready_sentences(buffer: str, *, min_chars: int = 18) -> tuple[list[str], str]:
-    """Extract complete, speakable sentences from a streaming LLM text buffer.
+def split_ready_sentences(
+    buffer: str,
+    *,
+    min_chars: int = 18,
+    allow_clause_break: bool = False,
+    clause_min_chars: int = 42,
+) -> tuple[list[str], str]:
+    """Extract complete, speakable segments from a streaming LLM text buffer.
 
     Avoids splitting inside IPs/decimals (e.g. 10.100.30.106 or 20.5) and tiny
-    abbreviations like 'Sr.', keeping first-sentence TTS latency low without choppy audio.
+    abbreviations like 'Sr.'. When allow_clause_break is True, a long opening sentence
+    also breaks on commas/semicolons/colons once clause_min_chars is reached so speech
+    starts much earlier.
     """
+    pattern = _CLAUSE_OR_SENTENCE_BREAK_RE if allow_clause_break else _SENTENCE_BREAK_RE
     ready: list[str] = []
     cursor = 0
-    for match in _SENTENCE_BREAK_RE.finditer(buffer):
+    for match in pattern.finditer(buffer):
         end_pos = match.end()
         segment = buffer[cursor:end_pos].strip()
-        if len(segment) < min_chars or _ABBREV_END_RE.search(segment):
+        if _ABBREV_END_RE.search(segment):
+            continue
+        is_clause_punct = segment[-1:] in {",", ";", ":"}
+        threshold = clause_min_chars if is_clause_punct else min_chars
+        if len(segment) < threshold:
             continue
         ready.append(segment)
         cursor = end_pos
         while cursor < len(buffer) and buffer[cursor].isspace():
             cursor += 1
+        if allow_clause_break:
+            # Break only on the first clause boundary to keep subsequent prosody natural.
+            break
     return ready, buffer[cursor:]
 
 
@@ -226,6 +258,22 @@ class AudioClipStore:
     def get_stream(self, clip_id: str) -> AudioStreamBuffer | None:
         """Return active progressive stream buffer while a clip is still synthesizing."""
         return self._streams.get(clip_id)
+
+    def register_stream(
+        self,
+        clip_id: str,
+        stream_buf: AudioStreamBuffer,
+        task: asyncio.Task[bytes],
+    ) -> None:
+        """Register an external composite stream (e.g. multi-sentence turn audio)."""
+        task.add_done_callback(_ignore_unretrieved_exception)
+        self._streams[clip_id] = stream_buf
+        self._pending[clip_id] = task
+
+    def unregister_stream(self, clip_id: str) -> None:
+        """Clean up active tracking once a composite stream finishes."""
+        self._pending.pop(clip_id, None)
+        self._streams.pop(clip_id, None)
 
     def _launch_synthesis_task(
         self,
@@ -458,3 +506,101 @@ class VoiceBroadcaster:
             "rate": chosen_rate,
             "pitch": chosen_pitch,
         }
+
+    @property
+    def clips(self) -> AudioClipStore:
+        """Expose underlying clip store for composite streaming."""
+        return self._clips
+
+    async def cast_clip_id(
+        self, clip_id: str, *, media_player: str = ""
+    ) -> dict[str, object]:
+        """Immediately cast a live or cached clip ID to the configured HA speaker."""
+        target = (media_player or self._settings.ha_media_player).strip()
+        if self._ha is None or not target:
+            return {
+                "ok": False,
+                "reason": "Missing Home Assistant client or NEO_HA_MEDIA_PLAYER entity.",
+            }
+        full_url = self.public_clip_url(clip_id)
+        await self._ha.play_audio_url(target, full_url)
+        return {"ok": True, "entity_id": target, "audio_url": full_url}
+
+
+class TurnAudioStream:
+    """Single continuous progressive MP3 stream covering all sentences in one turn."""
+
+    def __init__(self, broadcaster: VoiceBroadcaster) -> None:
+        self._broadcaster = broadcaster
+        self.turn_id: str = f"turn_{uuid.uuid4().hex[:16]}"
+        self.stream_buf = AudioStreamBuffer()
+        self._queue: asyncio.Queue[tuple[str, asyncio.Task[bytes] | None] | None] = asyncio.Queue()
+        self._pump_task: asyncio.Task[bytes] | None = None
+        self.started: bool = False
+        self.count: int = 0
+
+    def enqueue(self, text: str) -> str | None:
+        """Start background TTS for a sentence/clause and begin streaming on first segment."""
+        clip_id, task, _ = self._broadcaster.prepare_clip(text)
+        if clip_id is None:
+            return None
+        if not self.started:
+            self.started = True
+            self._pump_task = asyncio.create_task(self._pump(), name=f"pump-{self.turn_id[:10]}")
+            self._broadcaster.clips.register_stream(
+                self.turn_id, self.stream_buf, self._pump_task
+            )
+        self.count += 1
+        self._queue.put_nowait((clip_id, task))
+        return f"/v1/voice/clips/{self.turn_id}.mp3"
+
+    async def _pump(self) -> bytes:
+        idx = 0
+        try:
+            while True:
+                item = await self._queue.get()
+                if item is None:
+                    break
+                clip_id, task = item
+                first_chunk_of_segment = True
+                stream_buf = self._broadcaster.clips.get_stream(clip_id)
+                if stream_buf is not None:
+                    async for raw_chunk in stream_buf.iter_chunks():
+                        chunk = (
+                            strip_id3v2(raw_chunk)
+                            if idx > 0 and first_chunk_of_segment
+                            else raw_chunk
+                        )
+                        first_chunk_of_segment = False
+                        if chunk:
+                            await self.stream_buf.append(chunk)
+                else:
+                    raw_mp3 = (
+                        await asyncio.shield(task)
+                        if task is not None
+                        else (self._broadcaster.clips.get(clip_id) or b"")
+                    )
+                    if raw_mp3:
+                        chunk = strip_id3v2(raw_mp3) if idx > 0 else raw_mp3
+                        if chunk:
+                            await self.stream_buf.append(chunk)
+                idx += 1
+            full_bytes = await self.stream_buf.finish()
+            if full_bytes:
+                self._broadcaster.clips.put(full_bytes, clip_id=self.turn_id)
+            return full_bytes
+        except BaseException as exc:
+            await self.stream_buf.fail(exc)
+            raise
+        finally:
+            self._broadcaster.clips.unregister_stream(self.turn_id)
+
+    async def finish(self) -> None:
+        """Close the segment queue so the HTTP stream completes cleanly after the last clip."""
+        if self._pump_task is not None:
+            await self._queue.put(None)
+
+    def cancel(self) -> None:
+        """Abort background pump if the SSE client disconnects prematurely."""
+        if self._pump_task is not None and not self._pump_task.done():
+            self._pump_task.cancel()

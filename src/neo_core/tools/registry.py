@@ -18,6 +18,7 @@ from neo_core.db.store import NeoStore
 from neo_core.llm.router import ToolDefinition
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.weather import fetch_weather
+from neo_core.tools.web import fetch_url, web_search
 from neo_core.voice.tts import VoiceBroadcaster
 
 
@@ -323,6 +324,36 @@ class ToolRegistry:
                     "required": ["text"],
                 },
             ),
+            ToolDefinition(
+                name="web_search",
+                description=(
+                    "Search the public web for up-to-date facts, documentation, CVE details, "
+                    "software releases, or troubleshooting answers."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+                    },
+                    "required": ["query"],
+                },
+            ),
+            ToolDefinition(
+                name="fetch_url",
+                description=(
+                    "Fetch and extract readable text/Markdown from a public HTTP(S) web page "
+                    "or documentation URL (blocks localhost/LAN SSRF targets)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string"},
+                        "max_chars": {"type": "integer", "minimum": 500, "maximum": 16000},
+                    },
+                    "required": ["url"],
+                },
+            ),
         ]
 
     async def execute(
@@ -555,6 +586,20 @@ class ToolRegistry:
                 return {"ok": False, "error": "Voice broadcaster is not configured."}
             return await self._broadcaster.speak_on_house_speaker(
                 args["text"], media_player=args.get("media_player", "")
+            )
+
+        if name == "web_search":
+            return await web_search(
+                args["query"],
+                self._settings,
+                limit=int(args.get("limit", 5)),
+            )
+
+        if name == "fetch_url":
+            return await fetch_url(
+                args["url"],
+                self._settings,
+                max_chars=int(args.get("max_chars", 8000)),
             )
 
         raise ValueError(f"Unknown tool: {name!r}")

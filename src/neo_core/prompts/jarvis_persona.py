@@ -45,6 +45,8 @@ def build_static_system_prompt(settings: Settings) -> str:
         "user explicitly confirms.\n"
         "- Never claim to have performed a physical action, persisted data, or sent an external "
         "communication unless the corresponding tool returned a verified result.\n"
+        "- Use `web_search` and `fetch_url` whenever recent documentation, releases, prices, or "
+        "external technical facts need live verification instead of guessing.\n"
         "- Before sending external emails or messages, create a draft first, present it to the "
         "user, and wait for explicit approval.\n"
         "- When asked to set a wake-up alarm, if wake preferences (gradual lights, music, "

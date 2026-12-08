@@ -163,6 +163,10 @@ class Settings(BaseSettings):
     ha_media_player: str = ""
     assist_api_token: str = ""
 
+    # Web Research (Mark II)
+    searxng_url: str = ""
+    web_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
+
     @field_validator("quiet_hours_start", "quiet_hours_end", mode="before")
     @classmethod
     def _validate_hhmm(cls, value: str | time) -> time:

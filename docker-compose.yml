@@ -16,6 +16,16 @@ services:
       retries: 10
       start_period: 15s
 
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: neo-searxng
+    restart: unless-stopped
+    volumes:
+      - ./deploy/searxng/settings.yml:/etc/neo-searxng/settings.yml:ro
+    environment:
+      SEARXNG_SETTINGS_PATH: /etc/neo-searxng/settings.yml
+      SEARXNG_SECRET: ${NEO_SEARXNG_SECRET:-change-this-local-searxng-secret}
+
   neo-core:
     build:
       context: .
@@ -26,6 +36,7 @@ services:
       - .env
     environment:
       NEO_PG_DSN: postgresql://neo:${NEO_PG_PASSWORD:-change_secure_password}@postgres:5432/neo
+      NEO_SEARXNG_URL: ${NEO_SEARXNG_URL:-http://searxng:8080}
     ports:
       - "8080:8080"
     depends_on:

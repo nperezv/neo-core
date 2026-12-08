@@ -400,6 +400,7 @@ def create_app(
                 "tts_rate": cfg.tts_rate,
                 "tts_pitch": cfg.tts_pitch,
                 "ha_media_player": cfg.ha_media_player or None,
+                "searxng_configured": bool(cfg.searxng_url.strip()),
                 "storage_backend": container.storage_backend,
             },
         }

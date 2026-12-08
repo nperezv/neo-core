@@ -27,6 +27,7 @@ def test_build_system_prompt_injects_live_context() -> None:
     prompt = build_system_prompt(cfg, ctx, now=fixed_now)
 
     assert "Nelson Pérez" in prompt
+    assert "NEVER repeat their full name or say «señor Pérez»" in prompt
     assert "Spanish" in prompt
     assert "Active protocol: deep_work" in prompt
     assert "Active project: awx-homelab" in prompt

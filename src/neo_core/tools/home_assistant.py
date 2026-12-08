@@ -85,6 +85,22 @@ def _normalize_entity(payload: dict[str, Any], fallback_id: str = "") -> EntityS
     )
 
 
+def _matches_request(
+    current: EntityState,
+    requested_state: str,
+    brightness_pct: int | None,
+) -> bool:
+    if current.state != requested_state:
+        return False
+    if (
+        requested_state == "on"
+        and brightness_pct is not None
+        and current.brightness_pct is not None
+    ):
+        return abs(current.brightness_pct - brightness_pct) <= 2
+    return True
+
+
 class HomeAssistantClient:
     """Async Home Assistant client that verifies hardware state within each tool call."""
 
@@ -93,10 +109,12 @@ class HomeAssistantClient:
         settings: Settings,
         *,
         client: httpx.AsyncClient | None = None,
-        verify_delay_s: float = 0.25,
+        verify_delay_s: float = 0.6,
+        verify_attempts: int = 2,
     ) -> None:
         self._settings = settings
         self._verify_delay_s = verify_delay_s
+        self._verify_attempts = max(1, verify_attempts)
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             base_url=settings.ha_url.rstrip("/"),
@@ -195,19 +213,41 @@ class HomeAssistantClient:
             report.errors.append(f"Home Assistant write failed: {exc}")
             return report
 
-        if self._verify_delay_s > 0:
-            await asyncio.sleep(self._verify_delay_s)
+        pending_ids = list(entity_ids)
+        observed_by_id: dict[str, EntityState] = {}
+
+        for attempt in range(self._verify_attempts):
+            if self._verify_delay_s > 0:
+                await asyncio.sleep(self._verify_delay_s)
+
+            next_pending: list[str] = []
+            for eid in pending_ids:
+                try:
+                    current = await self.get_entity_state(eid)
+                except httpx.HTTPError as exc:
+                    if attempt == self._verify_attempts - 1:
+                        report.errors.append(f"Verification failed for {eid}: {exc}")
+                    else:
+                        next_pending.append(eid)
+                    continue
+
+                observed_by_id[eid] = current
+                if current.state in {"unavailable", "unknown"}:
+                    continue
+                if not _matches_request(current, requested_state, brightness_pct):
+                    next_pending.append(eid)
+
+            pending_ids = next_pending
+            if not pending_ids:
+                break
 
         for eid in entity_ids:
-            try:
-                current = await self.get_entity_state(eid)
-            except httpx.HTTPError as exc:
-                report.errors.append(f"Verification failed for {eid}: {exc}")
+            current = observed_by_id.get(eid)
+            if current is None:
                 continue
-
             if current.state in {"unavailable", "unknown"}:
                 report.unavailable.append(current)
-            elif current.state != requested_state:
+            elif not _matches_request(current, requested_state, brightness_pct):
                 report.mismatches.append(current)
             else:
                 report.verified.append(current)

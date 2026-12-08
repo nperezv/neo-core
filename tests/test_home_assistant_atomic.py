@@ -127,3 +127,33 @@ async def test_snapshot_returns_all_configured_lights() -> None:
     entrance = next(x for x in snapshot if x.entity_id == "light.entrance")
     assert entrance.state == "on"
     assert entrance.brightness_pct == 100
+
+
+@pytest.mark.asyncio
+async def test_set_lights_retries_verification_when_bulb_mid_transition() -> None:
+    reads = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        if request.method == "POST":
+            return httpx.Response(200, json=[])
+        reads += 1
+        brightness = 204 if reads == 1 else 51  # 80% on first poll, 20% on retry
+        return httpx.Response(
+            200,
+            json={
+                "entity_id": "light.entrance",
+                "state": "on",
+                "attributes": {"brightness": brightness},
+            },
+        )
+
+    client = httpx.AsyncClient(base_url="http://ha.local", transport=httpx.MockTransport(handler))
+    cfg = Settings(ha_url="http://ha.local", ha_token="test-token")
+    ha = HomeAssistantClient(cfg, client=client, verify_delay_s=0.0, verify_attempts=2)
+    async with ha:
+        report = await ha.set_lights("entrance", turn_on=True, brightness_pct=20)
+
+    assert report.ok is True
+    assert reads == 2
+    assert report.verified[0].brightness_pct == 20

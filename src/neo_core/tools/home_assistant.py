@@ -1,0 +1,239 @@
+"""Home Assistant REST client with atomic action + physical-state verification."""
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from neo_core.config import Settings
+
+COLOR_NAME_MAP: frozenset[str] = frozenset(
+    {"blue", "red", "green", "white", "purple", "pink", "yellow", "orange"}
+)
+COLOR_TEMP_PRESETS: dict[str, int] = {
+    "calida": 2700,
+    "cálida": 2700,
+    "neutra": 4000,
+    "fria": 6000,
+    "fría": 6000,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class EntityState:
+    """Normalized state of a single Home Assistant light entity."""
+
+    entity_id: str
+    state: str
+    brightness_pct: int | None = None
+    color_temp_kelvin: int | None = None
+
+
+@dataclass(slots=True)
+class LightActionReport:
+    """Atomic execution and post-write verification report."""
+
+    ok: bool
+    target: str
+    requested_state: str
+    verified: list[EntityState] = field(default_factory=list)
+    mismatches: list[EntityState] = field(default_factory=list)
+    unavailable: list[EntityState] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def _normalize_entity(payload: dict[str, Any], fallback_id: str = "") -> EntityState:
+    attrs = payload.get("attributes") or {}
+    raw_brightness = attrs.get("brightness")
+    brightness_pct = (
+        round(raw_brightness * 100 / 255)
+        if isinstance(raw_brightness, int | float) and 0 <= raw_brightness <= 255
+        else None
+    )
+    raw_kelvin = attrs.get("color_temp_kelvin")
+    kelvin = int(raw_kelvin) if isinstance(raw_kelvin, int | float) else None
+    return EntityState(
+        entity_id=str(payload.get("entity_id") or fallback_id),
+        state=str(payload.get("state") or "unknown"),
+        brightness_pct=brightness_pct,
+        color_temp_kelvin=kelvin,
+    )
+
+
+class HomeAssistantClient:
+    """Async Home Assistant client that verifies hardware state within each tool call."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        client: httpx.AsyncClient | None = None,
+        verify_delay_s: float = 0.25,
+    ) -> None:
+        self._settings = settings
+        self._verify_delay_s = verify_delay_s
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            base_url=settings.ha_url.rstrip("/"),
+            timeout=settings.ha_timeout_seconds,
+            headers={
+                "Authorization": f"Bearer {settings.ha_token}",
+                "Content-Type": "application/json",
+            },
+        )
+
+    async def __aenter__(self) -> "HomeAssistantClient":
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close the HTTP client if owned by this instance."""
+        if self._owns_client:
+            await self._client.aclose()
+
+    def resolve_entities(self, target: str) -> list[str]:
+        """Resolve a target key (e.g., 'cocina', 'todas_menos_salon') into entity IDs."""
+        key = target.strip().lower()
+        if key not in self._settings.light_targets:
+            valid = ", ".join(sorted(self._settings.light_targets))
+            raise ValueError(f"Unknown light target {target!r}. Valid options: {valid}")
+        return list(self._settings.light_targets[key])
+
+    async def get_entity_state(self, entity_id: str) -> EntityState:
+        """Fetch and normalize the current state of one Home Assistant entity."""
+        resp = await self._client.get(f"/api/states/{quote(entity_id, safe='')}")
+        resp.raise_for_status()
+        return _normalize_entity(resp.json(), fallback_id=entity_id)
+
+    async def get_lights_snapshot(self) -> list[EntityState]:
+        """Fetch states for all configured Home Assistant lights in a single call."""
+        resp = await self._client.get("/api/states")
+        resp.raise_for_status()
+        configured_ids = {
+            eid for ids in self._settings.light_targets.values() for eid in ids
+        }
+        by_id = {
+            item.get("entity_id"): _normalize_entity(item)
+            for item in resp.json()
+            if item.get("entity_id") in configured_ids
+        }
+        return [
+            by_id.get(eid, EntityState(entity_id=eid, state="unknown"))
+            for eid in sorted(configured_ids)
+        ]
+
+    async def set_lights(
+        self,
+        target: str,
+        *,
+        turn_on: bool,
+        brightness_pct: int | None = None,
+        color: str | None = None,
+        color_temp_kelvin: int | None = None,
+    ) -> LightActionReport:
+        """Execute a light command and verify every affected entity atomically."""
+        entity_ids = self.resolve_entities(target)
+        if brightness_pct == 0:
+            turn_on = False
+            brightness_pct = None
+
+        payload: dict[str, Any] = {"entity_id": entity_ids}
+        if turn_on:
+            if brightness_pct is not None:
+                if not 1 <= brightness_pct <= 100:
+                    raise ValueError("brightness_pct must be between 1 and 100.")
+                payload["brightness_pct"] = brightness_pct
+            if color:
+                normalized_color = color.strip().lower()
+                if normalized_color in COLOR_NAME_MAP:
+                    payload["color_name"] = normalized_color
+                elif normalized_color in COLOR_TEMP_PRESETS:
+                    payload["color_temp_kelvin"] = COLOR_TEMP_PRESETS[normalized_color]
+                else:
+                    raise ValueError(f"Unsupported color option: {color!r}")
+            elif color_temp_kelvin is not None:
+                if not 2000 <= color_temp_kelvin <= 6500:
+                    raise ValueError("color_temp_kelvin must be between 2000 and 6500.")
+                payload["color_temp_kelvin"] = color_temp_kelvin
+
+        service = "turn_on" if turn_on else "turn_off"
+        requested_state = "on" if turn_on else "off"
+        report = LightActionReport(ok=False, target=target, requested_state=requested_state)
+
+        try:
+            resp = await self._client.post(f"/api/services/light/{service}", json=payload)
+            resp.raise_for_status()
+        except httpx.HTTPError as exc:
+            report.errors.append(f"Home Assistant write failed: {exc}")
+            return report
+
+        if self._verify_delay_s > 0:
+            await asyncio.sleep(self._verify_delay_s)
+
+        for eid in entity_ids:
+            try:
+                current = await self.get_entity_state(eid)
+            except httpx.HTTPError as exc:
+                report.errors.append(f"Verification failed for {eid}: {exc}")
+                continue
+
+            if current.state in {"unavailable", "unknown"}:
+                report.unavailable.append(current)
+            elif current.state != requested_state:
+                report.mismatches.append(current)
+            else:
+                report.verified.append(current)
+
+        report.ok = not (report.errors or report.unavailable or report.mismatches)
+        return report
+
+    async def trigger_wake_routine(
+        self,
+        *,
+        light_target: str = "salon",
+        brightness_pct: int = 35,
+        media_player_entity: str = "",
+        media_source_id: str = "",
+    ) -> dict[str, Any]:
+        """Execute configured Home Assistant wake-up lights and optional media playback."""
+        light_report = await self.set_lights(
+            light_target,
+            turn_on=True,
+            brightness_pct=brightness_pct,
+            color="calida",
+        )
+        media_triggered = False
+        media_error: str | None = None
+
+        if media_player_entity and media_source_id:
+            try:
+                resp = await self._client.post(
+                    "/api/services/media_player/play_media",
+                    json={
+                        "entity_id": media_player_entity,
+                        "media_content_id": media_source_id,
+                        "media_content_type": "music",
+                    },
+                )
+                resp.raise_for_status()
+                media_triggered = True
+            except httpx.HTTPError as exc:
+                media_error = str(exc)
+
+        return {
+            "lights": {
+                "ok": light_report.ok,
+                "target": light_report.target,
+                "verified_count": len(light_report.verified),
+                "errors": light_report.errors,
+            },
+            "media": {
+                "requested": bool(media_player_entity and media_source_id),
+                "triggered": media_triggered,
+                "error": media_error,
+            },
+        }

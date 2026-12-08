@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: neo-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: neo
+      POSTGRES_USER: neo
+      POSTGRES_PASSWORD: ${NEO_PG_PASSWORD:-cambiar_password_segura}
+    volumes:
+      - neo_pgdata:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U neo -d neo"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  neo-core:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: neo-core
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NEO_PG_DSN: postgresql://neo:${NEO_PG_PASSWORD:-cambiar_password_segura}@postgres:5432/neo
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  neo_pgdata:

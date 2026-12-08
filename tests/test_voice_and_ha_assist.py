@@ -248,3 +248,90 @@ def test_chat_both_mode_deduplicates_synthesis_and_supports_byte_range(monkeypat
         assert partial.headers["accept-ranges"] == "bytes"
         assert partial.headers["content-range"].startswith("bytes 0-3/")
         assert synth.calls == 1
+
+
+def test_tts_rate_and_pitch_normalization() -> None:
+    cfg = Settings(tts_rate="8%", tts_pitch="-6hz")
+    assert cfg.tts_rate == "+8%"
+    assert cfg.tts_pitch == "-6Hz"
+
+    cfg_bare = Settings(tts_rate="-5", tts_pitch="-10")
+    assert cfg_bare.tts_rate == "-5%"
+    assert cfg_bare.tts_pitch == "-10Hz"
+
+    with pytest.raises(ValueError):
+        Settings(tts_pitch="invalid")
+
+
+def test_voice_speak_supports_per_request_pitch_and_voice_overrides() -> None:
+    seen_calls: list[tuple[str, str, str]] = []
+
+    class OptionsSynth:
+        async def synthesize_mp3(self, text: str) -> bytes:
+            return await self.synthesize_mp3_with_options(
+                text, voice="es-MX-JorgeNeural", rate="+0%", pitch="+0Hz"
+            )
+
+        async def synthesize_mp3_with_options(
+            self, text: str, *, voice: str = "", rate: str = "", pitch: str = ""
+        ) -> bytes:
+            seen_calls.append((voice, rate, pitch))
+            return f"MP3:{voice}:{rate}:{pitch}:{text}".encode()
+
+    def ha_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/services/media_player/play_media":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    cfg = Settings(
+        llm_api_key="sk-ant-test",
+        ha_url="http://ha.local",
+        ha_token="test-token",
+        ha_media_player="media_player.mi_smart_speaker_lite1372",
+        tts_voice="es-MX-JorgeNeural",
+        public_base_url="http://10.100.30.106:8080",
+    )
+    app = create_app(cfg, synthesizer=OptionsSynth(), enable_background=False)
+    app.state.container.ha = HomeAssistantClient(
+        cfg,
+        client=httpx.AsyncClient(
+            base_url="http://ha.local",
+            transport=httpx.MockTransport(ha_handler),
+        ),
+        verify_delay_s=0.0,
+    )
+    app.state.container._rebuild_runtime_services()
+
+    with TestClient(app) as client:
+        r1 = client.post(
+            "/v1/voice/speak",
+            json={"text": "Sistemas listos.", "pitch": "-6hz", "rate": "5%"},
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["pitch"] == "-6Hz"
+        assert b1["rate"] == "+5%"
+
+        r2 = client.post(
+            "/v1/voice/speak",
+            json={
+                "text": "Sistemas listos.",
+                "voice": "es-US-AlonsoNeural",
+                "pitch": "-10Hz",
+            },
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["voice"] == "es-US-AlonsoNeural"
+        assert b2["pitch"] == "-10Hz"
+        assert b2["audio_url"] != b1["audio_url"]
+        assert seen_calls == [
+            ("es-MX-JorgeNeural", "+5%", "-6Hz"),
+            ("es-US-AlonsoNeural", "+0%", "-10Hz"),
+        ]
+
+        bad = client.post(
+            "/v1/voice/speak",
+            json={"text": "Fallo esperado.", "pitch": "grave"},
+        )
+        assert bad.status_code == 422

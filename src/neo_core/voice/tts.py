@@ -13,7 +13,7 @@ from typing import Any, Protocol
 import aiohttp
 import edge_tts
 
-from neo_core.config import Settings
+from neo_core.config import Settings, normalize_tts_pitch, normalize_tts_rate
 
 _CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _INLINE_MD_RE = re.compile(r"[`*_#>~]+")
@@ -48,9 +48,15 @@ class SpeakerPlayer(Protocol):
 class EdgeTTSEngine:
     """Async Edge-TTS synthesizer reusing persistent TLS/DNS connections."""
 
-    def __init__(self, voice: str = "es-ES-AlvaroNeural", rate: str = "+0%") -> None:
+    def __init__(
+        self,
+        voice: str = "es-ES-AlvaroNeural",
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
+    ) -> None:
         self.voice = voice
-        self.rate = rate
+        self.rate = normalize_tts_rate(rate)
+        self.pitch = normalize_tts_pitch(pitch)
         self._connector: aiohttp.TCPConnector | None = None
 
     def _get_connector(self) -> aiohttp.TCPConnector:
@@ -62,15 +68,26 @@ class EdgeTTSEngine:
             )
         return self._connector
 
-    async def synthesize_mp3(self, text: str) -> bytes:
-        """Synthesize spoken MP3 bytes from text after stripping Markdown clutter."""
+    async def synthesize_mp3_with_options(
+        self,
+        text: str,
+        *,
+        voice: str = "",
+        rate: str = "",
+        pitch: str = "",
+    ) -> bytes:
+        """Synthesize spoken MP3 bytes using optional per-call voice, rate, and pitch."""
         spoken = clean_text_for_speech(text)
         if not spoken:
             return b""
+        chosen_voice = voice.strip() or self.voice
+        chosen_rate = normalize_tts_rate(rate) if rate.strip() else self.rate
+        chosen_pitch = normalize_tts_pitch(pitch) if pitch.strip() else self.pitch
         communicate = edge_tts.Communicate(
             spoken,
-            voice=self.voice,
-            rate=self.rate,
+            voice=chosen_voice,
+            rate=chosen_rate,
+            pitch=chosen_pitch,
             connector=self._get_connector(),
         )
         audio = bytearray()
@@ -78,6 +95,10 @@ class EdgeTTSEngine:
             if chunk.get("type") == "audio":
                 audio.extend(chunk["data"])
         return bytes(audio)
+
+    async def synthesize_mp3(self, text: str) -> bytes:
+        """Synthesize spoken MP3 bytes from text after stripping Markdown clutter."""
+        return await self.synthesize_mp3_with_options(text)
 
     async def close(self) -> None:
         """Close the underlying aiohttp TCP/TLS connector pool."""
@@ -169,28 +190,64 @@ class VoiceBroadcaster:
         self._clips = clip_store
         self._ha = ha
 
-    def clip_id_for(self, text: str) -> str | None:
-        """Compute deterministic cache key for voice, rate, and speech-cleaned text."""
+    def _resolve_options(
+        self, voice: str = "", rate: str = "", pitch: str = ""
+    ) -> tuple[str, str, str]:
+        return (
+            voice.strip() or self._settings.tts_voice,
+            normalize_tts_rate(rate) if rate.strip() else self._settings.tts_rate,
+            normalize_tts_pitch(pitch) if pitch.strip() else self._settings.tts_pitch,
+        )
+
+    def clip_id_for(
+        self,
+        text: str,
+        *,
+        voice: str = "",
+        rate: str = "",
+        pitch: str = "",
+    ) -> str | None:
+        """Compute deterministic cache key for voice, rate, pitch, and speech-cleaned text."""
         if not self._settings.tts_enabled:
             return None
+        chosen_voice, chosen_rate, chosen_pitch = self._resolve_options(voice, rate, pitch)
         spoken = clean_text_for_speech(text)
         if not spoken:
             return None
-        signature = f"{self._settings.tts_voice}|{self._settings.tts_rate}|{spoken}"
+        signature = f"{chosen_voice}|{chosen_rate}|{chosen_pitch}|{spoken}"
         return hashlib.sha256(signature.encode("utf-8")).hexdigest()[:24]
 
     def public_clip_url(self, clip_id: str) -> str:
         """Build full LAN-accessible MP3 URL for a clip identifier."""
         return f"{self._settings.public_base_url.rstrip('/')}/v1/voice/clips/{clip_id}.mp3"
 
-    def prepare_clip(self, text: str) -> tuple[str | None, asyncio.Task[bytes] | None, bool]:
+    def prepare_clip(
+        self,
+        text: str,
+        *,
+        voice: str = "",
+        rate: str = "",
+        pitch: str = "",
+    ) -> tuple[str | None, asyncio.Task[bytes] | None, bool]:
         """Start background synthesis if not cached and return (clip_id, task, cached)."""
-        clip_id = self.clip_id_for(text)
+        clip_id = self.clip_id_for(text, voice=voice, rate=rate, pitch=pitch)
         if clip_id is None:
             return None, None, False
-        task, cached = self._clips.start_or_get(
-            clip_id, lambda: self._synthesizer.synthesize_mp3(text)
-        )
+        chosen_voice, chosen_rate, chosen_pitch = self._resolve_options(voice, rate, pitch)
+        has_overrides = bool(voice.strip() or rate.strip() or pitch.strip())
+        custom_synth = getattr(self._synthesizer, "synthesize_mp3_with_options", None)
+
+        def _make_coro() -> Awaitable[bytes]:
+            if has_overrides and callable(custom_synth):
+                return custom_synth(
+                    text,
+                    voice=chosen_voice,
+                    rate=chosen_rate,
+                    pitch=chosen_pitch,
+                )
+            return self._synthesizer.synthesize_mp3(text)
+
+        task, cached = self._clips.start_or_get(clip_id, _make_coro)
         return clip_id, task, cached
 
     async def synthesize_cached(self, text: str) -> bytes:
@@ -214,7 +271,13 @@ class VoiceBroadcaster:
         return f"/v1/voice/clips/{clip_id}.mp3"
 
     async def speak_on_house_speaker(
-        self, text: str, *, media_player: str = ""
+        self,
+        text: str,
+        *,
+        media_player: str = "",
+        voice: str = "",
+        rate: str = "",
+        pitch: str = "",
     ) -> dict[str, object]:
         """Synthesize audio in parallel with waking up HA Cast so playback starts faster."""
         target = (media_player or self._settings.ha_media_player).strip()
@@ -224,7 +287,8 @@ class VoiceBroadcaster:
                 "reason": "Missing Home Assistant client or NEO_HA_MEDIA_PLAYER entity.",
             }
 
-        clip_id, task, cached = self.prepare_clip(text)
+        chosen_voice, chosen_rate, chosen_pitch = self._resolve_options(voice, rate, pitch)
+        clip_id, task, cached = self.prepare_clip(text, voice=voice, rate=rate, pitch=pitch)
         if clip_id is None:
             return {"ok": False, "reason": "TTS is disabled or produced empty text."}
 
@@ -244,4 +308,7 @@ class VoiceBroadcaster:
             "entity_id": target,
             "audio_url": full_url,
             "cached": cached,
+            "voice": chosen_voice,
+            "rate": chosen_rate,
+            "pitch": chosen_pitch,
         }

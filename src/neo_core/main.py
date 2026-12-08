@@ -119,6 +119,9 @@ class SpeakRequest(BaseModel):
 
     text: str = Field(min_length=1, max_length=2000)
     media_player: str = ""
+    voice: str = ""
+    rate: str = ""
+    pitch: str = ""
 
 
 class OpenAISpeechRequest(BaseModel):
@@ -180,7 +183,9 @@ class AppContainer:
         self.store: NeoStore = store or InMemoryStore(timezone=settings.timezone)
         self.storage_backend = "memory" if store is None else type(store).__name__
         self.tts: Synthesizer = synthesizer or EdgeTTSEngine(
-            voice=settings.tts_voice, rate=settings.tts_rate
+            voice=settings.tts_voice,
+            rate=settings.tts_rate,
+            pitch=settings.tts_pitch,
         )
         self.clips = AudioClipStore()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -361,6 +366,8 @@ def create_app(
                 "telegram_configured": cfg.telegram_configured,
                 "tts_enabled": cfg.tts_enabled,
                 "tts_voice": cfg.tts_voice,
+                "tts_rate": cfg.tts_rate,
+                "tts_pitch": cfg.tts_pitch,
                 "ha_media_player": cfg.ha_media_player or None,
                 "storage_backend": container.storage_backend,
             },
@@ -419,9 +426,16 @@ def create_app(
 
     @app.post("/v1/voice/speak")
     async def speak_aloud(req: SpeakRequest) -> dict[str, object]:
-        result = await container.broadcaster.speak_on_house_speaker(
-            req.text, media_player=req.media_player
-        )
+        try:
+            result = await container.broadcaster.speak_on_house_speaker(
+                req.text,
+                media_player=req.media_player,
+                voice=req.voice,
+                rate=req.rate,
+                pitch=req.pitch,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not result.get("ok"):
             raise HTTPException(status_code=400, detail=str(result))
         return result

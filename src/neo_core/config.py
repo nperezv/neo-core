@@ -1,11 +1,35 @@
 """Typed configuration loaded from environment variables."""
 
+import re
 from datetime import time
 from functools import lru_cache
 from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_SIGNED_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _normalize_signed_unit(value: str, unit: str, label: str) -> str:
+    raw = value.strip()
+    if raw.lower().endswith(unit.lower()):
+        raw = raw[: -len(unit)].strip()
+    if not _SIGNED_INT_RE.fullmatch(raw):
+        raise ValueError(
+            f"Invalid TTS {label} {value!r}; expected format like '-6{unit}' or '+0{unit}'."
+        )
+    return f"{int(raw):+d}{unit}"
+
+
+def normalize_tts_rate(value: str) -> str:
+    """Normalize speech rate into edge-tts format ('+N%' / '-N%')."""
+    return _normalize_signed_unit(value, "%", "rate")
+
+
+def normalize_tts_pitch(value: str) -> str:
+    """Normalize speech pitch into edge-tts format ('+NHz' / '-NHz')."""
+    return _normalize_signed_unit(value, "Hz", "pitch")
 
 DEFAULT_LIGHT_TARGETS: dict[str, list[str]] = {
     "kitchen_1": ["light.kitchen_light_1"],
@@ -134,6 +158,7 @@ class Settings(BaseSettings):
     tts_enabled: bool = True
     tts_voice: str = "es-ES-AlvaroNeural"
     tts_rate: str = "+0%"
+    tts_pitch: str = "+0Hz"
     public_base_url: str = "http://10.100.30.106:8080"
     ha_media_player: str = ""
     assist_api_token: str = ""
@@ -142,6 +167,16 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_hhmm(cls, value: str | time) -> time:
         return _parse_hhmm(value)
+
+    @field_validator("tts_rate", mode="before")
+    @classmethod
+    def _validate_tts_rate(cls, value: str) -> str:
+        return normalize_tts_rate(str(value))
+
+    @field_validator("tts_pitch", mode="before")
+    @classmethod
+    def _validate_tts_pitch(cls, value: str) -> str:
+        return normalize_tts_pitch(str(value))
 
     @property
     def resolved_provider(self) -> Literal["anthropic", "openai"]:

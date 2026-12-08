@@ -1,6 +1,10 @@
 """Tests for typed Settings and multi-provider LLMRouter."""
 
+import inspect
+from types import SimpleNamespace
+
 import pytest
+from anthropic.resources.messages import AsyncMessages
 
 from neo_core.config import Settings
 from neo_core.llm.router import (
@@ -9,6 +13,7 @@ from neo_core.llm.router import (
     LLMRouter,
     ModelTier,
     ToolCall,
+    ToolDefinition,
     ToolResult,
     _to_anthropic_messages,
     _to_openai_messages,
@@ -90,3 +95,45 @@ def test_message_converters_handle_images_and_tools() -> None:
     assert oai[1]["content"][0]["type"] == "image_url"
     assert oai[2]["tool_calls"][0]["function"]["name"] == "get_weather"
     assert oai[3]["role"] == "tool"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_complete_matches_real_sdk_signature(monkeypatch) -> None:
+    cfg = Settings(llm_api_key="sk-ant-test")
+    router = LLMRouter(cfg)
+    captured_kwargs: dict = {}
+
+    class DummyMessages:
+        async def create(self, **kwargs):
+            inspect.signature(AsyncMessages.create).bind(None, **kwargs)
+            captured_kwargs.update(kwargs)
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="A su servicio, señor.")],
+                model="claude-haiku-5-5",
+                usage=SimpleNamespace(
+                    input_tokens=50,
+                    output_tokens=12,
+                    cache_read_input_tokens=40,
+                    cache_creation_input_tokens=0,
+                ),
+            )
+
+    dummy_client = SimpleNamespace(messages=DummyMessages(), close=lambda: None)
+    monkeypatch.setattr(router, "_get_anthropic_client", lambda _ep: dummy_client)
+
+    tools = [
+        ToolDefinition(
+            name="get_weather",
+            description="Get weather",
+            input_schema={"type": "object", "properties": {}},
+        )
+    ]
+    res = await router.complete(
+        [ChatMessage(role="user", text="hola neo")],
+        system_prompt="You are NEO.",
+        tools=tools,
+    )
+    assert res.text == "A su servicio, señor."
+    assert "temperature" not in captured_kwargs
+    assert captured_kwargs["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert captured_kwargs["tools"][0]["cache_control"] == {"type": "ephemeral"}

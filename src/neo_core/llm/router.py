@@ -187,7 +187,6 @@ class LLMRouter:
                 messages=messages,
                 system_prompt=system_prompt,
                 tools=tools or [],
-                temperature=temperature,
                 max_tokens=max_tokens,
             )
 
@@ -207,7 +206,6 @@ class LLMRouter:
         messages: list[ChatMessage],
         system_prompt: str,
         tools: list[ToolDefinition],
-        temperature: float,
         max_tokens: int,
     ) -> LLMResponse:
         client = self._get_anthropic_client(endpoint)
@@ -216,7 +214,6 @@ class LLMRouter:
         kwargs: dict[str, Any] = {
             "model": endpoint.model,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "messages": anthropic_messages,
         }
         if system_prompt:

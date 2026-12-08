@@ -395,3 +395,15 @@ class HomeAssistantClient:
             json={"notification_id": notification_id, "title": title, "message": message},
         )
         resp.raise_for_status()
+
+    async def play_audio_url(self, entity_id: str, url: str) -> None:
+        """Cast an audio stream URL to a Home Assistant media_player (e.g. Google Cast)."""
+        resp = await self._client.post(
+            "/api/services/media_player/play_media",
+            json={
+                "entity_id": entity_id,
+                "media_content_id": url,
+                "media_content_type": "music",
+            },
+        )
+        resp.raise_for_status()

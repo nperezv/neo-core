@@ -83,6 +83,7 @@
     }
     button:hover { border-color: var(--accent); background: #182942; }
     button.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+    button.recording { border-color: var(--err); background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
     .list-item {
       font-size: 0.8rem;
       padding: 5px 0;
@@ -155,11 +156,13 @@
       border-top: 1px solid var(--border);
       background: rgba(14, 22, 35, 0.9);
       display: flex;
-      gap: 10px;
+      gap: 8px;
       align-items: center;
+      flex-wrap: wrap;
     }
     textarea {
       flex: 1;
+      min-width: 200px;
       resize: none;
       background: #080d16;
       color: var(--text);
@@ -177,7 +180,7 @@
       border: 1px solid var(--border);
       border-radius: 7px;
       padding: 8px;
-      font-size: 0.8rem;
+      font-size: 0.78rem;
     }
     .send-btn {
       background: var(--accent);
@@ -232,6 +235,7 @@
         <span id="status-time">--:--</span>
         <span id="status-quiet">Quiet Hours: --</span>
         <span id="status-db">Storage: --</span>
+        <span id="status-speaker">Altavoz: --</span>
       </div>
       <div class="meta">
         <span id="status-llm">LLM: --</span>
@@ -240,10 +244,12 @@
 
     <section id="messages">
       <div class="msg neo">
-        A su servicio, señor. Núcleo NEO en línea sin restricciones de diálogo.
-        <div class="msg-meta">Puede escribir órdenes, adjuntar capturas o cambiar de protocolo.</div>
+        A su servicio, señor. Núcleo NEO en línea.
+        <div class="msg-meta">Puede escribir órdenes, usar el micrófono, adjuntar capturas o cambiar de protocolo.</div>
       </div>
     </section>
+
+    <audio id="neo-audio" style="display:none"></audio>
 
     <form id="chat-form">
       <select id="tier-select" title="Marcha cognitiva">
@@ -252,8 +258,15 @@
         <option value="engineer">Engineer (Sonnet)</option>
         <option value="local">Local (Ollama)</option>
       </select>
+      <select id="speak-select" title="Salida de voz">
+        <option value="none">Solo texto</option>
+        <option value="browser">Voz en navegador</option>
+        <option value="speaker">Altavoz casa (HA)</option>
+        <option value="both">Navegador + Casa</option>
+      </select>
       <input type="file" id="image-input" accept="image/*" style="display:none" />
       <button type="button" onclick="document.getElementById('image-input').click()" title="Adjuntar imagen">📷</button>
+      <button type="button" id="mic-btn" onclick="toggleMic()" title="Hablar por micrófono">🎙️</button>
       <textarea id="prompt-input" rows="1" placeholder="Hable con Neo... (Enter para enviar, Shift+Enter salto)"></textarea>
       <button type="submit" class="send-btn" id="send-btn">Enviar</button>
     </form>
@@ -263,6 +276,8 @@
     const sessionId = "hud_main";
     let pendingImage = null;
     const seenNotifIds = new Set();
+    let recognition = null;
+    let listening = false;
 
     document.getElementById("image-input").addEventListener("change", (ev) => {
       const file = ev.target.files[0];
@@ -292,12 +307,65 @@
       box.scrollTop = box.scrollHeight;
     }
 
+    function toggleMic() {
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const micBtn = document.getElementById("mic-btn");
+      if (!SpeechRec) {
+        appendMsg(
+          "neo",
+          "Su navegador no expone Web Speech API en este contexto. Use Chrome/Edge sobre HTTPS o active chrome://flags/#unsafely-treat-insecure-origin-as-secure para esta URL."
+        );
+        return;
+      }
+
+      if (listening && recognition) {
+        recognition.stop();
+        return;
+      }
+
+      recognition = new SpeechRec();
+      recognition.lang = "es-ES";
+      recognition.interimResults = false;
+      recognition.maxAlternatives = 1;
+
+      recognition.onstart = () => {
+        listening = true;
+        micBtn.classList.add("recording");
+        // Auto-select browser voice playback when user speaks via mic if still on silent
+        const speakSel = document.getElementById("speak-select");
+        if (speakSel.value === "none") speakSel.value = "browser";
+      };
+      recognition.onend = () => {
+        listening = false;
+        micBtn.classList.remove("recording");
+      };
+      recognition.onerror = (ev) => {
+        listening = false;
+        micBtn.classList.remove("recording");
+        if (ev.error === "not-allowed") {
+          appendMsg(
+            "neo",
+            "Permiso de micrófono bloqueado por HTTP inseguro. En Chrome abra chrome://flags/#unsafely-treat-insecure-origin-as-secure, añada esta URL y reinicie el navegador."
+          );
+        }
+      };
+      recognition.onresult = (ev) => {
+        const transcript = ev.results?.[0]?.[0]?.transcript?.trim();
+        if (!transcript) return;
+        document.getElementById("prompt-input").value = transcript;
+        document.getElementById("chat-form").requestSubmit();
+      };
+      recognition.start();
+    }
+
     async function refreshAll() {
       const status = await fetch("/v1/status").then(r => r.json());
       document.getElementById("protocol-pill").textContent = status.active_protocol;
       document.getElementById("status-time").textContent = status.local_time.slice(0, 16).replace("T", " ");
       document.getElementById("status-quiet").textContent = `Quiet Hours: ${status.quiet_hours_active ? "ON" : "OFF"}`;
       document.getElementById("status-db").textContent = `DB: ${status.integrations.storage_backend}`;
+      document.getElementById("status-speaker").textContent =
+        `Altavoz: ${status.integrations.ha_media_player || "Solo navegador"}`;
       document.getElementById("status-llm").textContent =
         `LLM (${status.integrations.llm_provider}): ${status.integrations.llm_configured ? "OK" : "Sin API Key"}`;
 
@@ -395,6 +463,7 @@
         message: text || "Analiza esta imagen, señor.",
         session_id: sessionId,
         tier: document.getElementById("tier-select").value,
+        speak_mode: document.getElementById("speak-select").value,
         images: pendingImage ? [pendingImage] : [],
       };
       pendingImage = null;
@@ -412,6 +481,11 @@
         const cacheMeta = data.usage?.cache_read_tokens
           ? ` · cache hit: ${data.usage.cache_read_tokens} tok` : "";
         appendMsg("neo", data.reply, `${data.model_used} (${data.tier})${toolsMeta}${cacheMeta}`);
+        if (data.audio_url) {
+          const audioEl = document.getElementById("neo-audio");
+          audioEl.src = data.audio_url;
+          audioEl.play().catch(() => {});
+        }
       } catch (err) {
         appendMsg("neo", `Señor, hubo un fallo: ${err.message}`);
       } finally {

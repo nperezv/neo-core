@@ -18,6 +18,7 @@ from neo_core.db.store import NeoStore
 from neo_core.llm.router import ToolDefinition
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.weather import fetch_weather
+from neo_core.voice.tts import VoiceBroadcaster
 
 
 def _parse_iso_dt(raw: str, tz: ZoneInfo) -> datetime:
@@ -34,11 +35,13 @@ class ToolRegistry:
         store: NeoStore,
         protocols: ProtocolManager,
         ha: HomeAssistantClient | None = None,
+        broadcaster: VoiceBroadcaster | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._protocols = protocols
         self._ha = ha
+        self._broadcaster = broadcaster
         self._tz = ZoneInfo(settings.timezone)
 
     def definitions(self) -> list[ToolDefinition]:
@@ -305,6 +308,21 @@ class ToolRegistry:
                     "required": ["name"],
                 },
             ),
+            ToolDefinition(
+                name="speak_on_speaker",
+                description=(
+                    "Speak a short announcement aloud on the configured Home Assistant speaker "
+                    "(e.g., Xiaomi Google Cast media_player)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string"},
+                        "media_player": {"type": "string"},
+                    },
+                    "required": ["text"],
+                },
+            ),
         ]
 
     async def execute(
@@ -531,5 +549,12 @@ class ToolRegistry:
             except ConfirmationRequiredError as exc:
                 return {"ok": False, "requires_confirmation": True, "message": str(exc)}
             return {"ok": True, "protocol": asdict(spec)}
+
+        if name == "speak_on_speaker":
+            if self._broadcaster is None:
+                return {"ok": False, "error": "Voice broadcaster is not configured."}
+            return await self._broadcaster.speak_on_house_speaker(
+                args["text"], media_player=args.get("media_player", "")
+            )
 
         raise ValueError(f"Unknown tool: {name!r}")

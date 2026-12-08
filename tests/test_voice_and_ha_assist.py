@@ -1,0 +1,138 @@
+"""Tests for voice synthesis, audio clip streaming, HA speaker cast, and Assist API."""
+
+import json
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from neo_core.config import Settings
+from neo_core.llm.router import LLMResponse, TokenUsage
+from neo_core.main import create_app
+from neo_core.tools.home_assistant import HomeAssistantClient
+from neo_core.voice.tts import AudioClipStore, VoiceBroadcaster, clean_text_for_speech
+
+
+class DummySynthesizer:
+    """Deterministic fake MP3 synthesizer for offline unit tests."""
+
+    async def synthesize_mp3(self, text: str) -> bytes:
+        cleaned = clean_text_for_speech(text)
+        return f"MP3:{cleaned}".encode()
+
+
+def test_clean_text_for_speech_strips_code_and_markdown() -> None:
+    raw = "Listo, **señor**. Aquí está el playbook:\n```yaml\n- hosts: all\n```\n`ok`"
+    cleaned = clean_text_for_speech(raw)
+    assert "```" not in cleaned
+    assert "**" not in cleaned
+    assert "He dejado el código en pantalla." in cleaned
+
+
+def test_audio_clip_store_evicts_oldest() -> None:
+    store = AudioClipStore(max_clips=2)
+    c1 = store.put(b"one")
+    c2 = store.put(b"two")
+    c3 = store.put(b"three")
+    assert store.get(c1) is None
+    assert store.get(c2) == b"two"
+    assert store.get(c3) == b"three"
+
+
+@pytest.mark.asyncio
+async def test_voice_broadcaster_casts_to_home_assistant_speaker() -> None:
+    played: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/services/media_player/play_media":
+            played.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(base_url="http://ha.local", transport=httpx.MockTransport(handler))
+    cfg = Settings(
+        ha_url="http://ha.local",
+        ha_token="test-token",
+        public_base_url="http://10.100.30.106:8080",
+        ha_media_player="media_player.xiaomi_l05g",
+    )
+    ha = HomeAssistantClient(cfg, client=client, verify_delay_s=0.0)
+    clips = AudioClipStore()
+    broadcaster = VoiceBroadcaster(cfg, DummySynthesizer(), clips, ha)
+
+    async with ha:
+        res = await broadcaster.speak_on_house_speaker("Buenos días, señor.")
+
+    assert res["ok"] is True
+    assert res["entity_id"] == "media_player.xiaomi_l05g"
+    assert str(res["audio_url"]).startswith("http://10.100.30.106:8080/v1/voice/clips/")
+    assert len(played) == 1
+    assert played[0]["entity_id"] == "media_player.xiaomi_l05g"
+
+
+def test_voice_chat_and_openai_assist_endpoints(monkeypatch) -> None:
+    cfg = Settings(
+        llm_api_key="sk-ant-test",
+        ha_token="",
+        assist_api_token="ha-secret-token",
+    )
+    app = create_app(cfg, synthesizer=DummySynthesizer(), enable_background=False)
+
+    async def fake_complete(messages, **kwargs):
+        return LLMResponse(
+            text="Luces listas, señor.",
+            tool_calls=[],
+            model="claude-haiku-5-5",
+            provider="anthropic",
+            usage=TokenUsage(input_tokens=40, output_tokens=10),
+        )
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state.container.router, "complete", fake_complete)
+
+        # Web HUD voice chat generates playable MP3 clip
+        chat = client.post(
+            "/v1/chat",
+            json={"message": "estado", "speak_mode": "browser"},
+        )
+        assert chat.status_code == 200
+        audio_url = chat.json()["audio_url"]
+        assert audio_url.startswith("/v1/voice/clips/")
+
+        clip_resp = client.get(audio_url)
+        assert clip_resp.status_code == 200
+        assert clip_resp.headers["content-type"].startswith("audio/mpeg")
+        assert b"Luces listas" in clip_resp.content
+
+        # Assist OpenAI-compatible endpoints reject missing auth when token is configured
+        unauth = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hola"}]},
+        )
+        assert unauth.status_code == 401
+
+        auth_hdr = {"Authorization": "Bearer ha-secret-token"}
+        assist = client.post(
+            "/v1/chat/completions",
+            headers=auth_hdr,
+            json={"messages": [{"role": "user", "content": "hola"}]},
+        )
+        assert assist.status_code == 200
+        assert assist.json()["choices"][0]["message"]["content"] == "Luces listas, señor."
+
+        stream_resp = client.post(
+            "/v1/chat/completions",
+            headers=auth_hdr,
+            json={"messages": [{"role": "user", "content": "hola"}], "stream": True},
+        )
+        assert stream_resp.status_code == 200
+        assert "chat.completion.chunk" in stream_resp.text
+        assert "[DONE]" in stream_resp.text
+
+        tts_resp = client.post(
+            "/v1/audio/speech",
+            headers=auth_hdr,
+            json={"input": "Prueba de voz."},
+        )
+        assert tts_resp.status_code == 200
+        assert b"Prueba de voz." in tts_resp.content

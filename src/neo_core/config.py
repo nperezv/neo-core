@@ -130,6 +130,14 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     telegram_allowed_user_ids: str = ""
 
+    # Voice, TTS & Home Assistant Satellite Readiness
+    tts_enabled: bool = True
+    tts_voice: str = "es-ES-AlvaroNeural"
+    tts_rate: str = "+0%"
+    public_base_url: str = "http://10.100.30.106:8080"
+    ha_media_player: str = ""
+    assist_api_token: str = ""
+
     @field_validator("quiet_hours_start", "quiet_hours_end", mode="before")
     @classmethod
     def _validate_hhmm(cls, value: str | time) -> time:

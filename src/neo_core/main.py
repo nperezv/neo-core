@@ -1,14 +1,18 @@
-"""FastAPI entrypoint for NEO Core (Step 1 / Mark I)."""
+"""FastAPI entrypoint for NEO Core (Mark I + Voice & HA Satellite readiness)."""
 
+import json
 import logging
+import time as time_mod
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from neo_core import __version__
@@ -16,11 +20,12 @@ from neo_core.agent.loop import NeoAgent
 from neo_core.channels.telegram import TelegramChannel
 from neo_core.config import Settings, get_settings
 from neo_core.core.protocols import ConfirmationRequiredError, ProtocolManager
-from neo_core.core.scheduler import NeoScheduler
+from neo_core.core.scheduler import NeoScheduler, ProactiveNotification
 from neo_core.db.store import InMemoryStore, NeoStore, PostgresStore
 from neo_core.llm.router import ImageAttachment, LLMRouter
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.registry import ToolRegistry
+from neo_core.voice.tts import AudioClipStore, EdgeTTSEngine, Synthesizer, VoiceBroadcaster
 
 logger = logging.getLogger(__name__)
 _PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -68,13 +73,68 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=16000)
     session_id: str = "hud_main"
     tier: str = "auto"
+    speak_mode: str = "none"  # none | browser | speaker | both
     images: list[ImagePayload] = Field(default_factory=list)
+
+
+class SpeakRequest(BaseModel):
+    """Direct text-to-speech playback request."""
+
+    text: str = Field(min_length=1, max_length=2000)
+    media_player: str = ""
+
+
+class OpenAISpeechRequest(BaseModel):
+    """OpenAI-compatible /v1/audio/speech payload for Home Assistant TTS."""
+
+    input: str = Field(min_length=1, max_length=4000)
+    model: str = "neo-tts"
+    voice: str = "default"
+
+
+class OpenAIChatMessage(BaseModel):
+    """Single message item inside an OpenAI-compatible chat request."""
+
+    role: str
+    content: Any = ""
+
+
+class OpenAIChatCompletionRequest(BaseModel):
+    """OpenAI-compatible /v1/chat/completions payload for HA Assist / Voice PE."""
+
+    model: str = "neo"
+    messages: list[OpenAIChatMessage]
+    user: str = "ha_assist"
+    stream: bool = False
+
+
+def _extract_last_user_text(messages: list[OpenAIChatMessage]) -> str:
+    for msg in reversed(messages):
+        if msg.role != "user":
+            continue
+        if isinstance(msg.content, str):
+            return msg.content.strip()
+        if isinstance(msg.content, list):
+            parts = [
+                str(part.get("text", ""))
+                for part in msg.content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            joined = "\n".join(p for p in parts if p).strip()
+            if joined:
+                return joined
+    return ""
 
 
 class AppContainer:
     """Holds shared runtime services for the FastAPI application."""
 
-    def __init__(self, settings: Settings, store: NeoStore | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        store: NeoStore | None = None,
+        synthesizer: Synthesizer | None = None,
+    ) -> None:
         self.settings = settings
         self.protocols = ProtocolManager()
         self.router = LLMRouter(settings)
@@ -82,18 +142,46 @@ class AppContainer:
         self._explicit_store = store
         self.store: NeoStore = store or InMemoryStore(timezone=settings.timezone)
         self.storage_backend = "memory" if store is None else type(store).__name__
-        self.tools = ToolRegistry(settings, self.store, self.protocols, self.ha)
-        self.agent = NeoAgent(
-            settings, self.store, self.router, self.protocols, self.tools, self.ha
+        self.tts: Synthesizer = synthesizer or EdgeTTSEngine(
+            voice=settings.tts_voice, rate=settings.tts_rate
         )
-        self.telegram = TelegramChannel(settings, self.agent)
+        self.clips = AudioClipStore()
+        self.broadcaster = VoiceBroadcaster(settings, self.tts, self.clips, self.ha)
+        self._rebuild_runtime_services()
+
+    def _rebuild_runtime_services(self) -> None:
+        self.broadcaster = VoiceBroadcaster(self.settings, self.tts, self.clips, self.ha)
+        self.tools = ToolRegistry(
+            self.settings, self.store, self.protocols, self.ha, self.broadcaster
+        )
+        self.agent = NeoAgent(
+            self.settings, self.store, self.router, self.protocols, self.tools, self.ha
+        )
+        self.telegram = TelegramChannel(self.settings, self.agent)
         self.scheduler = NeoScheduler(
-            settings,
+            self.settings,
             self.store,
             self.router,
             self.ha,
-            on_notify=self.telegram.broadcast_notification,
+            on_notify=self._fanout_notification,
         )
+
+    async def _fanout_notification(self, notif: ProactiveNotification) -> None:
+        await self.telegram.broadcast_notification(notif)
+        if not self.settings.ha_media_player or not self.settings.tts_enabled:
+            return
+        now = datetime.now(ZoneInfo(self.settings.timezone))
+        quiet = self.protocols.effective_quiet_hours(
+            now.time(),
+            self.settings.quiet_hours_start,
+            self.settings.quiet_hours_end,
+        )
+        if quiet and notif.kind != "morning_briefing":
+            return
+        try:
+            await self.broadcaster.speak_on_house_speaker(notif.body)
+        except Exception as exc:
+            logger.warning("Failed speaking proactive notification on HA speaker: %s", exc)
 
     async def startup(self, *, enable_background: bool = True) -> None:
         """Connect persistence backend and start scheduler/channels."""
@@ -113,18 +201,7 @@ class AppContainer:
         else:
             await self.store.initialize()
 
-        self.tools = ToolRegistry(self.settings, self.store, self.protocols, self.ha)
-        self.agent = NeoAgent(
-            self.settings, self.store, self.router, self.protocols, self.tools, self.ha
-        )
-        self.telegram = TelegramChannel(self.settings, self.agent)
-        self.scheduler = NeoScheduler(
-            self.settings,
-            self.store,
-            self.router,
-            self.ha,
-            on_notify=self.telegram.broadcast_notification,
-        )
+        self._rebuild_runtime_services()
         if enable_background:
             self.scheduler.start()
             self.telegram.start()
@@ -143,11 +220,12 @@ def create_app(
     settings: Settings | None = None,
     *,
     store: NeoStore | None = None,
+    synthesizer: Synthesizer | None = None,
     enable_background: bool = True,
 ) -> FastAPI:
     """Create and configure the NEO Core FastAPI application."""
     cfg = settings or get_settings()
-    container = AppContainer(cfg, store=store)
+    container = AppContainer(cfg, store=store, synthesizer=synthesizer)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -164,6 +242,13 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.container = container
+
+    def _verify_assist_auth(authorization: str | None) -> None:
+        expected = cfg.assist_api_token.strip()
+        if not expected:
+            return
+        if not authorization or authorization.strip() != f"Bearer {expected}":
+            raise HTTPException(status_code=401, detail="Invalid Assist Bearer token.")
 
     @app.get("/", response_class=HTMLResponse)
     async def hud() -> HTMLResponse:
@@ -198,6 +283,9 @@ def create_app(
                 "llm_configured": cfg.llm_configured,
                 "home_assistant_configured": cfg.ha_configured,
                 "telegram_configured": cfg.telegram_configured,
+                "tts_enabled": cfg.tts_enabled,
+                "tts_voice": cfg.tts_voice,
+                "ha_media_player": cfg.ha_media_player or None,
                 "storage_backend": container.storage_backend,
             },
         }
@@ -218,6 +306,20 @@ def create_app(
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        audio_url: str | None = None
+        speaker_cast: dict[str, object] | None = None
+        if req.speak_mode in {"browser", "both"}:
+            try:
+                audio_url = await container.broadcaster.render_clip_url(reply.text)
+            except Exception as exc:
+                logger.warning("Browser TTS rendering failed: %s", exc)
+        if req.speak_mode in {"speaker", "both"}:
+            try:
+                speaker_cast = await container.broadcaster.speak_on_house_speaker(reply.text)
+            except Exception as exc:
+                speaker_cast = {"ok": False, "error": str(exc)}
+
         return {
             "reply": reply.text,
             "model_used": reply.model_used,
@@ -225,6 +327,90 @@ def create_app(
             "tier": reply.tier,
             "tools_used": reply.tools_used,
             "usage": asdict(reply.usage),
+            "audio_url": audio_url,
+            "speaker_cast": speaker_cast,
+        }
+
+    @app.get("/v1/voice/clips/{clip_id}.mp3")
+    async def get_voice_clip(clip_id: str) -> Response:
+        audio = container.clips.get(clip_id)
+        if audio is None:
+            raise HTTPException(status_code=404, detail="Audio clip not found or expired.")
+        return Response(content=audio, media_type="audio/mpeg")
+
+    @app.post("/v1/voice/speak")
+    async def speak_aloud(req: SpeakRequest) -> dict[str, object]:
+        result = await container.broadcaster.speak_on_house_speaker(
+            req.text, media_player=req.media_player
+        )
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=str(result))
+        return result
+
+    @app.post("/v1/audio/speech")
+    async def openai_audio_speech(
+        req: OpenAISpeechRequest,
+        authorization: str | None = Header(default=None),
+    ) -> Response:
+        _verify_assist_auth(authorization)
+        audio = await container.tts.synthesize_mp3(req.input)
+        return Response(content=audio, media_type="audio/mpeg")
+
+    @app.post("/v1/chat/completions")
+    async def openai_chat_completions(
+        req: OpenAIChatCompletionRequest,
+        authorization: str | None = Header(default=None),
+    ) -> Any:
+        _verify_assist_auth(authorization)
+        user_text = _extract_last_user_text(req.messages)
+        if not user_text:
+            raise HTTPException(status_code=400, detail="No user message found in payload.")
+
+        reply = await container.agent.chat(
+            user_text,
+            session_id=req.user or "ha_assist",
+            channel="ha_assist",
+        )
+        completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        created = int(time_mod.time())
+
+        if req.stream:
+            async def event_stream():
+                chunk_payload = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": reply.model_used or req.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": reply.text},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(chunk_payload, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+
+            return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+        return {
+            "id": completion_id,
+            "object": "chat.completion",
+            "created": created,
+            "model": reply.model_used or req.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": reply.text},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": reply.usage.input_tokens,
+                "completion_tokens": reply.usage.output_tokens,
+                "total_tokens": reply.usage.input_tokens + reply.usage.output_tokens,
+            },
         }
 
     @app.get("/v1/protocols")

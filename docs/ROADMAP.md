@@ -24,7 +24,7 @@
 - [x] **Investigación web profunda:** integración con **SearXNG** (self-hosted en Docker Compose con fallback DuckDuckGo) + lector SSRF-safe de documentación técnica en Markdown (`web_search`, `fetch_url`).
 - [ ] **Taller de Código Sandbox:** herramientas de workspace (`read`, `write`, `edit`, `search`, `git`) + contenedor Docker aislado multi-lenguaje (`Python`, `Go`, `Node`, `Bash`, `ansible-lint`) donde Neo escribe, prueba, corrige y verifica.
 - [ ] **Copiloto AWX / Ansible:** plantillas idempotentes, Vault, Surveys y consulta read-only a la API de AWX.
-- [ ] **Watchdog en tiempo real:** monitoreo de Docker / LXC / Proxmox / systemd / logs + WebSocket de Home Assistant alimentando la cola nocturna y alertas proactivas.
+- [x] **Watchdog en tiempo real:** monitoreo de Docker / LXC / Proxmox / disco-RAM del host + entidades de Home Assistant (`InfraWatchdog` + `check_system_health`) alimentando la cola nocturna y alertas proactivas.
 - [ ] **Trabajos en segundo plano:** subagentes asíncronos que avisan al terminar sin bloquear el chat.
 
 ---

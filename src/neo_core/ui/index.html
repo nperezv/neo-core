@@ -261,6 +261,7 @@
         <span id="status-speaker">Altavoz: --</span>
       </div>
       <div class="meta">
+        <span id="status-infra">Infra: --</span>
         <span id="status-llm">LLM: --</span>
       </div>
     </header>
@@ -472,6 +473,21 @@
         `Altavoz: ${status.integrations.ha_media_player || "Solo navegador"}`;
       document.getElementById("status-llm").textContent =
         `LLM (${status.integrations.llm_provider}): ${status.integrations.llm_configured ? "OK" : "Sin API Key"}`;
+
+      try {
+        const infra = await fetch("/v1/infra/health").then(r => r.json());
+        const infraEl = document.getElementById("status-infra");
+        if (infra.healthy) {
+          const dockerPart = infra.docker?.available ? ` · ${infra.docker.count} cont.` : "";
+          infraEl.textContent = `Infra: OK${dockerPart}`;
+          infraEl.style.color = "var(--ok)";
+        } else {
+          infraEl.textContent = `Infra: ${infra.issue_count} alerta(s)`;
+          infraEl.style.color = "var(--err)";
+        }
+      } catch {
+        document.getElementById("status-infra").textContent = "Infra: --";
+      }
 
       const protos = await fetch("/v1/protocols").then(r => r.json());
       const pWrap = document.getElementById("protocol-buttons");

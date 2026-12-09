@@ -28,6 +28,7 @@ from neo_core.db.store import InMemoryStore, NeoStore, PostgresStore
 from neo_core.llm.router import ImageAttachment, LLMRouter
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.registry import ToolRegistry
+from neo_core.tools.watchdog import InfraWatchdog, ProbeIssue
 from neo_core.voice.tts import (
     AudioClipStore,
     EdgeTTSEngine,
@@ -254,10 +255,25 @@ class AppContainer:
             "audio_url": self.broadcaster.public_clip_url(clip_id),
         }
 
+    async def _forward_watchdog_alert(self, issue: ProbeIssue, when: datetime) -> None:
+        await self.scheduler.emit_watchdog_alert(issue, when)
+
     def _rebuild_runtime_services(self) -> None:
         self.broadcaster = VoiceBroadcaster(self.settings, self.tts, self.clips, self.ha)
+        self.watchdog = InfraWatchdog(
+            self.settings,
+            self.store,
+            self.protocols,
+            self.ha,
+            on_immediate_alert=self._forward_watchdog_alert,
+        )
         self.tools = ToolRegistry(
-            self.settings, self.store, self.protocols, self.ha, self.broadcaster
+            self.settings,
+            self.store,
+            self.protocols,
+            self.ha,
+            self.broadcaster,
+            watchdog=self.watchdog,
         )
         self.agent = NeoAgent(
             self.settings, self.store, self.router, self.protocols, self.tools, self.ha
@@ -269,6 +285,7 @@ class AppContainer:
             self.router,
             self.ha,
             on_notify=self._fanout_notification,
+            watchdog=self.watchdog,
         )
 
     async def _fanout_notification(self, notif: ProactiveNotification) -> None:
@@ -401,6 +418,9 @@ def create_app(
                 "tts_pitch": cfg.tts_pitch,
                 "ha_media_player": cfg.ha_media_player or None,
                 "searxng_configured": bool(cfg.searxng_url.strip()),
+                "watchdog_enabled": cfg.watchdog_enabled,
+                "pve_configured": cfg.pve_configured,
+                "docker_socket_available": Path(cfg.docker_socket_path).exists(),
                 "storage_backend": container.storage_backend,
             },
         }
@@ -705,6 +725,15 @@ def create_app(
     @app.get("/v1/events/digest")
     async def get_events_digest() -> dict[str, object]:
         return {"events": await container.store.get_queued_events(limit=30)}
+
+    @app.get("/v1/infra/health")
+    async def get_infra_health() -> dict[str, object]:
+        report, _ = await container.watchdog.collect_report()
+        return report
+
+    @app.post("/v1/infra/watchdog/run")
+    async def run_infra_watchdog() -> dict[str, object]:
+        return await container.watchdog.run_once()
 
     @app.get("/v1/notifications")
     async def get_notifications() -> dict[str, object]:

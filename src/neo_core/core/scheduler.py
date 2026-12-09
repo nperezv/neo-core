@@ -14,6 +14,7 @@ from neo_core.db.store import NeoStore
 from neo_core.llm.router import ChatMessage, LLMRouter, ModelTier
 from neo_core.prompts.jarvis_persona import build_static_system_prompt
 from neo_core.tools.home_assistant import HomeAssistantClient
+from neo_core.tools.watchdog import InfraWatchdog, ProbeIssue
 from neo_core.tools.weather import fetch_weather
 
 
@@ -45,18 +46,20 @@ class NeoScheduler:
         router: LLMRouter,
         ha: HomeAssistantClient | None = None,
         on_notify: Callable[[ProactiveNotification], Awaitable[None]] | None = None,
+        watchdog: InfraWatchdog | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._router = router
         self._ha = ha
         self._on_notify = on_notify
+        self._watchdog = watchdog
         self._tz = ZoneInfo(settings.timezone)
         self._scheduler = AsyncIOScheduler(timezone=self._tz)
         self.recent_notifications: list[ProactiveNotification] = []
 
     def start(self) -> None:
-        """Start periodic reminder and wake-schedule jobs."""
+        """Start periodic reminder, wake-schedule, and infrastructure watchdog jobs."""
         self._scheduler.add_job(
             self.check_due_reminders,
             "interval",
@@ -71,6 +74,14 @@ class NeoScheduler:
             id="neo_wakeups",
             replace_existing=True,
         )
+        if self._watchdog is not None and self._settings.watchdog_enabled:
+            self._scheduler.add_job(
+                self.check_watchdog,
+                "interval",
+                seconds=self._settings.watchdog_interval_seconds,
+                id="neo_watchdog",
+                replace_existing=True,
+            )
         self._scheduler.start()
 
     def stop(self) -> None:
@@ -90,6 +101,25 @@ class NeoScheduler:
                 pass
         if self._on_notify is not None:
             await self._on_notify(notif)
+
+    async def emit_watchdog_alert(self, issue: ProbeIssue, when: datetime) -> None:
+        """Dispatch an immediate Watchdog anomaly to HA persistent notifications and channels."""
+        clean_id = issue.key.replace(":", "_")[:48]
+        await self._emit(
+            ProactiveNotification(
+                id=f"neo_watchdog_{clean_id}",
+                kind="infra_alert",
+                title=f"NEO | Alerta ({issue.severity.value})",
+                body=f"[{issue.source}] {issue.title}",
+                created_at=when.astimezone(self._tz).isoformat(),
+            )
+        )
+
+    async def check_watchdog(self) -> dict[str, Any] | None:
+        """Execute one Watchdog sweep when enabled."""
+        if self._watchdog is None:
+            return None
+        return await self._watchdog.run_once()
 
     async def check_due_reminders(self, *, now: datetime | None = None) -> int:
         """Claim and dispatch due reminders."""

@@ -167,6 +167,18 @@ class Settings(BaseSettings):
     searxng_url: str = ""
     web_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
 
+    # Infrastructure Watchdog (Mark II)
+    watchdog_enabled: bool = True
+    watchdog_interval_seconds: int = Field(default=300, ge=30, le=3600)
+    docker_socket_path: str = "/var/run/docker.sock"
+    watchdog_ha_entities: str = ""
+    watchdog_disk_warn_pct: int = Field(default=85, ge=50, le=99)
+    watchdog_mem_warn_pct: int = Field(default=90, ge=50, le=99)
+    pve_url: str = ""
+    pve_token_id: str = ""
+    pve_token_secret: str = ""
+    pve_verify_ssl: bool = False
+
     @field_validator("quiet_hours_start", "quiet_hours_end", mode="before")
     @classmethod
     def _validate_hhmm(cls, value: str | time) -> time:
@@ -215,6 +227,22 @@ class Settings(BaseSettings):
     def telegram_configured(self) -> bool:
         """Return True when a Telegram bot token is configured."""
         return bool(self.telegram_bot_token.strip())
+
+    @property
+    def pve_configured(self) -> bool:
+        """Return True when Proxmox VE read-only API token settings are configured."""
+        secret = self.pve_token_secret.strip().lower()
+        return bool(
+            self.pve_url.strip()
+            and self.pve_token_id.strip()
+            and secret
+            and "replace" not in secret
+        )
+
+    @property
+    def watched_ha_entities(self) -> list[str]:
+        """Parse optional comma-separated extra HA entity IDs to monitor."""
+        return [item.strip() for item in self.watchdog_ha_entities.split(",") if item.strip()]
 
     @property
     def allowed_telegram_ids(self) -> set[int]:

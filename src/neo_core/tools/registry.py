@@ -17,6 +17,7 @@ from neo_core.core.protocols import (
 from neo_core.db.store import NeoStore
 from neo_core.llm.router import ToolDefinition
 from neo_core.tools.home_assistant import HomeAssistantClient
+from neo_core.tools.watchdog import InfraWatchdog
 from neo_core.tools.weather import fetch_weather
 from neo_core.tools.web import fetch_url, web_search
 from neo_core.voice.tts import VoiceBroadcaster
@@ -37,12 +38,14 @@ class ToolRegistry:
         protocols: ProtocolManager,
         ha: HomeAssistantClient | None = None,
         broadcaster: VoiceBroadcaster | None = None,
+        watchdog: InfraWatchdog | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._protocols = protocols
         self._ha = ha
         self._broadcaster = broadcaster
+        self._watchdog = watchdog
         self._tz = ZoneInfo(settings.timezone)
 
     def definitions(self) -> list[ToolDefinition]:
@@ -356,6 +359,15 @@ class ToolRegistry:
                     "required": ["url"],
                 },
             ),
+            ToolDefinition(
+                name="check_system_health",
+                description=(
+                    "Inspect live infrastructure health across CT host resources (disk/RAM/load), "
+                    "Docker containers, Proxmox VE cluster (if configured), and Home Assistant "
+                    "devices."
+                ),
+                input_schema={"type": "object", "properties": {}},
+            ),
         ]
 
     async def execute(
@@ -604,5 +616,12 @@ class ToolRegistry:
                 max_chars=int(args.get("max_chars", 8000)),
                 offset=int(args.get("offset", 0)),
             )
+
+        if name == "check_system_health":
+            watchdog = self._watchdog or InfraWatchdog(
+                self._settings, self._store, self._protocols, self._ha
+            )
+            report, _ = await watchdog.collect_report()
+            return report
 
         raise ValueError(f"Unknown tool: {name!r}")

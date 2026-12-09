@@ -15,7 +15,7 @@ import httpx
 
 from neo_core.config import Settings
 
-MAX_RESPONSE_BYTES = 512 * 1024
+MAX_RESPONSE_BYTES = 1024 * 1024
 DEFAULT_USER_AGENT = "NEO-Core/0.2 (+https://github.com/nperezv/neo-core)"
 
 
@@ -283,11 +283,13 @@ async def fetch_url(
     settings: Settings,
     *,
     max_chars: int = 8000,
+    offset: int = 0,
     client: httpx.AsyncClient | None = None,
     resolve_dns: bool = True,
 ) -> dict[str, Any]:
-    """Fetch a public HTTP(S) page safely and extract readable Markdown/text."""
+    """Fetch a public HTTP(S) page safely and extract paginated Markdown/text."""
     capped_chars = max(500, min(16000, int(max_chars)))
+    start = max(0, int(offset))
     owns_client = client is None
     http = client or httpx.AsyncClient(
         timeout=settings.web_timeout_seconds,
@@ -355,15 +357,21 @@ async def fetch_url(
         else:
             text_out = decoded.strip()
 
-        truncated = truncated_bytes or len(text_out) > capped_chars
+        total_chars = len(text_out)
+        end = start + capped_chars
+        next_offset = end if end < total_chars else None
+        truncated = truncated_bytes or next_offset is not None
         return {
             "ok": True,
             "url": current_url,
             "status_code": status_code,
             "content_type": content_type.split(";", 1)[0].strip(),
             "title": title,
+            "offset": start,
+            "total_chars": total_chars,
+            "next_offset": next_offset,
             "truncated": truncated,
-            "content": text_out[:capped_chars],
+            "content": text_out[start:end],
         }
     finally:
         if owns_client:

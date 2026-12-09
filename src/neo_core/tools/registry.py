@@ -343,13 +343,15 @@ class ToolRegistry:
                 name="fetch_url",
                 description=(
                     "Fetch and extract readable text/Markdown from a public HTTP(S) web page "
-                    "or documentation URL (blocks localhost/LAN SSRF targets)."
+                    "or documentation URL (blocks localhost/LAN SSRF targets). Supports 'offset' "
+                    "using returned 'next_offset' when long documents are truncated."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "url": {"type": "string"},
                         "max_chars": {"type": "integer", "minimum": 500, "maximum": 16000},
+                        "offset": {"type": "integer", "minimum": 0},
                     },
                     "required": ["url"],
                 },
@@ -600,6 +602,7 @@ class ToolRegistry:
                 args["url"],
                 self._settings,
                 max_chars=int(args.get("max_chars", 8000)),
+                offset=int(args.get("offset", 0)),
             )
 
         raise ValueError(f"Unknown tool: {name!r}")

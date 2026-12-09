@@ -110,6 +110,13 @@ async def test_fetch_url_blocks_redirect_to_lan_and_reads_public_page() -> None:
             )
         if str(request.url) == "https://example.org/bin":
             return httpx.Response(200, headers={"Content-Type": "application/pdf"}, content=b"%PDF")
+        if str(request.url) == "https://example.org/long":
+            body = "A" * 600 + "TAIL-SECTION"
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/plain; charset=utf-8"},
+                text=body,
+            )
         return httpx.Response(404)
 
     cfg = Settings()
@@ -123,6 +130,23 @@ async def test_fetch_url_blocks_redirect_to_lan_and_reads_public_page() -> None:
         assert page["ok"] is True
         assert page["title"] == "Doc"
         assert "## Title" in page["content"]
+
+        first = await fetch_url(
+            "https://example.org/long", cfg, max_chars=500, offset=0, client=c, resolve_dns=False
+        )
+        assert first["truncated"] is True
+        assert first["next_offset"] == 500
+        second = await fetch_url(
+            "https://example.org/long",
+            cfg,
+            max_chars=500,
+            offset=first["next_offset"],
+            client=c,
+            resolve_dns=False,
+        )
+        assert second["truncated"] is False
+        assert second["next_offset"] is None
+        assert "TAIL-SECTION" in second["content"]
 
         binary = await fetch_url("https://example.org/bin", cfg, client=c, resolve_dns=False)
         assert binary["ok"] is False

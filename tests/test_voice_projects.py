@@ -253,6 +253,18 @@ def test_project_chat_stream_and_projects_endpoints_preserve_voice(
         )
         assert not err and json.loads(gate_out)["requires_confirmation"] is True
 
+        # Provisioned resources inside an active project are recorded in project memory
+        asyncio.run(
+            container.tools._track_project_resource(
+                {"slug": "atlas", "name": "Atlas"},
+                "pve_lab_provision",
+                {"action": "create_lxc"},
+                {"ok": True, "vmid": 9001, "name": "neo-lab-k8s-master", "type": "lxc"},
+            )
+        )
+        atlas_facts = asyncio.run(store.search_memories(project_slug="atlas"))
+        assert any("vmid=9001" in m["body"] for m in atlas_facts)
+
         container.workshop.for_project("atlas").write_file("tmp.txt", "bye")
         del_out, err = asyncio.run(
             container.tools.execute(

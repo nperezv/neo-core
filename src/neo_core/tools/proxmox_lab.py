@@ -670,6 +670,11 @@ class ProxmoxLabOrchestrator:
             return gate
         kind, node, name, status = await self._require_confined_guest(vmid)
         node_q = quote(node, safe="")
+        if status == "unknown":
+            current = await self._request(
+                "GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/status/current"
+            )
+            status = str((current or {}).get("status") or status)
         if status == "running":
             stop_upid = await self._request(
                 "POST", f"/nodes/{node_q}/{kind}/{int(vmid)}/status/stop"

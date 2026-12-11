@@ -906,6 +906,7 @@ class ToolRegistry:
         try:
             project = (await self._store.project_session(session_id)).get("project")
             result = await self._dispatch(name, arguments, session_id, project)
+            await self._track_project_resource(project, name, arguments, result)
             payload = json.dumps(result, ensure_ascii=False)
         except Exception as exc:
             ok = False
@@ -929,6 +930,99 @@ class ToolRegistry:
         if project is None:
             return self._workshop
         return self._workshop.for_project(project["slug"])
+
+    async def _track_project_resource(
+        self,
+        project: dict[str, Any] | None,
+        tool_name: str,
+        args: dict[str, Any],
+        result: dict[str, Any],
+    ) -> None:
+        if project is None or not isinstance(result, dict) or not result.get("ok"):
+            return
+        slug = project["slug"]
+        act = str(args.get("action") or "").strip()
+        records: list[tuple[str, str, str]] = []
+
+        def _guest_rec(item: dict[str, Any]) -> tuple[str, str, str]:
+            vid = item["vmid"]
+            gname = item.get("name", "")
+            gtype = item.get("type", "")
+            return (
+                f"PVE Guest VMID {vid}",
+                f"vmid={vid}, name={gname}, type={gtype}",
+                f"pve_vmid:{vid}",
+            )
+
+        if tool_name == "pve_lab_provision":
+            if act in {"create_lxc", "clone"} and result.get("vmid"):
+                records.append(_guest_rec(result))
+            elif act == "stack":
+                for guest in result.get("created") or []:
+                    if guest.get("vmid"):
+                        records.append(_guest_rec(guest))
+                inv = result.get("inventory") or {}
+                if inv.get("inventory_written"):
+                    lab = str(args.get("lab_name") or "current")
+                    records.append(
+                        (
+                            f"Lab Inventory {lab}",
+                            f"lab_name={lab}, path={inv.get('inventory_path', '')}",
+                            f"lab_inventory:{lab}",
+                        )
+                    )
+            elif act == "export_inventory" and result.get("inventory_written"):
+                lab = str(args.get("lab_name") or "current")
+                records.append(
+                    (
+                        f"Lab Inventory {lab}",
+                        f"lab_name={lab}, path={result.get('inventory_path', '')}",
+                        f"lab_inventory:{lab}",
+                    )
+                )
+        elif tool_name == "awx_manage":
+            if act == "create_inventory" and (result.get("inventory") or {}).get("id"):
+                inv = result["inventory"]
+                records.append(
+                    (
+                        f"AWX Inventory {inv.get('name', inv['id'])}",
+                        f"inventory_id={inv['id']}, name={inv.get('name', '')}",
+                        f"awx_inventory:{inv['id']}",
+                    )
+                )
+            elif act == "create_template" and (result.get("template") or {}).get("id"):
+                tpl = result["template"]
+                records.append(
+                    (
+                        f"AWX Template {tpl.get('name', tpl['id'])}",
+                        (
+                            f"template_id={tpl['id']}, name={tpl.get('name', '')}, "
+                            f"inventory_id={tpl.get('inventory_id')}"
+                        ),
+                        f"awx_template:{tpl['id']}",
+                    )
+                )
+            elif act == "create_project" and (result.get("project") or {}).get("id"):
+                pr = result["project"]
+                records.append(
+                    (
+                        f"AWX Project {pr.get('name', pr['id'])}",
+                        f"project_id={pr['id']}, name={pr.get('name', '')}",
+                        f"awx_project:{pr['id']}",
+                    )
+                )
+
+        for title, body, source in records:
+            try:
+                await self._store.save_memory(
+                    kind="fact",
+                    title=title,
+                    body=body,
+                    project_slug=slug,
+                    source=source,
+                )
+            except Exception:
+                pass
 
     def _require_ha(self) -> HomeAssistantClient:
         if self._ha is None:

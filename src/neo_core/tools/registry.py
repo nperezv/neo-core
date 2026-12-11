@@ -354,6 +354,26 @@ class ToolRegistry:
                 },
             ),
             ToolDefinition(
+                name="delete_memory",
+                description=(
+                    "Erase stored memories and/or stale session chat history mentions by memory_id "
+                    "or topic query (e.g., when the user says «no lo recuerdes más» or «olvida lo "
+                    "de Atlas»). Requires explicit confirmation (confirmed=true)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "memory_id": {"type": "integer", "minimum": 1},
+                        "query": {"type": "string"},
+                        "project_slug": {"type": "string"},
+                        "all_projects": {"type": "boolean"},
+                        "also_clear_session_topic": {"type": "boolean"},
+                        "delete_all": {"type": "boolean"},
+                        "confirmed": {"type": "boolean"},
+                    },
+                },
+            ),
+            ToolDefinition(
                 name="create_draft",
                 description=(
                     "Save an email, message, or AWX playbook draft in pending_review status "
@@ -808,7 +828,9 @@ class ToolRegistry:
                 name="pve_lab_inspect",
                 description=(
                     "Inspect isolated Proxmox VE lab status: cluster nodes, storages, templates, "
-                    "downloaded/catalog LXC OS appliances (vztmpl), lab guests, IPs, or snapshots."
+                    "downloaded/catalog LXC OS appliances (vztmpl), official Cloud-Init images "
+                    "(`cloud_images`), lab guests, IPs (including OPNsense ARP/DHCP fallback), or "
+                    "snapshots."
                 ),
                 input_schema={
                     "type": "object",
@@ -818,6 +840,7 @@ class ToolRegistry:
                             "enum": [
                                 "overview",
                                 "appliances",
+                                "cloud_images",
                                 "interfaces",
                                 "snapshots",
                                 "lab_ssh_key",
@@ -834,9 +857,10 @@ class ToolRegistry:
             ToolDefinition(
                 name="pve_lab_provision",
                 description=(
-                    "Provision Proxmox lab guests without pre-built VM templates (download_vztmpl, "
-                    "create_lxc) or clone existing templates (clone, stack), plus export or "
-                    "delete workspace Ansible lab inventories under /workspace/ansible/labs/ "
+                    "Provision Proxmox lab guests: LXC without templates (download_vztmpl, "
+                    "create_lxc), multi-distro QEMU Cloud-Init VMs (download_cloud_image, "
+                    "create_vm with optional as_template=true), clone existing templates (clone, "
+                    "stack), plus export or delete workspace Ansible lab inventories "
                     "(`export_inventory`, `delete_inventory` with confirmed=true)."
                 ),
                 input_schema={
@@ -846,7 +870,9 @@ class ToolRegistry:
                             "type": "string",
                             "enum": [
                                 "download_vztmpl",
+                                "download_cloud_image",
                                 "create_lxc",
+                                "create_vm",
                                 "clone",
                                 "stack",
                                 "export_inventory",
@@ -855,6 +881,12 @@ class ToolRegistry:
                         },
                         "template": {"type": "string"},
                         "ostemplate": {"type": "string"},
+                        "distro": {"type": "string"},
+                        "url": {"type": "string"},
+                        "filename": {"type": "string"},
+                        "import_from": {"type": "string"},
+                        "import_storage": {"type": "string"},
+                        "as_template": {"type": "boolean"},
                         "vmids": {"type": "array", "minItems": 1,
                                   "items": {"type": "integer"},
                                   "description": "Exact guests for export_inventory."},
@@ -894,8 +926,9 @@ class ToolRegistry:
             ToolDefinition(
                 name="pve_lab_lifecycle",
                 description=(
-                    "Manage power (start/shutdown/stop/reboot), snapshots/rollback, or confirmed "
-                    "destruction strictly for guests confined inside the neo-lab Proxmox pool."
+                    "Manage power (start/shutdown/stop/reboot), snapshots/rollback, confirmed "
+                    "template conversion (`convert_template`), or confirmed destruction strictly "
+                    "for guests confined inside the neo-lab Proxmox pool."
                 ),
                 input_schema={
                     "type": "object",
@@ -909,6 +942,7 @@ class ToolRegistry:
                                 "reboot",
                                 "snapshot",
                                 "rollback",
+                                "convert_template",
                                 "destroy",
                                 "destroy_pool",
                             ],
@@ -1372,6 +1406,86 @@ class ToolRegistry:
                 )
             return {"ok": True, "memories": rows}
 
+        if name == "delete_memory":
+            mem_id = args.get("memory_id")
+            clean_query = str(args.get("query") or "").strip()
+            delete_all = bool(args.get("delete_all", False))
+            also_clear_chat = bool(args.get("also_clear_session_topic", True))
+            confirmed = bool(args.get("confirmed", False))
+            all_projects = bool(args.get("all_projects", True))
+            explicit_slug = str(args.get("project_slug") or "").strip() or None
+            default_slug = project["slug"] if project else None
+            scope_slug = explicit_slug or (None if all_projects else default_slug)
+
+            if mem_id is None and not clean_query and not delete_all:
+                raise ValueError(
+                    "Provide memory_id, a non-empty topic query, or delete_all=true."
+                )
+
+            if not confirmed:
+                preview: list[dict[str, Any]] = []
+                if clean_query:
+                    matched = await self._store.search_memories(
+                        query=clean_query,
+                        limit=20,
+                        project_slug=scope_slug,
+                    )
+                    preview = [
+                        {"id": m["id"], "title": m["title"], "project_slug": m.get("project_slug")}
+                        for m in matched
+                    ]
+                elif delete_all:
+                    matched = await self._store.search_memories(
+                        query="",
+                        limit=20,
+                        project_slug=scope_slug,
+                    )
+                    preview = [
+                        {"id": m["id"], "title": m["title"], "project_slug": m.get("project_slug")}
+                        for m in matched
+                    ]
+                return {
+                    "ok": False,
+                    "requires_confirmation": True,
+                    "action": "delete_memory",
+                    "target": {
+                        "memory_id": mem_id,
+                        "query": clean_query,
+                        "project_slug": scope_slug,
+                        "delete_all": delete_all,
+                        "also_clear_session_topic": also_clear_chat,
+                        "matched_memories": preview,
+                    },
+                    "message": (
+                        "Deleting stored memories (and matching session history mentions) "
+                        "requires explicit confirmation (confirmed=true)."
+                    ),
+                }
+
+            mem_res = await self._store.delete_memories(
+                memory_id=int(mem_id) if mem_id is not None else None,
+                query=clean_query,
+                project_slug=scope_slug,
+                delete_all=delete_all,
+            )
+            cleared_msgs = 0
+            if also_clear_chat and (clean_query or delete_all):
+                keys = [session_id]
+                if project is not None:
+                    pkey = project_history_session(project)
+                    if pkey not in keys:
+                        keys.append(pkey)
+                for key in keys:
+                    cleared_msgs += await self._store.purge_chat_history(
+                        key, query=clean_query, clear_all=delete_all
+                    )
+            return {
+                "ok": True,
+                "memories_deleted": mem_res["deleted"],
+                "deleted_titles": mem_res["titles"],
+                "chat_messages_cleared": cleared_msgs,
+            }
+
         if name == "create_draft":
             draft = await self._store.create_draft(
                 channel=args["channel"],
@@ -1711,6 +1825,10 @@ class ToolRegistry:
                     search=args.get("search", ""),
                     limit=int(args.get("limit", 25)),
                 )
+            if act == "cloud_images":
+                return await self._pve_lab.list_cloud_images(
+                    search=args.get("search", ""),
+                )
             if act == "interfaces":
                 return await self._pve_lab.get_guest_interfaces(int(args["vmid"]))
             if act == "snapshots":
@@ -1729,6 +1847,36 @@ class ToolRegistry:
                     template=args["template"],
                     node=args.get("node", ""),
                     storage=args.get("storage", "local"),
+                )
+            if act == "download_cloud_image":
+                return await lab.download_cloud_image(
+                    distro=args.get("distro", ""),
+                    url=args.get("url", ""),
+                    filename=args.get("filename", ""),
+                    storage=args.get("storage", "local"),
+                    node=args.get("node", ""),
+                )
+            if act == "create_vm":
+                return await lab.create_cloud_vm(
+                    name=args["name"],
+                    distro=args.get("distro", ""),
+                    import_from=args.get("import_from", ""),
+                    import_storage=args.get("import_storage", "local"),
+                    newid=args.get("newid"),
+                    node=args.get("node", args.get("target_node", "")),
+                    storage=args.get("storage", "local-lvm"),
+                    disk_gb=int(args.get("disk_gb", 12)),
+                    cores=int(args.get("cores", 2)),
+                    memory_mb=int(args.get("memory_mb", 2048)),
+                    bridge=args.get("bridge", "vmbr0"),
+                    vlan_tag=args.get("vlan_tag"),
+                    ipconfig0=args.get("ipconfig0", "ip=dhcp"),
+                    ciuser=args.get("ciuser", ""),
+                    ssh_public_keys=args.get("ssh_public_keys", ""),
+                    password=args.get("password", ""),
+                    auto_ssh_key=bool(args.get("auto_ssh_key", True)),
+                    as_template=bool(args.get("as_template", False)),
+                    start=bool(args.get("start", True)),
                 )
             if act == "create_lxc":
                 return await lab.create_lxc(
@@ -1763,6 +1911,8 @@ class ToolRegistry:
                     memory_mb=args.get("memory_mb"),
                     ipconfig0=args.get("ipconfig0", ""),
                     ciuser=args.get("ciuser", ""),
+                    ssh_public_keys=args.get("ssh_public_keys", ""),
+                    auto_ssh_key=bool(args.get("auto_ssh_key", True)),
                     bridge=args.get("bridge", ""),
                     ip=args.get("ip", ""),
                     gateway=args.get("gateway", ""),
@@ -1803,6 +1953,10 @@ class ToolRegistry:
             if act == "rollback":
                 return await self._pve_lab.rollback_snapshot(
                     int(args["vmid"]), args["snap_name"]
+                )
+            if act == "convert_template":
+                return await self._pve_lab.convert_to_template(
+                    int(args["vmid"]), confirmed=bool(args.get("confirmed", False))
                 )
             if act == "destroy":
                 return await self._pve_lab.destroy_guest(

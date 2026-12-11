@@ -257,13 +257,15 @@ def _should_emit_early_tool_ack(
     if tool_name == "pve_lab_provision":
         return action in {
             "download_vztmpl",
+            "download_cloud_image",
             "create_lxc",
+            "create_vm",
             "clone",
             "stack",
             "export_inventory",
         }
     if tool_name == "pve_lab_lifecycle":
-        if action in {"destroy", "destroy_pool"}:
+        if action in {"destroy", "destroy_pool", "convert_template"}:
             return confirmed
         return action in {"start", "shutdown", "stop", "reboot", "snapshot", "rollback"}
     if tool_name == "awx_manage":
@@ -657,6 +659,7 @@ def create_app(
                 "watchdog_enabled": cfg.watchdog_enabled,
                 "pve_configured": cfg.pve_configured,
                 "pve_lab_configured": cfg.pve_lab_configured,
+                "opnsense_configured": cfg.opnsense_configured,
                 "awx_configured": cfg.awx_configured,
                 "awx_write_enabled": cfg.awx_allow_write,
                 "git_playbooks_configured": cfg.git_playbooks_configured,

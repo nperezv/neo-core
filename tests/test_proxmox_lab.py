@@ -77,6 +77,10 @@ class _FakePVEBackend:
         self.pool_members: dict[int, dict[str, Any]] = {}
         self.snapshots: dict[int, list[dict[str, Any]]] = {}
         self.vztmpl_items: list[dict[str, Any]] = []
+        self.import_items: list[dict[str, Any]] = []
+        self.vm_configs: dict[int, dict[str, Any]] = {}
+        self.qemu_create_calls: list[dict[str, Any]] = []
+        self.resize_calls: list[dict[str, Any]] = []
         self.config_calls: list[dict[str, Any]] = []
         self.lxc_create_calls: list[dict[str, Any]] = []
         self.deleted_vmids: list[int] = []
@@ -191,7 +195,58 @@ class _FakePVEBackend:
             return httpx.Response(200, json={"data": self._next_upid("rollback")})
 
         if method == "GET" and path == "/api2/json/nodes/pve01/storage/local/content":
+            kind_filter = request.url.params.get("content")
+            if kind_filter == "import":
+                return httpx.Response(200, json={"data": self.import_items})
             return httpx.Response(200, json={"data": self.vztmpl_items})
+
+        if method == "POST" and path == "/api2/json/nodes/pve01/storage/local/download-url":
+            body = dict(httpx.QueryParams(request.content.decode()))
+            self.import_items.append(
+                {
+                    "volid": f"local:{body['content']}/{body['filename']}",
+                    "size": 450 * 1024 * 1024,
+                }
+            )
+            return httpx.Response(200, json={"data": self._next_upid("dlurl")})
+
+        if method == "POST" and path == "/api2/json/nodes/pve01/qemu":
+            body = dict(httpx.QueryParams(request.content.decode()))
+            self.qemu_create_calls.append(body)
+            newid = int(body["vmid"])
+            guest = {
+                "type": "qemu",
+                "vmid": newid,
+                "name": body["name"],
+                "node": "pve01",
+                "status": "stopped",
+                "template": 0,
+            }
+            self.resources.append(guest)
+            self.pool_members[newid] = dict(guest)
+            self.snapshots[newid] = []
+            self.vm_configs[newid] = {
+                "net0": f"virtio=BC:24:11:00:90:{newid % 100:02X},bridge=vmbr0"
+            }
+            return httpx.Response(200, json={"data": self._next_upid("createvm")})
+
+        if method == "PUT" and path.endswith("/resize"):
+            body = dict(httpx.QueryParams(request.content.decode()))
+            self.resize_calls.append({"path": path, **body})
+            return httpx.Response(200, json={"data": self._next_upid("resize")})
+
+        if method == "GET" and path.endswith("/config"):
+            vmid = int(path.split("/")[6])
+            return httpx.Response(200, json={"data": self.vm_configs.get(vmid, {})})
+
+        if method == "POST" and path.endswith("/template"):
+            vmid = int(path.split("/")[6])
+            for item in self.resources:
+                if item.get("vmid") == vmid:
+                    item["template"] = 1
+            if vmid in self.pool_members:
+                self.pool_members[vmid]["template"] = 1
+            return httpx.Response(200, json={"data": self._next_upid("template")})
 
         if method == "GET" and path == "/api2/json/nodes/pve01/aplinfo":
             return httpx.Response(
@@ -629,3 +684,106 @@ async def test_lxc_template_clone_and_destroy_protection(tmp_path: Path) -> None
         teardown = await orch.destroy_pool(confirmed=True)
         assert teardown["destroyed"][0]["destroyed_vmid"] == cloned["vmid"]
         assert any(s["vmid"] == 9999 for s in teardown["skipped"])
+
+
+@pytest.mark.asyncio
+async def test_cloud_init_vm_and_opnsense_ip_fallback(tmp_path: Path) -> None:
+    backend = _FakePVEBackend()
+    backend.resources[1]["content"] = "vztmpl,iso,import"
+
+    def opn_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/diagnostics/interface/get_arp":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "mac": "bc:24:11:00:90:00",
+                        "ip": "10.100.30.177",
+                        "expired": False,
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    pve_handler = backend.handle
+
+    def pve_without_qga(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/agent/network-get-interfaces"):
+            return httpx.Response(200, json={"data": {"result": []}})
+        return pve_handler(request)
+
+    cfg = Settings(
+        pve_lab_url="https://10.100.30.101:8006",
+        pve_lab_token_id="neo-lab@pve!lab",
+        pve_lab_token_secret="secret",
+        pve_lab_pool="neo-lab",
+        pve_lab_ssh_public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey neo@lab",
+        opnsense_url="https://10.100.99.1",
+        opnsense_api_key="opn-key",
+        opnsense_api_secret="opn-secret",
+        workspace_root=str(tmp_path),
+    )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(pve_without_qga)) as pve_client,
+        httpx.AsyncClient(transport=httpx.MockTransport(opn_handler)) as opn_client,
+    ):
+        orch = ProxmoxLabOrchestrator(
+            cfg,
+            ProtocolManager(),
+            workshop=WorkspaceWorkshop(cfg),
+            client=pve_client,
+            opnsense_client=opn_client,
+            task_poll_interval=0.01,
+        )
+        registry = ToolRegistry(cfg, InMemoryStore(), ProtocolManager(), pve_lab=orch)
+
+        imgs_raw, err = await registry.execute(
+            "pve_lab_inspect",
+            {"action": "cloud_images", "search": "ubuntu"},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        imgs = json.loads(imgs_raw)
+        assert imgs["opnsense_ip_fallback"] is True
+        assert any(c["distro"] == "ubuntu24" for c in imgs["catalog"])
+
+        vm_raw, err = await registry.execute(
+            "pve_lab_provision",
+            {"action": "create_vm", "name": "web", "distro": "ubuntu24", "disk_gb": 16},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        vm = json.loads(vm_raw)
+        assert vm["ok"] is True
+        assert vm["type"] == "qemu"
+        assert vm["ciuser"] == "ubuntu"
+        assert vm["ipv4"] == ["10.100.30.177"]
+        assert "%20" in backend.qemu_create_calls[0]["sshkeys"]
+        assert "+" not in backend.qemu_create_calls[0]["sshkeys"]
+        assert backend.qemu_create_calls[0]["scsi0"].startswith(
+            "local-lvm:0,import-from=local:import/ubuntu-24.04-server-cloudimg-amd64.qcow2"
+        )
+        assert backend.resize_calls[0]["size"] == "16G"
+
+        gate_tpl, err = await registry.execute(
+            "pve_lab_lifecycle",
+            {"action": "convert_template", "vmid": vm["vmid"]},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(gate_tpl)["requires_confirmation"] is True
+
+        ok_tpl, err = await registry.execute(
+            "pve_lab_lifecycle",
+            {"action": "convert_template", "vmid": vm["vmid"], "confirmed": True},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(ok_tpl)["template_vmid"] == vm["vmid"]
+
+        clone_res = await orch.clone_template(900, "cloud-clone", wait_seconds=0)
+        assert clone_res["ssh_key_source"] == "configured_ssh_public_key"
+        assert any("%20" in c.get("sshkeys", "") for c in backend.config_calls)

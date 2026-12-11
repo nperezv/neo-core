@@ -213,6 +213,12 @@ class Settings(BaseSettings):
     pve_lab_ssh_public_key: str = ""
     lab_secrets_dir: str = ""
 
+    # Optional OPNsense Read-Only DHCP/ARP Lookup (fallback IP discovery for Cloud-Init VMs)
+    opnsense_url: str = ""
+    opnsense_api_key: str = ""
+    opnsense_api_secret: str = ""
+    opnsense_verify_ssl: bool = False
+
     # Background Subagent Jobs (Mark II)
     bg_max_concurrent_jobs: int = Field(default=3, ge=1, le=10)
     bg_job_timeout_seconds: int = Field(default=300, ge=30, le=1800)
@@ -307,6 +313,17 @@ class Settings(BaseSettings):
     def git_playbooks_configured(self) -> bool:
         """Return True when a default Git remote URL for playbooks is configured."""
         return bool(self.git_playbooks_repo_url.strip())
+
+    @property
+    def opnsense_configured(self) -> bool:
+        """Return True when OPNsense API credentials are configured for DHCP/ARP IP lookup."""
+        secret = self.opnsense_api_secret.strip().lower()
+        return bool(
+            self.opnsense_url.strip()
+            and self.opnsense_api_key.strip()
+            and secret
+            and "replace" not in secret
+        )
 
     @property
     def pve_lab_configured(self) -> bool:

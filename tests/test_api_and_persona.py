@@ -41,6 +41,8 @@ def test_build_system_prompt_injects_live_context() -> None:
     assert "Natural J.A.R.V.I.S. Onboarding" in prompt
     assert "workspace_delete" in prompt
     assert "debian12-ansible" in prompt
+    assert "delete_memory" in prompt
+    assert "retomamos lo del GitLab" in prompt
 
 
 def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:

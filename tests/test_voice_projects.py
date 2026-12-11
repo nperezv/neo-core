@@ -278,3 +278,52 @@ def test_project_chat_stream_and_projects_endpoints_preserve_voice(
         assert not (tmp_path / "workspace" / "projects" / "atlas").exists()
         rem = client.get("/v1/projects", params={"include_archived": True}).json()
         assert rem["projects"] == []
+
+
+async def test_delete_memory_and_session_topic_purge(tmp_path: Path) -> None:
+    cfg = Settings(workspace_root=str(tmp_path), llm_api_key="sk-ant-test", ha_token="")
+    store = InMemoryStore()
+    tools = ToolRegistry(cfg, store, ProtocolManager())
+
+    await store.save_memory("fact", "Atlas viejo", "Restos de Atlas", project_slug=None)
+    await store.save_memory("note", "GitLab pendiente", "Revisar runner GitLab", project_slug=None)
+    await store.save_memory("fact", "DNS casa", "OPNsense en 10.100.99.1", project_slug=None)
+
+    await store.append_message("hud_main", "user", "Hola")
+    await store.append_message("hud_main", "assistant", "Retomamos lo del GitLab cuando quiera.")
+    await store.append_message("hud_main", "user", "Qué hora es?")
+
+    gate_raw, err = await tools.execute(
+        "delete_memory",
+        {"query": "Atlas"},
+        session_id="hud_main",
+        model_used="test",
+    )
+    assert not err
+    gate = json.loads(gate_raw)
+    assert gate["requires_confirmation"] is True
+    assert gate["target"]["matched_memories"][0]["title"] == "Atlas viejo"
+
+    del_raw, err = await tools.execute(
+        "delete_memory",
+        {"query": "Atlas", "confirmed": True},
+        session_id="hud_main",
+        model_used="test",
+    )
+    assert not err and json.loads(del_raw)["memories_deleted"] == 1
+
+    del_git, err = await tools.execute(
+        "delete_memory",
+        {"query": "GitLab", "confirmed": True, "also_clear_session_topic": True},
+        session_id="hud_main",
+        model_used="test",
+    )
+    assert not err
+    git_res = json.loads(del_git)
+    assert git_res["memories_deleted"] == 1
+    assert git_res["chat_messages_cleared"] == 1
+
+    remaining_mems = await store.search_memories(limit=10)
+    assert [m["title"] for m in remaining_mems] == ["DNS casa"]
+    remaining_msgs = await store.get_recent_messages("hud_main", limit=10)
+    assert all("GitLab" not in m["content"] for m in remaining_msgs)

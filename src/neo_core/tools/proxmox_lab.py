@@ -21,8 +21,82 @@ _SNAP_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{1,39}$")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 _STORAGE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _OSTEMPLATE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*:vztmpl/[a-zA-Z0-9._-]+$")
+_IMPORT_VOL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*:import/[a-zA-Z0-9._-]+$")
 _TPL_FILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]+$")
+_MAC_RE = re.compile(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
 _POWER_ACTIONS: frozenset[str] = frozenset({"start", "shutdown", "stop", "reboot"})
+
+_CLOUD_IMAGE_CATALOG: dict[str, dict[str, str]] = {
+    "debian12": {
+        "label": "Debian 12 (Bookworm GenericCloud)",
+        "url": (
+            "https://cloud.debian.org/images/cloud/bookworm/latest/"
+            "debian-12-genericcloud-amd64.qcow2"
+        ),
+        "filename": "debian-12-genericcloud-amd64.qcow2",
+        "ciuser": "debian",
+    },
+    "debian13": {
+        "label": "Debian 13 (Trixie GenericCloud)",
+        "url": (
+            "https://cloud.debian.org/images/cloud/trixie/latest/"
+            "debian-13-genericcloud-amd64.qcow2"
+        ),
+        "filename": "debian-13-genericcloud-amd64.qcow2",
+        "ciuser": "debian",
+    },
+    "ubuntu24": {
+        "label": "Ubuntu 24.04 LTS (Noble Cloud)",
+        "url": "https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img",
+        "filename": "ubuntu-24.04-server-cloudimg-amd64.qcow2",
+        "ciuser": "ubuntu",
+    },
+    "ubuntu22": {
+        "label": "Ubuntu 22.04 LTS (Jammy Cloud)",
+        "url": "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img",
+        "filename": "ubuntu-22.04-server-cloudimg-amd64.qcow2",
+        "ciuser": "ubuntu",
+    },
+    "rocky9": {
+        "label": "Rocky Linux 9 (GenericCloud)",
+        "url": (
+            "https://dl.rockylinux.org/pub/rocky/9/images/x86_64/"
+            "Rocky-9-GenericCloud-Base.latest.x86_64.qcow2"
+        ),
+        "filename": "rocky-9-genericcloud-amd64.qcow2",
+        "ciuser": "rocky",
+    },
+    "almalinux9": {
+        "label": "AlmaLinux 9 (GenericCloud)",
+        "url": (
+            "https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/"
+            "AlmaLinux-9-GenericCloud-latest.x86_64.qcow2"
+        ),
+        "filename": "almalinux-9-genericcloud-amd64.qcow2",
+        "ciuser": "almalinux",
+    },
+}
+
+_DISTRO_ALIASES: dict[str, str] = {
+    "debian": "debian12",
+    "debian-12": "debian12",
+    "bookworm": "debian12",
+    "debian-13": "debian13",
+    "trixie": "debian13",
+    "ubuntu": "ubuntu24",
+    "ubuntu-24": "ubuntu24",
+    "ubuntu24.04": "ubuntu24",
+    "noble": "ubuntu24",
+    "ubuntu-22": "ubuntu22",
+    "ubuntu22.04": "ubuntu22",
+    "jammy": "ubuntu22",
+    "rocky": "rocky9",
+    "rocky-9": "rocky9",
+    "rockylinux9": "rocky9",
+    "alma": "almalinux9",
+    "alma9": "almalinux9",
+    "almalinux": "almalinux9",
+}
 
 
 def _sanitize_guest_name(raw_name: str, pool: str) -> str:
@@ -82,18 +156,24 @@ class ProxmoxLabOrchestrator:
         *,
         workshop: WorkspaceWorkshop | None = None,
         client: httpx.AsyncClient | None = None,
+        opnsense_client: httpx.AsyncClient | None = None,
         task_poll_interval: float = 1.0,
     ) -> None:
         self._settings = settings
         self._protocols = protocols
         self._workshop = workshop or WorkspaceWorkshop(settings)
         self._external_client = client
+        self._opnsense_client = opnsense_client
         self._poll_interval = max(0.01, float(task_poll_interval))
 
     def with_workshop(self, workshop: WorkspaceWorkshop) -> ProxmoxLabOrchestrator:
         return ProxmoxLabOrchestrator(
-            self._settings, self._protocols, workshop=workshop,
-            client=self._external_client, task_poll_interval=self._poll_interval,
+            self._settings,
+            self._protocols,
+            workshop=workshop,
+            client=self._external_client,
+            opnsense_client=self._opnsense_client,
+            task_poll_interval=self._poll_interval,
         )
 
     def _base_api_url(self) -> str:
@@ -291,37 +371,40 @@ class ProxmoxLabOrchestrator:
             )
 
         vztmpl_list: list[dict[str, Any]] = []
+        cloud_img_list: list[dict[str, Any]] = []
         for st in storages:
             if st.get("status") != "available":
-                continue
-            if "vztmpl" not in str(st.get("content", "")).split(","):
                 continue
             st_node = str(st.get("node") or "")
             st_name = str(st.get("storage") or "")
             if not st_node or not st_name:
                 continue
-            try:
-                node_q = quote(st_node, safe="")
-                st_q = quote(st_name, safe="")
-                content_items = (
-                    await self._request(
-                        "GET",
-                        f"/nodes/{node_q}/storage/{st_q}/content",
-                        params={"content": "vztmpl"},
+            supported = set(str(st.get("content", "")).split(","))
+            for kind_name, bucket in (("vztmpl", vztmpl_list), ("import", cloud_img_list)):
+                if kind_name not in supported:
+                    continue
+                try:
+                    node_q = quote(st_node, safe="")
+                    st_q = quote(st_name, safe="")
+                    content_items = (
+                        await self._request(
+                            "GET",
+                            f"/nodes/{node_q}/storage/{st_q}/content",
+                            params={"content": kind_name},
+                        )
+                        or []
                     )
-                    or []
-                )
-                for item in content_items:
-                    vztmpl_list.append(
-                        {
-                            "volid": item.get("volid", ""),
-                            "node": st_node,
-                            "storage": st_name,
-                            "size_mb": round(float(item.get("size") or 0) / (1024 * 1024), 1),
-                        }
-                    )
-            except Exception:
-                continue
+                    for item in content_items:
+                        bucket.append(
+                            {
+                                "volid": item.get("volid", ""),
+                                "node": st_node,
+                                "storage": st_name,
+                                "size_mb": round(float(item.get("size") or 0) / (1024 * 1024), 1),
+                            }
+                        )
+                except Exception:
+                    continue
 
         return {
             "ok": True,
@@ -331,6 +414,7 @@ class ProxmoxLabOrchestrator:
             "storages": storages,
             "templates": sorted(templates, key=lambda t: t["vmid"]),
             "vztmpl": sorted(vztmpl_list, key=lambda item: str(item["volid"])),
+            "cloud_images": sorted(cloud_img_list, key=lambda item: str(item["volid"])),
             "lab_guests": lab_guests,
         }
 
@@ -433,6 +517,174 @@ class ProxmoxLabOrchestrator:
             "volid": f"{clean_storage}:vztmpl/{clean_tpl}",
         }
 
+    def _resolve_lab_ssh_key(
+        self,
+        ssh_public_keys: str = "",
+        *,
+        auto_ssh_key: bool = True,
+    ) -> tuple[str, str]:
+        """Return (public_key, source_label) from override, env config, or neo_lab_ed25519."""
+        if ssh_public_keys.strip():
+            return ssh_public_keys.strip(), "ssh_public_keys"
+        if self._settings.pve_lab_ssh_public_key.strip():
+            return self._settings.pve_lab_ssh_public_key.strip(), "configured_ssh_public_key"
+        if auto_ssh_key:
+            try:
+                _, pub_key = self._workshop.ensure_lab_ssh_key()
+                return pub_key, "neo_lab_ed25519"
+            except RuntimeError:
+                return "", ""
+        return "", ""
+
+    @staticmethod
+    def _normalize_distro(distro: str) -> str:
+        raw = distro.strip().lower()
+        return _DISTRO_ALIASES.get(raw, raw)
+
+    @staticmethod
+    def _normalize_import_filename(raw_name: str) -> str:
+        cleaned = raw_name.strip().rsplit("/", 1)[-1]
+        if cleaned.endswith(".img"):
+            cleaned = cleaned[:-4] + ".qcow2"
+        if not _TPL_FILE_RE.fullmatch(cleaned) or not cleaned.endswith(
+            (".qcow2", ".raw", ".vmdk")
+        ):
+            raise ValueError(
+                f"Invalid Cloud-Init image filename {raw_name!r}; must end with .qcow2/.raw/.vmdk."
+            )
+        return cleaned
+
+    async def list_cloud_images(self, *, search: str = "") -> dict[str, Any]:
+        """List curated official Cloud-Init OS images plus downloaded local:import volumes."""
+        term = search.strip().lower()
+        catalog = []
+        for key, meta in _CLOUD_IMAGE_CATALOG.items():
+            hay = f"{key} {meta['label']} {meta['filename']}".lower()
+            if term and term not in hay:
+                continue
+            catalog.append({"distro": key, **meta})
+        overview = await self.inspect_overview()
+        return {
+            "ok": True,
+            "catalog": catalog,
+            "downloaded": overview.get("cloud_images", []),
+            "opnsense_ip_fallback": self._settings.opnsense_configured,
+        }
+
+    async def download_cloud_image(
+        self,
+        *,
+        distro: str = "",
+        url: str = "",
+        filename: str = "",
+        storage: str = "local",
+        node: str = "",
+    ) -> dict[str, Any]:
+        """Download an official HTTPS Cloud Image into Proxmox storage (content=import)."""
+        clean_storage = storage.strip() or "local"
+        if not _STORAGE_RE.fullmatch(clean_storage):
+            raise ValueError(f"Invalid storage name: {storage!r}")
+
+        canonical = self._normalize_distro(distro) if distro.strip() else ""
+        ciuser_default = ""
+        if canonical:
+            spec = _CLOUD_IMAGE_CATALOG.get(canonical)
+            if spec is None:
+                supported = ", ".join(sorted(_CLOUD_IMAGE_CATALOG))
+                raise ValueError(f"Unknown cloud distro {distro!r}; supported: {supported}.")
+            target_url = spec["url"]
+            target_file = self._normalize_import_filename(filename or spec["filename"])
+            ciuser_default = spec["ciuser"]
+        elif url.strip():
+            target_url = url.strip()
+            if not target_url.startswith("https://"):
+                raise ValueError("Cloud image URL must use https://.")
+            if any(ch.isspace() for ch in target_url):
+                raise ValueError("Cloud image URL must not contain whitespace.")
+            inferred = target_url.rsplit("/", 1)[-1]
+            target_file = self._normalize_import_filename(filename or inferred)
+        else:
+            raise ValueError("Specify a cloud distro (e.g. 'ubuntu24', 'rocky9') or https:// url.")
+
+        resources = await self._request("GET", "/cluster/resources") or []
+        target_node = self._pick_online_node(resources, explicit=node)
+        upid = await self._request(
+            "POST",
+            f"/nodes/{quote(target_node, safe='')}/storage/{quote(clean_storage, safe='')}"
+            "/download-url",
+            data={
+                "content": "import",
+                "url": target_url,
+                "filename": target_file,
+            },
+        )
+        await self.wait_task(target_node, str(upid or ""), timeout_seconds=300.0)
+        return {
+            "ok": True,
+            "node": target_node,
+            "storage": clean_storage,
+            "distro": canonical or "custom",
+            "filename": target_file,
+            "volid": f"{clean_storage}:import/{target_file}",
+            "ciuser_default": ciuser_default,
+        }
+
+    async def _lookup_opnsense_ipv4(
+        self, macs: list[str], guest_name: str
+    ) -> tuple[list[str], str]:
+        """Fallback IP discovery via OPNsense ARP table and DHCPv4 leases."""
+        if not self._settings.opnsense_configured:
+            return [], ""
+        mac_set = {m.lower() for m in macs if m}
+        name_lower = guest_name.strip().lower()
+        base = self._settings.opnsense_url.rstrip("/")
+        auth = (self._settings.opnsense_api_key.strip(), self._settings.opnsense_api_secret.strip())
+
+        async def _query(client: httpx.AsyncClient) -> tuple[list[str], str]:
+            arp_resp = await client.get(f"{base}/api/diagnostics/interface/get_arp", auth=auth)
+            if arp_resp.is_success:
+                rows = arp_resp.json()
+                if isinstance(rows, list):
+                    found: list[str] = []
+                    for row in rows:
+                        if row.get("expired"):
+                            continue
+                        mac = str(row.get("mac") or "").lower()
+                        ip = str(row.get("ip") or "").strip()
+                        if mac and mac in mac_set and ip:
+                            found.append(ip)
+                    if found:
+                        return list(dict.fromkeys(found)), "opnsense_arp"
+
+            lease_resp = await client.post(
+                f"{base}/api/dhcpv4/leases/searchLease",
+                json={},
+                auth=auth,
+            )
+            if lease_resp.is_success:
+                rows = (lease_resp.json() or {}).get("rows") or []
+                found = []
+                for row in rows:
+                    mac = str(row.get("mac") or "").lower()
+                    host = str(row.get("client-hostname") or row.get("hostname") or "").lower()
+                    ip = str(row.get("address") or "").strip()
+                    if ip and ((mac and mac in mac_set) or (name_lower and host == name_lower)):
+                        found.append(ip)
+                if found:
+                    return list(dict.fromkeys(found)), "opnsense_dhcp"
+            return [], ""
+
+        try:
+            if self._opnsense_client is not None:
+                return await _query(self._opnsense_client)
+            async with httpx.AsyncClient(
+                verify=self._settings.opnsense_verify_ssl,
+                timeout=8.0,
+            ) as client:
+                return await _query(client)
+        except Exception:
+            return [], ""
+
     def get_lab_ssh_key_info(self) -> dict[str, Any]:
         """Inspect or initialize the dedicated NEO Lab Ed25519 public key (never private key)."""
         info = self._workshop.get_lab_ssh_public_key_info()
@@ -498,15 +750,53 @@ class ProxmoxLabOrchestrator:
             raw = await self._request("GET", path)
             ips = _extract_ipv4_list(raw, kind)
         except Exception as exc:
+            raw_err = str(exc)
+            ips = []
+        else:
+            raw_err = ""
+
+        if ips:
             return {
                 "ok": True,
                 "vmid": int(vmid),
                 "name": name,
                 "status": status,
-                "ipv4": [],
-                "note": f"Interfaces unavailable yet ({exc})",
+                "ipv4": ips,
+                "ip_source": "proxmox",
             }
-        return {"ok": True, "vmid": int(vmid), "name": name, "status": status, "ipv4": ips}
+
+        if self._settings.opnsense_configured:
+            try:
+                cfg = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config") or {}
+            except Exception:
+                cfg = {}
+            macs: list[str] = []
+            for key, val in cfg.items():
+                if str(key).startswith("net"):
+                    m = _MAC_RE.search(str(val))
+                    if m:
+                        macs.append(m.group(1).lower())
+            opn_ips, source = await self._lookup_opnsense_ipv4(macs, name)
+            if opn_ips:
+                return {
+                    "ok": True,
+                    "vmid": int(vmid),
+                    "name": name,
+                    "status": status,
+                    "ipv4": opn_ips,
+                    "ip_source": source,
+                }
+
+        res: dict[str, Any] = {
+            "ok": True,
+            "vmid": int(vmid),
+            "name": name,
+            "status": status,
+            "ipv4": [],
+        }
+        if raw_err:
+            res["note"] = f"Interfaces unavailable yet ({raw_err})"
+        return res
 
     async def list_snapshots(self, vmid: int) -> dict[str, Any]:
         """List snapshots on a confined lab guest."""
@@ -539,6 +829,8 @@ class ProxmoxLabOrchestrator:
         memory_mb: int | None = None,
         ipconfig0: str = "",
         ciuser: str = "",
+        ssh_public_keys: str = "",
+        auto_ssh_key: bool = True,
         bridge: str = "",
         ip: str = "",
         gateway: str = "",
@@ -597,6 +889,13 @@ class ProxmoxLabOrchestrator:
             cfg_updates["ipconfig0"] = ipconfig0.strip()
         if kind == "qemu" and ciuser.strip():
             cfg_updates["ciuser"] = ciuser.strip()
+        ssh_key_source = ""
+        if kind == "qemu":
+            pub_key, ssh_key_source = self._resolve_lab_ssh_key(
+                ssh_public_keys, auto_ssh_key=auto_ssh_key
+            )
+            if pub_key:
+                cfg_updates["sshkeys"] = quote(pub_key, safe="")
         if kind == "lxc" and (
             bridge.strip() or ip.strip() or gateway.strip() or vlan_tag is not None
         ):
@@ -632,12 +931,42 @@ class ProxmoxLabOrchestrator:
             "pool": self._settings.pve_lab_pool,
             "source_template_vmid": int(source_vmid),
             "source_template_name": str(src_entry.get("name") or ""),
+            "ssh_key_source": ssh_key_source,
             "access_verified": False,
             "started": start,
             "status": runtime["status"],
             "ipv4": runtime["ipv4"],
             "ip_ready": runtime["ip_ready"],
         }
+
+    async def convert_to_template(
+        self, vmid: int, *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        """Convert a confined neo-lab guest into a reusable Proxmox template."""
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "convert_template",
+                "vmid": int(vmid),
+                "message": (
+                    f"Converting VMID {int(vmid)} into an immutable template requires "
+                    "explicit confirmed=true."
+                ),
+            }
+        kind, node, name, status = await self._require_confined_guest(vmid)
+        node_q = quote(node, safe="")
+        if status == "unknown":
+            cur = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/status/current")
+            status = str((cur or {}).get("status") or status)
+        if status == "running":
+            stop_upid = await self._request(
+                "POST", f"/nodes/{node_q}/{kind}/{int(vmid)}/status/stop"
+            )
+            await self.wait_task(node, str(stop_upid or ""))
+        tpl_upid = await self._request("POST", f"/nodes/{node_q}/{kind}/{int(vmid)}/template")
+        await self.wait_task(node, str(tpl_upid or ""))
+        return {"ok": True, "template_vmid": int(vmid), "name": name, "type": kind, "node": node}
 
     async def power_action(self, vmid: int, action: str) -> dict[str, Any]:
         """Run start, shutdown, stop, or reboot on a confined lab guest."""
@@ -983,6 +1312,178 @@ class ProxmoxLabOrchestrator:
             )
         return result
 
+    async def create_cloud_vm(
+        self,
+        name: str,
+        *,
+        distro: str = "",
+        import_from: str = "",
+        import_storage: str = "local",
+        newid: int | None = None,
+        node: str = "",
+        storage: str = "local-lvm",
+        disk_gb: int = 12,
+        cores: int = 2,
+        memory_mb: int = 2048,
+        bridge: str = "vmbr0",
+        vlan_tag: int | None = None,
+        ipconfig0: str = "ip=dhcp",
+        ciuser: str = "",
+        ssh_public_keys: str = "",
+        password: str = "",
+        auto_ssh_key: bool = True,
+        as_template: bool = False,
+        start: bool = True,
+        wait_seconds: float = 40.0,
+    ) -> dict[str, Any]:
+        """Create a QEMU Cloud-Init VM directly from an official cloud image in neo-lab."""
+        clean_storage = storage.strip() or "local-lvm"
+        if not _STORAGE_RE.fullmatch(clean_storage):
+            raise ValueError(f"Invalid VM disk storage: {storage!r}")
+        clean_bridge = bridge.strip() or "vmbr0"
+        if not _STORAGE_RE.fullmatch(clean_bridge):
+            raise ValueError(f"Invalid network bridge name: {bridge!r}")
+
+        canonical = self._normalize_distro(distro) if distro.strip() else ""
+        spec = _CLOUD_IMAGE_CATALOG.get(canonical) if canonical else None
+        if canonical and spec is None:
+            supported = ", ".join(sorted(_CLOUD_IMAGE_CATALOG))
+            raise ValueError(f"Unknown cloud distro {distro!r}; supported: {supported}.")
+
+        resources = await self._request("GET", "/cluster/resources") or []
+        target_node = self._pick_online_node(resources, explicit=node)
+        node_q = quote(target_node, safe="")
+
+        resolved_import = import_from.strip()
+        if not resolved_import:
+            if spec is None:
+                raise ValueError(
+                    "Specify either import_from ('local:import/<file>.qcow2') or distro."
+                )
+            st_import = import_storage.strip() or "local"
+            existing = (
+                await self._request(
+                    "GET",
+                    f"/nodes/{node_q}/storage/{quote(st_import, safe='')}/content",
+                    params={"content": "import"},
+                )
+                or []
+            )
+            wanted_vol = f"{st_import}:import/{spec['filename']}"
+            if any(item.get("volid") == wanted_vol for item in existing):
+                resolved_import = wanted_vol
+            else:
+                dl = await self.download_cloud_image(
+                    distro=canonical, storage=st_import, node=target_node
+                )
+                resolved_import = dl["volid"]
+
+        if not _IMPORT_VOL_RE.fullmatch(resolved_import):
+            raise ValueError(
+                "import_from must use Proxmox storage volume format '<storage>:import/<file>'."
+            )
+
+        chosen_id = self._choose_lab_vmid(resources, newid=newid)
+        vm_name = _sanitize_guest_name(name, self._settings.pve_lab_pool)
+        effective_user = ciuser.strip() or (spec["ciuser"] if spec else "debian")
+        effective_ipcfg = ipconfig0.strip() or "ip=dhcp"
+
+        net0 = f"model=virtio,bridge={clean_bridge}"
+        if vlan_tag is not None:
+            tag_val = int(vlan_tag)
+            if tag_val < 1 or tag_val > 4094:
+                raise ValueError("vlan_tag must be between 1 and 4094.")
+            net0 += f",tag={tag_val}"
+
+        payload: dict[str, Any] = {
+            "vmid": str(chosen_id),
+            "name": vm_name,
+            "pool": self._settings.pve_lab_pool.strip(),
+            "ostype": "l26",
+            "cores": str(max(1, min(int(cores), 16))),
+            "memory": str(max(256, min(int(memory_mb), 65536))),
+            "agent": "enabled=1",
+            "scsihw": "virtio-scsi-single",
+            "scsi0": f"{clean_storage}:0,import-from={resolved_import},discard=on",
+            "ide2": f"{clean_storage}:cloudinit",
+            "boot": "order=scsi0",
+            "net0": net0,
+            "serial0": "socket",
+            "vga": "serial0",
+            "ciuser": effective_user,
+            "ipconfig0": effective_ipcfg,
+        }
+
+        pub_key, ssh_source = self._resolve_lab_ssh_key(
+            ssh_public_keys, auto_ssh_key=auto_ssh_key
+        )
+        access_method = "none"
+        if pub_key:
+            payload["sshkeys"] = quote(pub_key, safe="")
+            access_method = ssh_source
+        elif password.strip():
+            payload["cipassword"] = password.strip()
+            access_method = "provided_password"
+        else:
+            payload["cipassword"] = secrets.token_urlsafe(18)
+            access_method = "generated_password"
+
+        create_upid = await self._request("POST", f"/nodes/{node_q}/qemu", data=payload)
+        await self.wait_task(target_node, str(create_upid or ""), timeout_seconds=180.0)
+
+        bounded_disk = max(4, min(int(disk_gb), 200))
+        resize_res = await self._request(
+            "PUT",
+            f"/nodes/{node_q}/qemu/{chosen_id}/resize",
+            data={"disk": "scsi0", "size": f"{bounded_disk}G"},
+        )
+        if resize_res:
+            await self.wait_task(target_node, str(resize_res), timeout_seconds=60.0)
+
+        if as_template:
+            tpl_upid = await self._request("POST", f"/nodes/{node_q}/qemu/{chosen_id}/template")
+            await self.wait_task(target_node, str(tpl_upid or ""))
+            return {
+                "ok": True,
+                "vmid": chosen_id,
+                "type": "qemu",
+                "template": True,
+                "name": vm_name,
+                "node": target_node,
+                "pool": self._settings.pve_lab_pool,
+                "import_from": resolved_import,
+                "ciuser": effective_user,
+                "access_method_requested": access_method,
+            }
+
+        runtime: dict[str, Any] = {"status": "stopped", "ipv4": [], "ip_ready": False}
+        if start:
+            start_upid = await self._request(
+                "POST", f"/nodes/{node_q}/qemu/{chosen_id}/status/start"
+            )
+            await self.wait_task(target_node, str(start_upid or ""))
+            runtime = await self._wait_guest_ready(chosen_id, wait_seconds=wait_seconds)
+
+        res: dict[str, Any] = {
+            "ok": True,
+            "vmid": chosen_id,
+            "type": "qemu",
+            "name": vm_name,
+            "node": target_node,
+            "pool": self._settings.pve_lab_pool,
+            "import_from": resolved_import,
+            "ciuser": effective_user,
+            "access_method_requested": access_method,
+            "access_verified": False,
+            "started": start,
+            "status": runtime["status"],
+            "ipv4": runtime["ipv4"],
+            "ip_ready": runtime["ip_ready"],
+        }
+        if ssh_source:
+            res["ssh_key_source"] = ssh_source
+        return res
+
     async def provision_stack(
         self,
         *,
@@ -1019,6 +1520,27 @@ class ProxmoxLabOrchestrator:
                     auto_ssh_key=bool(spec.get("auto_ssh_key", True)),
                     start=start,
                 )
+            elif spec.get("import_from") or spec.get("distro"):
+                res = await self.create_cloud_vm(
+                    name=guest_slug,
+                    distro=str(spec.get("distro", "")),
+                    import_from=str(spec.get("import_from", "")),
+                    import_storage=str(spec.get("import_storage", "local")),
+                    newid=spec.get("newid"),
+                    node=str(spec.get("target_node", spec.get("node", ""))),
+                    storage=str(spec.get("storage", "local-lvm")),
+                    disk_gb=int(spec.get("disk_gb", 12)),
+                    cores=int(spec.get("cores", 2)),
+                    memory_mb=int(spec.get("memory_mb", 2048)),
+                    bridge=str(spec.get("bridge", "vmbr0")),
+                    vlan_tag=spec.get("vlan_tag"),
+                    ipconfig0=str(spec.get("ipconfig0", "ip=dhcp")),
+                    ciuser=str(spec.get("ciuser", "")),
+                    ssh_public_keys=str(spec.get("ssh_public_keys", "")),
+                    password=str(spec.get("password", "")),
+                    auto_ssh_key=bool(spec.get("auto_ssh_key", True)),
+                    start=start,
+                )
             elif spec.get("source_vmid") is not None:
                 res = await self.clone_template(
                     source_vmid=int(spec["source_vmid"]),
@@ -1031,11 +1553,14 @@ class ProxmoxLabOrchestrator:
                     memory_mb=spec.get("memory_mb"),
                     ipconfig0=str(spec.get("ipconfig0", "")),
                     ciuser=str(spec.get("ciuser", "")),
+                    ssh_public_keys=str(spec.get("ssh_public_keys", "")),
+                    auto_ssh_key=bool(spec.get("auto_ssh_key", True)),
                     start=start,
                 )
             else:
                 raise ValueError(
-                    f"Node {idx} must specify 'source_vmid' (clone) or 'ostemplate' (create_lxc)."
+                    f"Node {idx} must specify 'source_vmid', 'ostemplate', "
+                    "or 'distro'/'import_from'."
                 )
             created.append(res)
 

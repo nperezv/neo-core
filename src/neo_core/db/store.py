@@ -88,6 +88,21 @@ class NeoStore(Protocol):
         project_slug: str | None = None,
         general_only: bool = False,
     ) -> list[dict[str, Any]]: ...
+    async def delete_memories(
+        self,
+        *,
+        memory_id: int | None = None,
+        query: str = "",
+        project_slug: str | None = None,
+        delete_all: bool = False,
+    ) -> dict[str, Any]: ...
+    async def purge_chat_history(
+        self,
+        session_id: str,
+        *,
+        query: str = "",
+        clear_all: bool = False,
+    ) -> int: ...
 
     # Agenda & reminders
     async def create_agenda_item(
@@ -336,6 +351,64 @@ class InMemoryStore:
             if len(matches) >= limit:
                 break
         return matches
+
+    async def delete_memories(
+        self,
+        *,
+        memory_id: int | None = None,
+        query: str = "",
+        project_slug: str | None = None,
+        delete_all: bool = False,
+    ) -> dict[str, Any]:
+        cleaned = query.strip()
+        terms = [t.lower() for t in cleaned.split() if t.strip()]
+        kept: list[dict[str, Any]] = []
+        removed: list[dict[str, Any]] = []
+        for item in self.memories:
+            if project_slug is not None and item.get("project_slug") != project_slug:
+                kept.append(item)
+                continue
+            matched = False
+            if memory_id is not None:
+                matched = int(item["id"]) == int(memory_id)
+            elif delete_all:
+                matched = True
+            elif terms:
+                hay = f"{item['title']} {item['body']} {item.get('project_slug') or ''}".lower()
+                matched = all(t in hay for t in terms)
+            if matched:
+                removed.append(item)
+            else:
+                kept.append(item)
+        self.memories = kept
+        return {
+            "deleted": len(removed),
+            "titles": [str(m["title"]) for m in removed[:20]],
+        }
+
+    async def purge_chat_history(
+        self,
+        session_id: str,
+        *,
+        query: str = "",
+        clear_all: bool = False,
+    ) -> int:
+        cleaned = query.strip().lower()
+        before = len(self.chat_history)
+        if clear_all:
+            self.chat_history = [
+                m for m in self.chat_history if m.get("session_id") != session_id
+            ]
+        elif cleaned:
+            self.chat_history = [
+                m
+                for m in self.chat_history
+                if not (
+                    m.get("session_id") == session_id
+                    and cleaned in str(m.get("content", "")).lower()
+                )
+            ]
+        return before - len(self.chat_history)
 
     async def create_agenda_item(
         self,
@@ -783,6 +856,80 @@ class PostgresStore:
                 )
             rows = await cur.fetchall()
         return [_normalize_row(r) for r in rows]
+
+    async def delete_memories(
+        self,
+        *,
+        memory_id: int | None = None,
+        query: str = "",
+        project_slug: str | None = None,
+        delete_all: bool = False,
+    ) -> dict[str, Any]:
+        pool = self._require_pool()
+        cleaned = query.strip()
+        async with pool.connection() as conn:
+            scope_sql = ""
+            scope_params: list[Any] = []
+            if project_slug is not None:
+                scope_sql = (
+                    "project_id IN (SELECT id FROM neo_v3.projects WHERE slug = %s)"
+                )
+                scope_params.append(project_slug)
+
+            if memory_id is not None:
+                clauses = ["id = %s"]
+                params: list[Any] = [int(memory_id)]
+                if scope_sql:
+                    clauses.append(scope_sql)
+                    params.extend(scope_params)
+            elif delete_all:
+                clauses = [scope_sql] if scope_sql else ["TRUE"]
+                params = scope_params
+            elif cleaned:
+                clauses = [
+                    "(title ILIKE %s OR body ILIKE %s "
+                    "OR search_tsv @@ websearch_to_tsquery('spanish', %s))"
+                ]
+                params = [f"%{cleaned}%", f"%{cleaned}%", cleaned]
+                if scope_sql:
+                    clauses.append(scope_sql)
+                    params.extend(scope_params)
+            else:
+                return {"deleted": 0, "titles": []}
+
+            where_clause = " AND ".join(clauses)
+            cur = await conn.execute(
+                f"DELETE FROM neo_v3.memories WHERE {where_clause} RETURNING title",
+                tuple(params),
+            )
+            rows = await cur.fetchall()
+        titles = [str(r["title"]) for r in rows[:20]]
+        return {"deleted": len(rows), "titles": titles}
+
+    async def purge_chat_history(
+        self,
+        session_id: str,
+        *,
+        query: str = "",
+        clear_all: bool = False,
+    ) -> int:
+        pool = self._require_pool()
+        cleaned = query.strip()
+        async with pool.connection() as conn:
+            if clear_all:
+                cur = await conn.execute(
+                    "DELETE FROM neo_v3.chat_history WHERE session_id = %s",
+                    (session_id,),
+                )
+                return cur.rowcount or 0
+            if cleaned:
+                cur = await conn.execute(
+                    "DELETE FROM neo_v3.chat_history "
+                    "WHERE session_id = %s AND content ILIKE %s",
+                    (session_id, f"%{cleaned}%"),
+                )
+                return cur.rowcount or 0
+        return 0
 
     async def create_agenda_item(
         self,

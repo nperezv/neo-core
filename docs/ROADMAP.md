@@ -31,10 +31,10 @@
 
 ### Validación de Mark II en el entorno real
 1. [x] **Inspección y control fino en AWX:** AWX 24.6.1 operativo (`ok: true`, `write_enabled: true`). Inventarios, credenciales, proyectos, templates, hosts (`delete_host`), cancelación de jobs (`cancel_job`) y logs verificados.
-2. [x] **Proxmox, sandbox e inventario:** `LXC 9000`/`9001` e inventario validado en sandbox; script `deploy/proxmox/create-ansible-template.sh` (`debian12` + `rocky9`, plantilla `8900 · debian12-ansible` creada); soporte de VMs QEMU **Cloud-Init multi-distro** por API (`cloud_images`, `download_cloud_image`, `create_vm`, `clone` con `sshkeys`, `convert_template`) y fallback de IPv4 por ARP/DHCP de **OPNsense**.
-3. [x] **Credencial Lab SSH + Ciclo Playbook → Git → AWX:** Credencial `neo-lab-ed25519` (ID 3) e inventario `atlas-lab` (ID 3) creados desde NEO; Job `#16` (`atlas-ssh-check`, ID 8) completado con `ok=2, unreachable=0, failed=0`; soporte de `remote_status` / `set_remote` / `pull` / `push` con confirmación explícita en `workspace_git`.
+2. [x] **Proxmox, sandbox e inventario:** `LXC 9000`/`9001` e inventario validado en sandbox; script `deploy/proxmox/create-ansible-template.sh` (`debian12` + `rocky9`, plantilla `8900 · debian12-ansible` creada); soporte de VMs QEMU **Cloud-Init multi-distro** por API (`cloud_images`, `download_cloud_image`, `create_vm`, `clone` con `sshkeys`, `convert_template`) y fallback de IPv4 por ARP/DHCP de **OPNsense**. VM Rocky 9 `9000` (`10.100.30.153`) creada y detectada sin intervención manual.
+3. [x] **Credencial Lab SSH + Ciclo Playbook → Git → AWX:** Credenciales `neo-lab-ed25519` y `neo-lab-rocky-ed25519` (ID 4), inventarios y Jobs AWX verificados (`#16` sobre Debian 12 y `#18` sobre Rocky 9 Cloud-Init con `ok=2, unreachable=0, failed=0`, Python 3.9); soporte de `remote_status` / `set_remote` / `pull` / `push` con confirmación explícita en `workspace_git`.
 4. [x] **Confirmación hablada selectiva estilo J.A.R.V.I.S.:** Respuestas de voz tempranas dinámicas y no repetitivas emitidas únicamente ante operaciones realmente lentas o esperas prolongadas, sin interrumpir respuestas inmediatas.
-5. [ ] **Retirada controlada del laboratorio:** Validar teardown seguro de recursos temporales con confirmación explícita (`pve_lab_lifecycle`, `awx_manage`, `workspace_delete`, `delete_project`).
+5. [x] **Retirada controlada del laboratorio:** Teardown completo validado con confirmación explícita (`pve_lab_lifecycle` sobre VM 9000, `awx_manage` sobre `rocky-ssh-check` id 9 / `rocky-lab` id 4 / `atlas-ssh-check` id 8, `workspace_delete` sobre `ansible/labs/test-debian`, `delete_project` y `delete_memory`), conservando intactos `Demo Inventory`, `Demo Job Template`, `Demo Project` y credenciales SSH.
 
 ---
 

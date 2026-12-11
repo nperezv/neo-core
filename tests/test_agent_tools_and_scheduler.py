@@ -10,7 +10,7 @@ from neo_core.config import Settings
 from neo_core.core.protocols import ProtocolManager
 from neo_core.core.scheduler import NeoScheduler, ProactiveNotification
 from neo_core.db.store import InMemoryStore
-from neo_core.llm.router import LLMRouter, ModelTier
+from neo_core.llm.router import LLMResponse, LLMRouter, ModelTier, TokenUsage
 from neo_core.tools.registry import ToolRegistry
 
 
@@ -121,3 +121,37 @@ async def test_tools_night_events_wake_schedule_and_morning_briefing() -> None:
     assert wakes_fired == 1
     assert any(n.kind == "morning_briefing" for n in received)
     assert await store.get_queued_events() == []
+
+
+@pytest.mark.asyncio
+async def test_agent_stamps_historical_user_turns_with_local_time(monkeypatch) -> None:
+    cfg = Settings(llm_api_key="sk-ant-test", ha_token="", timezone="Europe/Madrid")
+    store = InMemoryStore(timezone="Europe/Madrid")
+    protocols = ProtocolManager()
+    router = LLMRouter(cfg)
+    tools = ToolRegistry(cfg, store, protocols)
+    agent = NeoAgent(cfg, store, router, protocols, tools)
+
+    await store.append_message("s_hist", "user", "hola Neo")
+    store.chat_history[0]["created_at"] = "2026-12-11T13:34:00+00:00"
+    await store.append_message("s_hist", "assistant", "Buenas tardes, señor. Son las 14:34.")
+
+    captured_messages = []
+
+    async def fake_complete(messages, **kwargs):
+        captured_messages.extend(messages)
+        return LLMResponse(
+            text="Anotado.",
+            tool_calls=[],
+            model="claude-haiku-5-5",
+            provider="anthropic",
+            usage=TokenUsage(),
+        )
+
+    monkeypatch.setattr(router, "complete", fake_complete)
+    await agent.chat("seguimos", session_id="s_hist")
+
+    assert captured_messages[0].role == "user"
+    assert captured_messages[0].text == "[Turn @ 2026-12-11 14:34]\nhola Neo"
+    assert captured_messages[1].role == "assistant"
+    assert captured_messages[1].text == "Buenas tardes, señor. Son las 14:34."

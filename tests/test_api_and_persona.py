@@ -35,6 +35,7 @@ def test_build_system_prompt_injects_live_context() -> None:
     assert "Node proxmox-01 at 82% RAM" in prompt
     assert "NEVER recite the time, lighting states" in prompt
     assert "silent background reference only" in prompt
+    assert "unsolicited corrections" in prompt
 
 
 def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:
@@ -74,6 +75,7 @@ def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:
         hud = client.get("/")
         assert hud.status_code == 200
         assert "NEO // MARK I" in hud.text
+        assert "Nueva sesión" in hud.text
 
         status = client.get("/v1/status")
         assert status.status_code == 200

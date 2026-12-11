@@ -3,6 +3,7 @@
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
@@ -154,6 +155,27 @@ class NeoAgent:
             quiet_hours_active=quiet,
         )
 
+    def _format_history_message(self, row: dict[str, Any]) -> str:
+        """Stamp historical user turns with their local time so state shifts read coherently."""
+        content = str(row.get("content", ""))
+        if row.get("role") != "user":
+            return content
+        raw_ts = row.get("created_at")
+        if not raw_ts:
+            return content
+        try:
+            dt = (
+                raw_ts
+                if isinstance(raw_ts, datetime)
+                else datetime.fromisoformat(str(raw_ts))
+            )
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=self._tz)
+            local_label = dt.astimezone(self._tz).strftime("%Y-%m-%d %H:%M")
+            return f"[Turn @ {local_label}]\n{content}"
+        except (TypeError, ValueError):
+            return content
+
     async def chat(
         self,
         user_text: str,
@@ -176,7 +198,7 @@ class NeoAgent:
 
         history_rows = await self._store.get_recent_messages(session_id, limit=14)
         messages: list[ChatMessage] = [
-            ChatMessage(role=row["role"], text=row["content"])
+            ChatMessage(role=row["role"], text=self._format_history_message(row))
             for row in history_rows
             if row["role"] in {"user", "assistant"}
         ]

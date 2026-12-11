@@ -793,9 +793,14 @@ class ProxmoxLabOrchestrator:
             "name": name,
             "status": status,
             "ipv4": [],
+            "opnsense_configured": self._settings.opnsense_configured,
         }
         if raw_err:
             res["note"] = f"Interfaces unavailable yet ({raw_err})"
+        elif not self._settings.opnsense_configured:
+            res["note"] = (
+                "No IP reported by Proxmox guest agent; OPNsense fallback is not configured."
+            )
         return res
 
     async def list_snapshots(self, vmid: int) -> dict[str, Any]:

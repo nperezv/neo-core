@@ -177,6 +177,22 @@ class BackgroundJobRequest(BaseModel):
     notify_on_complete: bool = True
 
 
+def _voice_ack_phrase(tool_name: str | None = None) -> str:
+    """Return a concise JARVIS voice acknowledgement for active tool/wait domains."""
+    name = (tool_name or "").strip()
+    if name in {"pve_lab_provision", "pve_lab_lifecycle"}:
+        return "En marcha con el laboratorio, señor."
+    if name == "pve_lab_inspect":
+        return "Comprobando el laboratorio, señor."
+    if name.startswith("awx_"):
+        return "Conectando con AWX, señor."
+    if name in {"web_search", "fetch_url"}:
+        return "Buscando la información, señor."
+    if name in {"sandbox_run", "spawn_background_job", "workspace_git"}:
+        return "En ello, señor."
+    return "Recibido, señor. Un momento."
+
+
 def _extract_last_user_text(messages: list[OpenAIChatMessage]) -> str:
     for msg in reversed(messages):
         if msg.role != "user":
@@ -240,12 +256,20 @@ class AppContainer:
             return None, "TTS is disabled."
         return target, None
 
-    def dispatch_clip_cast(self, clip_id: str) -> dict[str, object]:
+    def dispatch_clip_cast(
+        self, clip_id: str, *, delay_seconds: float = 0.0
+    ) -> dict[str, object]:
         """Queue non-blocking Cast playback for an already-started clip/stream ID."""
         target, err = self._check_speaker_ready()
         if err is not None or target is None:
             return {"ok": False, "reason": err}
-        self._track_bg(self.broadcaster.cast_clip_id(clip_id), name=f"cast-{clip_id[:8]}")
+
+        async def _cast() -> dict[str, object]:
+            if delay_seconds > 0:
+                await asyncio.sleep(min(delay_seconds, 2.5))
+            return await self.broadcaster.cast_clip_id(clip_id)
+
+        self._track_bg(_cast(), name=f"cast-{clip_id[:8]}")
         return {
             "ok": True,
             "queued": True,
@@ -523,6 +547,39 @@ def create_app(
             sentence_buf = ""
             turn_audio = TurnAudioStream(container.broadcaster)
             speaker_cast: dict[str, object] | None = None
+            ack_sent = False
+            ack_cast_ready_at = 0.0
+            turn_done = False
+            has_delta_text = False
+            ack_task: asyncio.Task[None] | None = None
+
+            async def _emit_voice_ack(phrase: str) -> None:
+                nonlocal ack_sent, ack_cast_ready_at
+                if not wants_voice or ack_sent or turn_done or turn_audio.started:
+                    return
+                ack_sent = True
+                await queue.put({"type": "ack", "text": phrase})
+                clip_id, _, _ = container.broadcaster.prepare_clip(phrase)
+                if clip_id and wants_browser:
+                    await queue.put(
+                        {"type": "audio", "index": 0, "url": f"/v1/voice/clips/{clip_id}.mp3"}
+                    )
+                if clip_id and wants_speaker:
+                    container.dispatch_house_speaker(phrase)
+                    ack_cast_ready_at = asyncio.get_running_loop().time() + 1.8
+
+            async def _ack_watchdog() -> None:
+                try:
+                    await asyncio.sleep(1.1)
+                    if (
+                        not turn_done
+                        and not ack_sent
+                        and not turn_audio.started
+                        and not has_delta_text
+                    ):
+                        await _emit_voice_ack(_voice_ack_phrase(None))
+                except asyncio.CancelledError:
+                    return
 
             async def _push_voice_segment(piece: str) -> None:
                 nonlocal speaker_cast
@@ -532,17 +589,40 @@ def create_app(
                 url = turn_audio.enqueue(piece)
                 if url and not was_started:
                     if wants_browser:
-                        await queue.put({"type": "audio", "index": 0, "url": url})
+                        await queue.put(
+                            {"type": "audio", "index": 1 if ack_sent else 0, "url": url}
+                        )
                     if wants_speaker:
-                        speaker_cast = container.dispatch_clip_cast(turn_audio.turn_id)
+                        delay = max(
+                            0.0, ack_cast_ready_at - asyncio.get_running_loop().time()
+                        )
+                        speaker_cast = (
+                            container.dispatch_clip_cast(
+                                turn_audio.turn_id, delay_seconds=delay
+                            )
+                            if delay > 0
+                            else container.dispatch_clip_cast(turn_audio.turn_id)
+                        )
 
             async def _on_tool(tool_name: str) -> None:
                 nonlocal sentence_buf
+                if sentence_buf.strip() and wants_voice:
+                    await _push_voice_segment(sentence_buf.strip())
                 sentence_buf = ""
                 await queue.put({"type": "tool", "name": tool_name})
+                if (
+                    wants_voice
+                    and not ack_sent
+                    and not turn_audio.started
+                    and tool_name.startswith(
+                        ("pve_lab_", "awx_", "web_", "fetch_", "sandbox_", "spawn_")
+                    )
+                ):
+                    await _emit_voice_ack(_voice_ack_phrase(tool_name))
 
             async def _on_delta(delta: str) -> None:
-                nonlocal sentence_buf
+                nonlocal sentence_buf, has_delta_text
+                has_delta_text = True
                 await queue.put({"type": "delta", "text": delta})
                 if wants_voice:
                     sentence_buf += delta
@@ -552,6 +632,9 @@ def create_app(
                     )
                     for segment in ready:
                         await _push_voice_segment(segment)
+
+            if wants_voice:
+                ack_task = asyncio.create_task(_ack_watchdog(), name="voice-ack-watchdog")
 
             try:
                 reply = await container.agent.chat(
@@ -563,6 +646,9 @@ def create_app(
                     on_text_delta=_on_delta,
                     on_tool_start=_on_tool,
                 )
+                turn_done = True
+                if ack_task is not None and not ack_task.done():
+                    ack_task.cancel()
                 if wants_voice:
                     tail = reply.text if not turn_audio.started else sentence_buf.strip()
                     if tail:
@@ -584,12 +670,20 @@ def create_app(
                     }
                 )
             except asyncio.CancelledError:
+                turn_done = True
+                if ack_task is not None and not ack_task.done():
+                    ack_task.cancel()
                 turn_audio.cancel()
                 raise
             except Exception as exc:
+                turn_done = True
+                if ack_task is not None and not ack_task.done():
+                    ack_task.cancel()
                 turn_audio.cancel()
                 await queue.put({"type": "error", "detail": str(exc)})
             finally:
+                if ack_task is not None and not ack_task.done():
+                    ack_task.cancel()
                 await queue.put(None)
 
         async def _sse_events():

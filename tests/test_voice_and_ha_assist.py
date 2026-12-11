@@ -487,3 +487,71 @@ def test_chat_stream_sse_joins_multi_sentence_audio_and_casts_early(monkeypatch)
         assert "Sync voz" not in hud.text
         assert ">Altavoz<" in hud.text
         assert ">Navegador + Altavoz<" in hud.text
+
+
+def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> None:
+    from neo_core.llm.router import ToolCall
+
+    cfg = Settings(llm_api_key="sk-ant-test", ha_token="", tts_enabled=True)
+    synth = DummySynthesizer()
+    app = create_app(cfg, synthesizer=synth, enable_background=False)
+
+    step = 0
+
+    async def fake_stream(messages, **kwargs):
+        nonlocal step
+        step += 1
+        if step == 1:
+            return LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        id="call_awx_1",
+                        name="awx_inspect",
+                        arguments={"action": "ping"},
+                    )
+                ],
+                model="claude-haiku-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            )
+        cb = kwargs.get("on_text_delta")
+        final = "AWX conectado, señor."
+        if cb:
+            await cb(final)
+        return LLMResponse(
+            text=final,
+            tool_calls=[],
+            model="claude-haiku-5-5",
+            provider="anthropic",
+            usage=TokenUsage(),
+        )
+
+    async def fake_ping():
+        return {"ok": True, "version": "24.6.1"}
+
+    with TestClient(app) as client:
+        container = client.app.state.container
+        monkeypatch.setattr(container.router, "complete_stream", fake_stream)
+        monkeypatch.setattr(container.awx, "ping", fake_ping)
+
+        with client.stream(
+            "POST",
+            "/v1/chat/stream",
+            json={"message": "Comprueba AWX", "speak_mode": "browser"},
+        ) as resp:
+            assert resp.status_code == 200
+            events = [
+                json.loads(line[6:])
+                for line in resp.iter_lines()
+                if line.startswith("data: ")
+            ]
+
+    types = [ev["type"] for ev in events]
+    assert "tool" in types and "ack" in types and types[-1] == "done"
+    ack_ev = next(ev for ev in events if ev["type"] == "ack")
+    assert "AWX" in ack_ev["text"]
+    audio_events = [ev for ev in events if ev["type"] == "audio"]
+    assert len(audio_events) == 2
+    assert types.index("ack") < types.index("done")
+    assert types.index("audio") < events.index(next(e for e in events if e["type"] == "done"))

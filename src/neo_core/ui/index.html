@@ -413,8 +413,31 @@
     }
 
     const audioEl = document.getElementById("neo-audio");
+    const audioQueue = [];
+    let audioPlaying = false;
+
+    function playNextQueuedAudio() {
+      if (audioPlaying || audioQueue.length === 0) return;
+      audioPlaying = true;
+      audioEl.src = audioQueue.shift();
+      audioEl.play().catch(() => {
+        audioPlaying = false;
+        playNextQueuedAudio();
+      });
+    }
+
+    audioEl.onended = () => {
+      audioPlaying = false;
+      playNextQueuedAudio();
+    };
+    audioEl.onerror = () => {
+      audioPlaying = false;
+      playNextQueuedAudio();
+    };
 
     function resetAudioQueue() {
+      audioQueue.length = 0;
+      audioPlaying = false;
       audioEl.pause();
       audioEl.removeAttribute("src");
     }
@@ -475,8 +498,8 @@
     }
 
     function playStreamUrl(url) {
-      audioEl.src = url;
-      audioEl.play().catch(() => {});
+      audioQueue.push(url);
+      playNextQueuedAudio();
     }
 
     function toggleMic() {
@@ -707,6 +730,8 @@
               if (ev.type === "delta") {
                 bufferedText += ev.text;
                 bubble.setText(bufferedText);
+              } else if (ev.type === "ack" && ev.text) {
+                if (!bufferedText) bubble.setText(`🗣️ ${ev.text}`);
               } else if (ev.type === "tool") {
                 bufferedText = "";
                 bubble.setText(`⚙️ ${ev.name}...`);

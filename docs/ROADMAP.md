@@ -31,9 +31,10 @@
 
 ### Validación de Mark II en el entorno real
 1. [x] **Inspección de AWX:** AWX 24.6.1 operativo (`ok: true`, `write_enabled: true`). Consultas de organizaciones, inventarios, credenciales, proyectos, templates y `ansible_host` en hosts verificadas.
-2. [x] **Proxmox, sandbox e inventario:** `LXC 9000` (`neo-lab-test-debian`, `10.100.30.150`) creado en `neo-lab` y validado en sandbox con `ansible-inventory --list`.
-3. [ ] **Credencial Lab SSH + Job AWX:** Probar creación de credencial Machine en AWX con la clave gestionada (`neo_lab_ed25519`), verificación de `openssh-server` en el LXC y ejecución confirmada de playbook de prueba hasta completar.
-4. [ ] **Retirada controlada del laboratorio:** Validar teardown seguro de recursos temporales con confirmación explícita.
+2. [x] **Proxmox, sandbox e inventario:** `LXC 9000` (`neo-lab-test-debian`, `10.100.30.150`) y `LXC 9001` (`neo-lab-atlas-debian12`, `10.100.30.151`) creados en `neo-lab` e inventario validado en sandbox.
+3. [x] **Credencial Lab SSH + Job AWX:** Credencial `neo-lab-ed25519` (ID 3) e inventario `atlas-lab` (ID 3) creados desde NEO; Job `#16` (`atlas-ssh-check`, ID 8) completado con `ok=2, unreachable=0, failed=0`.
+4. [x] **Confirmación hablada inmediata estilo J.A.R.V.I.S.:** Respuesta de voz temprana («En marcha con el laboratorio / Conectando con AWX, señor») cuando una orden dispara herramientas o requiere tiempo, encadenada en cola con la respuesta final.
+5. [ ] **Retirada controlada del laboratorio:** Validar teardown seguro de recursos temporales con confirmación explícita.
 
 ---
 

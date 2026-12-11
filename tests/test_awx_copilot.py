@@ -585,3 +585,66 @@ async def test_awx_create_credential_and_project_via_registry(tmp_path: Path) ->
         assert proj_json["ok"] is True
         assert proj_json["project"]["id"] == 18
         assert proj_json["sync"]["status"] == "successful"
+
+
+@pytest.mark.asyncio
+async def test_awx_delete_teardown_actions_require_confirmation(tmp_path: Path) -> None:
+    deletes: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        m = request.method
+        p = request.url.path
+        if m == "GET":
+            if p == "/api/v2/inventories/3/":
+                return httpx.Response(200, json={"id": 3, "name": "atlas-lab", "total_hosts": 1})
+            if p == "/api/v2/job_templates/8/":
+                return httpx.Response(
+                    200, json={"id": 8, "name": "atlas-ssh-check", "playbook": "hello_world.yml"}
+                )
+            if p == "/api/v2/projects/18/":
+                return httpx.Response(200, json={"id": 18, "name": "Ops", "scm_url": "https://x"})
+        if m == "DELETE":
+            deletes.append(p)
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    cfg = Settings(
+        awx_url="http://10.100.30.104",
+        awx_token="tok",
+        awx_allow_write=True,
+        workspace_root=str(tmp_path),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        awx = AWXClient(cfg, client=c, poll_interval=0.01)
+        tools = ToolRegistry(cfg, InMemoryStore(), ProtocolManager(), awx=awx)
+        for act, key, val in (
+            ("delete_inventory", "inventory_id", 3),
+            ("delete_template", "template_id", 8),
+            ("delete_project", "project_id", 18),
+        ):
+            gate, err = await tools.execute(
+                "awx_manage",
+                {"action": act, key: val, "confirmed": False},
+                session_id="s1",
+                model_used="test",
+            )
+            assert not err and json.loads(gate)["requires_confirmation"] is True
+        assert deletes == []
+
+        for act, key, val in (
+            ("delete_inventory", "inventory_id", 3),
+            ("delete_template", "template_id", 8),
+            ("delete_project", "project_id", 18),
+        ):
+            res, err = await tools.execute(
+                "awx_manage",
+                {"action": act, key: val, "confirmed": True},
+                session_id="s1",
+                model_used="test",
+            )
+            assert not err and json.loads(res)["ok"] is True
+        assert deletes == [
+            "/api/v2/inventories/3/",
+            "/api/v2/job_templates/8/",
+            "/api/v2/projects/18/",
+        ]

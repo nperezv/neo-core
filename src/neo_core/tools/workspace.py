@@ -91,6 +91,20 @@ class WorkspaceWorkshop:
             return True
         return False
 
+    def delete_lab_inventory_dir(self, lab_name: str) -> bool:
+        """Remove ansible/labs/<lab_name>/ inside current workspace safely if present."""
+        clean_lab = normalize_project_slug(lab_name)
+        base = (self._root / "ansible" / "labs").resolve()
+        target = (base / clean_lab).resolve()
+        if target.parent != base or not target.is_relative_to(self._root):
+            raise ValueError("Refusing to delete directory outside ansible/labs/.")
+        if target.is_symlink():
+            raise ValueError("Refusing to delete symlinked lab inventory directory.")
+        if target.exists() and target.is_dir():
+            shutil.rmtree(target)
+            return True
+        return False
+
     def _lab_secrets_dir(self) -> Path:
         configured = self._settings.lab_secrets_dir.strip()
         target = (

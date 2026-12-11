@@ -545,3 +545,21 @@ async def test_resume_existing_lxc_inventory_after_dhcp(tmp_path: Path) -> None:
         assert list(hosts) == ["neo-lab-debian"]
         assert hosts["neo-lab-debian"]["ansible_host"] == "10.100.50.50"
         assert len(backend.lxc_create_calls) == 2
+
+        gate, err = await registry.execute(
+            "pve_lab_provision",
+            {"action": "delete_inventory", "lab_name": "test-debian", "confirmed": False},
+            session_id="test",
+            model_used="test",
+        )
+        assert not err and json.loads(gate)["requires_confirmation"] is True
+        assert path.exists()
+
+        cleaned, err = await registry.execute(
+            "pve_lab_provision",
+            {"action": "delete_inventory", "lab_name": "test-debian", "confirmed": True},
+            session_id="test",
+            model_used="test",
+        )
+        assert not err and json.loads(cleaned)["removed"] is True
+        assert not path.parent.exists()

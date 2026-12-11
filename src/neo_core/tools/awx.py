@@ -278,6 +278,28 @@ class AWXClient:
                 return {}
             return resp.json()
 
+    async def _delete(self, path: str) -> Any:
+        self._require_write_enabled()
+        url = f"{self._base_api_url()}/{path.lstrip('/')}"
+        headers, auth = self._auth_kwargs()
+
+        if self._external_client is not None:
+            resp = await self._external_client.delete(url, headers=headers, auth=auth)
+            resp.raise_for_status()
+            if resp.status_code in {200, 202, 204} and not resp.content:
+                return {}
+            return resp.json() if resp.content else {}
+
+        async with httpx.AsyncClient(
+            verify=self._settings.awx_verify_ssl,
+            timeout=self._settings.awx_timeout_seconds,
+        ) as client:
+            resp = await client.delete(url, headers=headers, auth=auth)
+            resp.raise_for_status()
+            if resp.status_code in {200, 202, 204} and not resp.content:
+                return {}
+            return resp.json() if resp.content else {}
+
     async def ping(self) -> dict[str, Any]:
         """Query /api/v2/ping/ to verify AWX version, active node, and instance capacity."""
         data = await self._get("/ping/")
@@ -801,6 +823,99 @@ class AWXClient:
                 "organization_id": int(org_id),
                 "username": clean_user,
                 "auth_method": auth_kind,
+            },
+        }
+
+    async def delete_inventory(
+        self, inventory_id: int, *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        """Delete an AWX inventory (and its inventory hosts) after explicit confirmation."""
+        self._require_write_enabled()
+        iid = int(inventory_id)
+        detail = await self._get(f"/inventories/{iid}/")
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "delete_inventory",
+                "target": {
+                    "id": iid,
+                    "name": detail.get("name", ""),
+                    "total_hosts": detail.get("total_hosts", 0),
+                },
+                "message": (
+                    "Deleting an AWX inventory requires explicit confirmation (confirmed=true)."
+                ),
+            }
+        await self._delete(f"/inventories/{iid}/")
+        return {
+            "ok": True,
+            "deleted": {
+                "kind": "inventory",
+                "id": iid,
+                "name": detail.get("name", ""),
+            },
+        }
+
+    async def delete_job_template(
+        self, template_id: int, *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        """Delete an AWX Job Template after explicit confirmation."""
+        self._require_write_enabled()
+        tid = int(template_id)
+        detail = await self._get(f"/job_templates/{tid}/")
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "delete_template",
+                "target": {
+                    "id": tid,
+                    "name": detail.get("name", ""),
+                    "playbook": detail.get("playbook", ""),
+                },
+                "message": (
+                    "Deleting an AWX Job Template requires explicit confirmation (confirmed=true)."
+                ),
+            }
+        await self._delete(f"/job_templates/{tid}/")
+        return {
+            "ok": True,
+            "deleted": {
+                "kind": "job_template",
+                "id": tid,
+                "name": detail.get("name", ""),
+            },
+        }
+
+    async def delete_project(
+        self, project_id: int, *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        """Delete an AWX SCM Project after explicit confirmation."""
+        self._require_write_enabled()
+        pid = int(project_id)
+        detail = await self._get(f"/projects/{pid}/")
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "delete_project",
+                "target": {
+                    "id": pid,
+                    "name": detail.get("name", ""),
+                    "scm_url": detail.get("scm_url", ""),
+                },
+                "message": (
+                    "Deleting an AWX Project requires explicit confirmation (confirmed=true)."
+                ),
+            }
+        await self._delete(f"/projects/{pid}/")
+        return {
+            "ok": True,
+            "deleted": {
+                "kind": "project",
+                "id": pid,
+                "name": detail.get("name", ""),
             },
         }
 

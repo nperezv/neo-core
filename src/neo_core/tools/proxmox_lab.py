@@ -785,6 +785,28 @@ class ProxmoxLabOrchestrator:
             "hosts": hosts,
         }
 
+    def delete_ansible_inventory(
+        self, lab_name: str, *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        """Remove a generated workspace ansible/labs/<lab_name>/ folder after confirmation."""
+        clean_lab = lab_name.strip().lower()
+        if not _SLUG_RE.fullmatch(clean_lab):
+            raise ValueError("Invalid lab_name; use 2-41 lowercase [a-z0-9_-] characters.")
+        rel_dir = f"ansible/labs/{clean_lab}"
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "delete_inventory",
+                "target": rel_dir,
+                "message": (
+                    f"Deleting workspace inventory {rel_dir} requires confirmation "
+                    "(confirmed=true)."
+                ),
+            }
+        removed = self._workshop.delete_lab_inventory_dir(clean_lab)
+        return {"ok": True, "lab_name": clean_lab, "path": rel_dir, "removed": removed}
+
     async def create_lxc(
         self,
         name: str,

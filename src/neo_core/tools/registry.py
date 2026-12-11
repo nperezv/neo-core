@@ -631,6 +631,9 @@ class ToolRegistry:
                                 "create_template",
                                 "launch_job",
                                 "wait_job",
+                                "delete_inventory",
+                                "delete_template",
+                                "delete_project",
                             ],
                         },
                         "name": {"type": "string"},
@@ -815,6 +818,7 @@ class ToolRegistry:
                                 "clone",
                                 "stack",
                                 "export_inventory",
+                                "delete_inventory",
                             ],
                         },
                         "template": {"type": "string"},
@@ -846,6 +850,7 @@ class ToolRegistry:
                         "ipconfig0": {"type": "string"},
                         "ciuser": {"type": "string"},
                         "start": {"type": "boolean"},
+                        "confirmed": {"type": "boolean"},
                         "nodes": {
                             "type": "array",
                             "items": {"type": "object"},
@@ -1481,6 +1486,21 @@ class ToolRegistry:
                     timeout_seconds=int(args.get("timeout_seconds", 300)),
                     tail_lines=int(args.get("tail_lines", 80)),
                 )
+            if act == "delete_inventory":
+                return await self._awx.delete_inventory(
+                    inventory_id=int(args["inventory_id"]),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
+            if act == "delete_template":
+                return await self._awx.delete_job_template(
+                    template_id=int(args["template_id"]),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
+            if act == "delete_project":
+                return await self._awx.delete_project(
+                    project_id=int(args["project_id"]),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
             raise ValueError(f"Unsupported AWX manage action: {act!r}")
 
         if name == "awx_audit_playbook":
@@ -1612,6 +1632,11 @@ class ToolRegistry:
                     raise ValueError("Specify vmids for this lab, or whole_pool=true.")
                 return await lab.export_ansible_inventory(
                     lab_name=args.get("lab_name", "current"), vmids=vmids,
+                )
+            if act == "delete_inventory":
+                return lab.delete_ansible_inventory(
+                    lab_name=args["lab_name"],
+                    confirmed=bool(args.get("confirmed", False)),
                 )
             raise ValueError(f"Unsupported pve_lab_provision action: {act!r}")
 

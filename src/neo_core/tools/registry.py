@@ -20,6 +20,7 @@ from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.watchdog import InfraWatchdog
 from neo_core.tools.weather import fetch_weather
 from neo_core.tools.web import fetch_url, web_search
+from neo_core.tools.workspace import WorkspaceWorkshop
 from neo_core.voice.tts import VoiceBroadcaster
 
 
@@ -39,6 +40,7 @@ class ToolRegistry:
         ha: HomeAssistantClient | None = None,
         broadcaster: VoiceBroadcaster | None = None,
         watchdog: InfraWatchdog | None = None,
+        workshop: WorkspaceWorkshop | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -46,6 +48,7 @@ class ToolRegistry:
         self._ha = ha
         self._broadcaster = broadcaster
         self._watchdog = watchdog
+        self._workshop = workshop or WorkspaceWorkshop(settings)
         self._tz = ZoneInfo(settings.timezone)
 
     def definitions(self) -> list[ToolDefinition]:
@@ -368,6 +371,124 @@ class ToolRegistry:
                 ),
                 input_schema={"type": "object", "properties": {}},
             ),
+            ToolDefinition(
+                name="workspace_list",
+                description="List directories and files inside the confined /workspace directory.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "max_depth": {"type": "integer", "minimum": 1, "maximum": 6},
+                        "max_entries": {"type": "integer", "minimum": 1, "maximum": 500},
+                    },
+                },
+            ),
+            ToolDefinition(
+                name="workspace_read",
+                description="Read 1-based line ranges from a UTF-8 file in the workspace.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer", "minimum": 1},
+                        "end_line": {"type": "integer", "minimum": 1},
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
+                name="workspace_write",
+                description="Create or overwrite a UTF-8 file inside the workspace.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"},
+                        "overwrite": {"type": "boolean"},
+                    },
+                    "required": ["path", "content"],
+                },
+            ),
+            ToolDefinition(
+                name="workspace_edit",
+                description=(
+                    "Make an exact snippet replacement inside an existing workspace text file."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                        "replace_all": {"type": "boolean"},
+                    },
+                    "required": ["path", "old_text", "new_text"],
+                },
+            ),
+            ToolDefinition(
+                name="workspace_search",
+                description="Search text or regular expressions across workspace files.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"},
+                        "glob": {"type": "string"},
+                        "regex": {"type": "boolean"},
+                        "max_results": {"type": "integer", "minimum": 1, "maximum": 100},
+                    },
+                    "required": ["pattern"],
+                },
+            ),
+            ToolDefinition(
+                name="workspace_git",
+                description=(
+                    "Run safe git actions inside a workspace repo: status, diff, log, init, "
+                    "add, commit, branch, checkout, or shallow https/http clone."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "status",
+                                "diff",
+                                "log",
+                                "init",
+                                "add",
+                                "commit",
+                                "branch",
+                                "checkout",
+                                "clone",
+                            ],
+                        },
+                        "path": {"type": "string"},
+                        "message": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "target": {"type": "string"},
+                        "create_branch": {"type": "boolean"},
+                        "url": {"type": "string"},
+                    },
+                    "required": ["action"],
+                },
+            ),
+            ToolDefinition(
+                name="sandbox_run",
+                description=(
+                    "Execute tests, linters, compilers, or scripts (Python, pytest, ruff, Go, "
+                    "Node, Bash, ansible-lint) inside the network-isolated neo-sandbox container."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "cwd": {"type": "string"},
+                        "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 120},
+                    },
+                    "required": ["command"],
+                },
+            ),
         ]
 
     async def execute(
@@ -623,5 +744,61 @@ class ToolRegistry:
             )
             report, _ = await watchdog.collect_report()
             return report
+
+        if name == "workspace_list":
+            return self._workshop.list_files(
+                path=args.get("path", "."),
+                max_depth=int(args.get("max_depth", 3)),
+                max_entries=int(args.get("max_entries", 200)),
+            )
+
+        if name == "workspace_read":
+            return self._workshop.read_file(
+                path=args["path"],
+                start_line=int(args.get("start_line", 1)),
+                end_line=int(args.get("end_line", 200)),
+            )
+
+        if name == "workspace_write":
+            return self._workshop.write_file(
+                path=args["path"],
+                content=args["content"],
+                overwrite=bool(args.get("overwrite", False)),
+            )
+
+        if name == "workspace_edit":
+            return self._workshop.edit_file(
+                path=args["path"],
+                old_text=args["old_text"],
+                new_text=args["new_text"],
+                replace_all=bool(args.get("replace_all", False)),
+            )
+
+        if name == "workspace_search":
+            return self._workshop.search(
+                pattern=args["pattern"],
+                path=args.get("path", "."),
+                glob=args.get("glob", ""),
+                regex=bool(args.get("regex", False)),
+                max_results=int(args.get("max_results", 50)),
+            )
+
+        if name == "workspace_git":
+            return await self._workshop.git(
+                action=args["action"],
+                path=args.get("path", "."),
+                message=args.get("message", ""),
+                paths=args.get("paths"),
+                target=args.get("target", ""),
+                create_branch=bool(args.get("create_branch", False)),
+                url=args.get("url", ""),
+            )
+
+        if name == "sandbox_run":
+            return await self._workshop.run_sandbox(
+                command=args["command"],
+                cwd=args.get("cwd", "."),
+                timeout_seconds=args.get("timeout_seconds"),
+            )
 
         raise ValueError(f"Unknown tool: {name!r}")

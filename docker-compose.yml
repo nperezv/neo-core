@@ -26,6 +26,33 @@ services:
       SEARXNG_SETTINGS_PATH: /etc/neo-searxng/settings.yml
       SEARXNG_SECRET: ${NEO_SEARXNG_SECRET:-change-this-local-searxng-secret}
 
+  sandbox:
+    build:
+      context: .
+      dockerfile: deploy/sandbox/Dockerfile
+    container_name: neo-sandbox
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: "1.5"
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=256m
+    volumes:
+      - neo_workspace:/workspace
+      - neo_sandbox_sock:/run/neo-sandbox
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/neo-sandbox/runner.sock"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
   neo-core:
     build:
       context: .
@@ -37,13 +64,23 @@ services:
     environment:
       NEO_PG_DSN: postgresql://neo:${NEO_PG_PASSWORD:-change_secure_password}@postgres:5432/neo
       NEO_SEARXNG_URL: ${NEO_SEARXNG_URL:-http://searxng:8080}
+      NEO_WORKSPACE_ROOT: /workspace
+      NEO_WORKSPACE_UID: "10001"
+      NEO_WORKSPACE_GID: "10001"
+      NEO_SANDBOX_SOCKET_PATH: /run/neo-sandbox/runner.sock
     ports:
       - "8080:8080"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - neo_workspace:/workspace
+      - neo_sandbox_sock:/run/neo-sandbox
     depends_on:
       postgres:
+        condition: service_healthy
+      sandbox:
         condition: service_healthy
 
 volumes:
   neo_pgdata:
+  neo_workspace:
+  neo_sandbox_sock:

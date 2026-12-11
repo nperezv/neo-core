@@ -179,6 +179,14 @@ class Settings(BaseSettings):
     pve_token_secret: str = ""
     pve_verify_ssl: bool = False
 
+    # Sandbox Coding Workshop (Mark II)
+    workspace_root: str = "/workspace"
+    workspace_uid: int | None = None
+    workspace_gid: int | None = None
+    sandbox_socket_path: str = "/run/neo-sandbox/runner.sock"
+    sandbox_timeout_seconds: int = Field(default=30, ge=5, le=120)
+    sandbox_allow_local_fallback: bool = False
+
     @field_validator("quiet_hours_start", "quiet_hours_end", mode="before")
     @classmethod
     def _validate_hhmm(cls, value: str | time) -> time:

@@ -29,6 +29,7 @@ from neo_core.llm.router import ImageAttachment, LLMRouter
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.registry import ToolRegistry
 from neo_core.tools.watchdog import InfraWatchdog, ProbeIssue
+from neo_core.tools.workspace import WorkspaceWorkshop
 from neo_core.voice.tts import (
     AudioClipStore,
     EdgeTTSEngine,
@@ -260,6 +261,7 @@ class AppContainer:
 
     def _rebuild_runtime_services(self) -> None:
         self.broadcaster = VoiceBroadcaster(self.settings, self.tts, self.clips, self.ha)
+        self.workshop = WorkspaceWorkshop(self.settings)
         self.watchdog = InfraWatchdog(
             self.settings,
             self.store,
@@ -274,6 +276,7 @@ class AppContainer:
             self.ha,
             self.broadcaster,
             watchdog=self.watchdog,
+            workshop=self.workshop,
         )
         self.agent = NeoAgent(
             self.settings, self.store, self.router, self.protocols, self.tools, self.ha
@@ -421,6 +424,8 @@ def create_app(
                 "watchdog_enabled": cfg.watchdog_enabled,
                 "pve_configured": cfg.pve_configured,
                 "docker_socket_available": Path(cfg.docker_socket_path).exists(),
+                "sandbox_socket_available": Path(cfg.sandbox_socket_path).exists(),
+                "workspace_root": str(container.workshop.root),
                 "storage_backend": container.storage_backend,
             },
         }
@@ -734,6 +739,16 @@ def create_app(
     @app.post("/v1/infra/watchdog/run")
     async def run_infra_watchdog() -> dict[str, object]:
         return await container.watchdog.run_once()
+
+    @app.get("/v1/workshop/status")
+    async def get_workshop_status() -> dict[str, object]:
+        health = await container.workshop.sandbox_health()
+        try:
+            listing = container.workshop.list_files(".", max_depth=1, max_entries=50)
+            projects = listing.get("entries", [])
+        except Exception as exc:
+            projects = [{"error": str(exc)}]
+        return {**health, "entries": projects}
 
     @app.get("/v1/notifications")
     async def get_notifications() -> dict[str, object]:

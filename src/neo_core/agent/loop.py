@@ -48,6 +48,13 @@ _ENGINEERING_HINTS: tuple[str, ...] = (
     "investiga",
     "proxmox",
     "systemd",
+    "ansible-lint",
+    "sandbox",
+    "workspace",
+    "pytest",
+    "repositorio",
+    "github",
+    "refactor",
 )
 
 

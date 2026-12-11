@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
+import secrets
 from typing import Any
 from urllib.parse import quote
 
@@ -18,6 +19,9 @@ from neo_core.tools.workspace import WorkspaceWorkshop
 _SAFE_NAME_RE = re.compile(r"[^a-z0-9-]+")
 _SNAP_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{1,39}$")
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
+_STORAGE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
+_OSTEMPLATE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*:vztmpl/[a-zA-Z0-9._-]+$")
+_TPL_FILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]+$")
 _POWER_ACTIONS: frozenset[str] = frozenset({"start", "shutdown", "stop", "reboot"})
 
 
@@ -254,6 +258,39 @@ class ProxmoxLabOrchestrator:
                 }
             )
 
+        vztmpl_list: list[dict[str, Any]] = []
+        for st in storages:
+            if st.get("status") != "available":
+                continue
+            if "vztmpl" not in str(st.get("content", "")).split(","):
+                continue
+            st_node = str(st.get("node") or "")
+            st_name = str(st.get("storage") or "")
+            if not st_node or not st_name:
+                continue
+            try:
+                node_q = quote(st_node, safe="")
+                st_q = quote(st_name, safe="")
+                content_items = (
+                    await self._request(
+                        "GET",
+                        f"/nodes/{node_q}/storage/{st_q}/content",
+                        params={"content": "vztmpl"},
+                    )
+                    or []
+                )
+                for item in content_items:
+                    vztmpl_list.append(
+                        {
+                            "volid": item.get("volid", ""),
+                            "node": st_node,
+                            "storage": st_name,
+                            "size_mb": round(float(item.get("size") or 0) / (1024 * 1024), 1),
+                        }
+                    )
+            except Exception:
+                continue
+
         return {
             "ok": True,
             "pool": self._settings.pve_lab_pool,
@@ -261,7 +298,107 @@ class ProxmoxLabOrchestrator:
             "nodes": nodes,
             "storages": storages,
             "templates": sorted(templates, key=lambda t: t["vmid"]),
+            "vztmpl": sorted(vztmpl_list, key=lambda item: str(item["volid"])),
             "lab_guests": lab_guests,
+        }
+
+    def _choose_lab_vmid(
+        self, resources: list[dict[str, Any]], newid: int | None = None
+    ) -> int:
+        used_vmids = {int(r["vmid"]) for r in resources if r.get("vmid") is not None}
+        lo = self._settings.pve_lab_vmid_min
+        hi = self._settings.pve_lab_vmid_max
+        if newid is not None:
+            chosen = self._assert_vmid_in_range(newid)
+            if chosen in used_vmids:
+                raise ValueError(f"Requested lab VMID {chosen} is already in use.")
+            return chosen
+        chosen = next((cand for cand in range(lo, hi + 1) if cand not in used_vmids), -1)
+        if chosen < 0:
+            raise RuntimeError(f"No free VMID left inside lab range {lo}..{hi}.")
+        return chosen
+
+    def _pick_online_node(self, resources: list[dict[str, Any]], explicit: str = "") -> str:
+        if explicit.strip():
+            return explicit.strip()
+        for res in resources:
+            if res.get("type") == "node" and res.get("status") == "online" and res.get("node"):
+                return str(res["node"])
+        for res in resources:
+            if res.get("type") == "node" and res.get("node"):
+                return str(res["node"])
+        raise RuntimeError("No Proxmox node found in /cluster/resources.")
+
+    async def list_appliances(
+        self,
+        *,
+        node: str = "",
+        search: str = "",
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        """List downloaded vztmpl images and official Proxmox LXC catalog templates."""
+        overview = await self.inspect_overview()
+        target_node = self._pick_online_node(
+            [{"type": "node", **n} for n in overview["nodes"]], explicit=node
+        )
+        raw_catalog = (
+            await self._request("GET", f"/nodes/{quote(target_node, safe='')}/aplinfo") or []
+        )
+        q = search.strip().lower()
+        catalog: list[dict[str, Any]] = []
+        for entry in raw_catalog:
+            tpl = str(entry.get("template") or "")
+            headline = str(entry.get("headline") or entry.get("description") or "")
+            os_name = str(entry.get("os") or "")
+            if q and q not in f"{tpl} {os_name} {headline}".lower():
+                continue
+            catalog.append(
+                {
+                    "template": tpl,
+                    "os": os_name,
+                    "version": str(entry.get("version") or ""),
+                    "section": str(entry.get("section") or ""),
+                    "headline": headline,
+                }
+            )
+            if len(catalog) >= max(1, min(int(limit), 60)):
+                break
+
+        return {
+            "ok": True,
+            "node": target_node,
+            "downloaded": overview.get("vztmpl", []),
+            "catalog": catalog,
+        }
+
+    async def download_vztmpl(
+        self,
+        template: str,
+        *,
+        node: str = "",
+        storage: str = "local",
+    ) -> dict[str, Any]:
+        """Download an official LXC appliance template onto a Proxmox storage volume."""
+        clean_tpl = template.strip()
+        if not _TPL_FILE_RE.fullmatch(clean_tpl):
+            raise ValueError(f"Invalid appliance template filename: {template!r}")
+        clean_storage = storage.strip()
+        if not _STORAGE_RE.fullmatch(clean_storage):
+            raise ValueError(f"Invalid storage name: {storage!r}")
+
+        resources = await self._request("GET", "/cluster/resources") or []
+        target_node = self._pick_online_node(resources, explicit=node)
+        upid = await self._request(
+            "POST",
+            f"/nodes/{quote(target_node, safe='')}/aplinfo",
+            data={"storage": clean_storage, "template": clean_tpl},
+        )
+        await self.wait_task(target_node, str(upid or ""), timeout_seconds=180.0)
+        return {
+            "ok": True,
+            "node": target_node,
+            "storage": clean_storage,
+            "volid": f"{clean_storage}:vztmpl/{clean_tpl}",
         }
 
     async def get_guest_interfaces(self, vmid: int) -> dict[str, Any]:
@@ -330,7 +467,6 @@ class ProxmoxLabOrchestrator:
     ) -> dict[str, Any]:
         """Clone a Proxmox template into the isolated neo-lab pool and VMID range."""
         resources = await self._request("GET", "/cluster/resources") or []
-        used_vmids = {int(r["vmid"]) for r in resources if r.get("vmid") is not None}
         src_entry = next(
             (
                 r
@@ -347,16 +483,7 @@ class ProxmoxLabOrchestrator:
                 f"Source VMID {source_vmid} is not marked as a template; refusing live VM clone."
             )
 
-        lo = self._settings.pve_lab_vmid_min
-        hi = self._settings.pve_lab_vmid_max
-        if newid is not None:
-            chosen_id = self._assert_vmid_in_range(newid)
-            if chosen_id in used_vmids:
-                raise ValueError(f"Requested lab VMID {chosen_id} is already in use.")
-        else:
-            chosen_id = next((cand for cand in range(lo, hi + 1) if cand not in used_vmids), -1)
-            if chosen_id < 0:
-                raise RuntimeError(f"No free VMID left inside lab range {lo}..{hi}.")
+        chosen_id = self._choose_lab_vmid(resources, newid=newid)
 
         source_node = str(src_entry.get("node") or "")
         dest_node = target_node.strip() or source_node
@@ -566,6 +693,100 @@ class ProxmoxLabOrchestrator:
             "hosts": hosts,
         }
 
+    async def create_lxc(
+        self,
+        name: str,
+        ostemplate: str,
+        *,
+        newid: int | None = None,
+        node: str = "",
+        rootfs_storage: str = "local-lvm",
+        disk_gb: int = 8,
+        cores: int = 2,
+        memory_mb: int = 1024,
+        swap_mb: int = 512,
+        bridge: str = "vmbr0",
+        ip: str = "dhcp",
+        gateway: str = "",
+        vlan_tag: int | None = None,
+        unprivileged: bool = True,
+        nesting: bool = True,
+        ssh_public_keys: str = "",
+        password: str = "",
+        start: bool = True,
+    ) -> dict[str, Any]:
+        """Create an isolated LXC container directly from a Proxmox vztmpl without VM templates."""
+        clean_ostpl = ostemplate.strip()
+        if not _OSTEMPLATE_RE.fullmatch(clean_ostpl):
+            raise ValueError(
+                "Invalid ostemplate; expected '<storage>:vztmpl/<filename>' (e.g. "
+                "'local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst')."
+            )
+        clean_rootfs_storage = rootfs_storage.strip()
+        if not _STORAGE_RE.fullmatch(clean_rootfs_storage):
+            raise ValueError(f"Invalid rootfs_storage: {rootfs_storage!r}")
+        clean_bridge = bridge.strip()
+        if not _STORAGE_RE.fullmatch(clean_bridge):
+            raise ValueError(f"Invalid network bridge name: {bridge!r}")
+
+        clean_ip = ip.strip() or "dhcp"
+        if clean_ip.lower() != "dhcp":
+            ipaddress.ip_interface(clean_ip)
+        if gateway.strip():
+            ipaddress.ip_address(gateway.strip())
+
+        resources = await self._request("GET", "/cluster/resources") or []
+        chosen_id = self._choose_lab_vmid(resources, newid=newid)
+        target_node = self._pick_online_node(resources, explicit=node)
+        hostname = _sanitize_guest_name(name, self._settings.pve_lab_pool)
+
+        net_parts = ["name=eth0", f"bridge={clean_bridge}", f"ip={clean_ip}"]
+        if gateway.strip():
+            net_parts.append(f"gw={gateway.strip()}")
+        if vlan_tag is not None:
+            tag_val = int(vlan_tag)
+            if tag_val < 1 or tag_val > 4094:
+                raise ValueError("vlan_tag must be between 1 and 4094.")
+            net_parts.append(f"tag={tag_val}")
+
+        bounded_disk = max(1, min(int(disk_gb), 200))
+        payload: dict[str, Any] = {
+            "vmid": str(chosen_id),
+            "ostemplate": clean_ostpl,
+            "pool": self._settings.pve_lab_pool.strip(),
+            "hostname": hostname,
+            "cores": str(max(1, min(int(cores), 16))),
+            "memory": str(max(128, min(int(memory_mb), 65536))),
+            "swap": str(max(0, min(int(swap_mb), 16384))),
+            "rootfs": f"{clean_rootfs_storage}:{bounded_disk}",
+            "net0": ",".join(net_parts),
+            "unprivileged": "1" if unprivileged else "0",
+            "start": "1" if start else "0",
+        }
+        if nesting:
+            payload["features"] = "nesting=1"
+        if ssh_public_keys.strip():
+            payload["ssh-public-keys"] = ssh_public_keys.strip()
+        elif password.strip():
+            payload["password"] = password.strip()
+        else:
+            payload["password"] = secrets.token_urlsafe(18)
+
+        upid = await self._request(
+            "POST", f"/nodes/{quote(target_node, safe='')}/lxc", data=payload
+        )
+        await self.wait_task(target_node, str(upid or ""), timeout_seconds=120.0)
+        return {
+            "ok": True,
+            "vmid": chosen_id,
+            "type": "lxc",
+            "name": hostname,
+            "node": target_node,
+            "pool": self._settings.pve_lab_pool,
+            "ostemplate": clean_ostpl,
+            "started": start,
+        }
+
     async def provision_stack(
         self,
         *,
@@ -573,7 +794,7 @@ class ProxmoxLabOrchestrator:
         nodes: list[dict[str, Any]],
         start: bool = True,
     ) -> dict[str, Any]:
-        """Provision multiple lab guests from templates and export their Ansible inventory."""
+        """Provision multiple lab guests (clone or template-free LXC) and export inventory."""
         if not nodes:
             raise ValueError("Stack provisioning requires at least one node specification.")
         created: list[dict[str, Any]] = []
@@ -582,19 +803,42 @@ class ProxmoxLabOrchestrator:
             guest_slug = (
                 node_name if node_name.startswith(lab_name) else f"{lab_name}-{node_name}"
             )
-            res = await self.clone_template(
-                source_vmid=int(spec["source_vmid"]),
-                name=guest_slug,
-                newid=spec.get("newid"),
-                target_node=str(spec.get("target_node", "")),
-                storage=str(spec.get("storage", "")),
-                full_clone=bool(spec.get("full_clone", False)),
-                cores=spec.get("cores"),
-                memory_mb=spec.get("memory_mb"),
-                ipconfig0=str(spec.get("ipconfig0", "")),
-                ciuser=str(spec.get("ciuser", "")),
-                start=start,
-            )
+            if spec.get("ostemplate"):
+                st_target = str(spec.get("storage", spec.get("rootfs_storage", "local-lvm")))
+                res = await self.create_lxc(
+                    name=guest_slug,
+                    ostemplate=str(spec["ostemplate"]),
+                    newid=spec.get("newid"),
+                    node=str(spec.get("target_node", spec.get("node", ""))),
+                    rootfs_storage=st_target,
+                    disk_gb=int(spec.get("disk_gb", 8)),
+                    cores=int(spec.get("cores", 2)),
+                    memory_mb=int(spec.get("memory_mb", 1024)),
+                    bridge=str(spec.get("bridge", "vmbr0")),
+                    ip=str(spec.get("ip", "dhcp")),
+                    gateway=str(spec.get("gateway", "")),
+                    vlan_tag=spec.get("vlan_tag"),
+                    ssh_public_keys=str(spec.get("ssh_public_keys", "")),
+                    start=start,
+                )
+            elif spec.get("source_vmid") is not None:
+                res = await self.clone_template(
+                    source_vmid=int(spec["source_vmid"]),
+                    name=guest_slug,
+                    newid=spec.get("newid"),
+                    target_node=str(spec.get("target_node", "")),
+                    storage=str(spec.get("storage", "")),
+                    full_clone=bool(spec.get("full_clone", False)),
+                    cores=spec.get("cores"),
+                    memory_mb=spec.get("memory_mb"),
+                    ipconfig0=str(spec.get("ipconfig0", "")),
+                    ciuser=str(spec.get("ciuser", "")),
+                    start=start,
+                )
+            else:
+                raise ValueError(
+                    f"Node {idx} must specify 'source_vmid' (clone) or 'ostemplate' (create_lxc)."
+                )
             created.append(res)
 
         inv = await self.export_ansible_inventory(lab_name)

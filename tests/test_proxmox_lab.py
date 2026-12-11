@@ -32,6 +32,15 @@ class _FakePVEBackend:
             },
             {
                 "type": "storage",
+                "storage": "local",
+                "node": "pve01",
+                "content": "vztmpl,iso",
+                "status": "available",
+                "disk": 10,
+                "maxdisk": 100,
+            },
+            {
+                "type": "storage",
                 "storage": "local-lvm",
                 "node": "pve01",
                 "content": "images,rootdir",
@@ -66,7 +75,9 @@ class _FakePVEBackend:
         ]
         self.pool_members: dict[int, dict[str, Any]] = {}
         self.snapshots: dict[int, list[dict[str, Any]]] = {}
+        self.vztmpl_items: list[dict[str, Any]] = []
         self.config_calls: list[dict[str, Any]] = []
+        self.lxc_create_calls: list[dict[str, Any]] = []
         self.deleted_vmids: list[int] = []
         self._task_seq = 0
         self._poll_counts: dict[str, int] = {}
@@ -175,7 +186,63 @@ class _FakePVEBackend:
         if method == "POST" and "/snapshot/" in path and path.endswith("/rollback"):
             return httpx.Response(200, json={"data": self._next_upid("rollback")})
 
-        if method == "DELETE" and "/nodes/pve01/qemu/" in path:
+        if method == "GET" and path == "/api2/json/nodes/pve01/storage/local/content":
+            return httpx.Response(200, json={"data": self.vztmpl_items})
+
+        if method == "GET" and path == "/api2/json/nodes/pve01/aplinfo":
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "template": "debian-12-standard_12.7-1_amd64.tar.zst",
+                            "os": "debian",
+                            "version": "12.7-1",
+                            "section": "system",
+                            "headline": "Debian 12 (bookworm) standard",
+                        }
+                    ]
+                },
+            )
+
+        if method == "POST" and path == "/api2/json/nodes/pve01/aplinfo":
+            body = dict(httpx.QueryParams(request.content.decode()))
+            self.vztmpl_items.append(
+                {
+                    "volid": f"{body['storage']}:vztmpl/{body['template']}",
+                    "size": 120 * 1024 * 1024,
+                }
+            )
+            return httpx.Response(200, json={"data": self._next_upid("download")})
+
+        if method == "POST" and path == "/api2/json/nodes/pve01/lxc":
+            body = dict(httpx.QueryParams(request.content.decode()))
+            self.lxc_create_calls.append(body)
+            newid = int(body["vmid"])
+            guest = {
+                "type": "lxc",
+                "vmid": newid,
+                "name": body["hostname"],
+                "node": "pve01",
+                "status": "running" if body.get("start") == "1" else "stopped",
+                "template": 0,
+            }
+            self.resources.append(guest)
+            self.pool_members[newid] = dict(guest)
+            self.snapshots[newid] = []
+            return httpx.Response(200, json={"data": self._next_upid("vzcreate")})
+
+        if method == "GET" and path.endswith("/interfaces") and "/lxc/" in path:
+            vmid = int(path.split("/")[6])
+            octet = 50 + (vmid - 9000)
+            return httpx.Response(
+                200,
+                json={"data": [{"name": "eth0", "inet": f"10.100.50.{octet}/24"}]},
+            )
+
+        if method == "DELETE" and (
+            "/nodes/pve01/qemu/" in path or "/nodes/pve01/lxc/" in path
+        ):
             vmid = int(path.rsplit("/", 1)[-1])
             self.deleted_vmids.append(vmid)
             self.pool_members.pop(vmid, None)
@@ -320,3 +387,49 @@ async def test_pve_lab_tools_and_fastapi_status_endpoints(tmp_path: Path, monkey
         lab_live = client.get("/v1/lab/status").json()
         assert lab_live["ok"] is True
         assert json.loads(json.dumps(lab_live))["pool"] == "neo-lab"
+
+
+@pytest.mark.asyncio
+async def test_pve_lab_template_free_lxc_download_and_stack(tmp_path: Path) -> None:
+    backend = _FakePVEBackend()
+    cfg = _lab_settings(tmp_path)
+    protocols = ProtocolManager()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg, protocols, workshop=WorkspaceWorkshop(cfg), client=client, task_poll_interval=0.01
+        )
+
+        apps = await orch.list_appliances(search="debian")
+        assert apps["catalog"][0]["template"].startswith("debian-12-standard")
+
+        dl = await orch.download_vztmpl("debian-12-standard_12.7-1_amd64.tar.zst")
+        assert dl["volid"] == "local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst"
+
+        overview = await orch.inspect_overview()
+        assert len(overview["vztmpl"]) == 1
+
+        stack = await orch.provision_stack(
+            lab_name="nginx-lab",
+            nodes=[
+                {
+                    "name": "proxy",
+                    "ostemplate": dl["volid"],
+                    "cores": 2,
+                    "memory_mb": 512,
+                    "disk_gb": 4,
+                    "vlan_tag": 30,
+                }
+            ],
+        )
+        assert stack["ok"] is True
+        assert stack["created"][0]["type"] == "lxc"
+        assert stack["created"][0]["name"] == "neo-lab-nginx-lab-proxy"
+        assert "password" in backend.lxc_create_calls[0]
+        assert "tag=30" in backend.lxc_create_calls[0]["net0"]
+
+        inv_text = (tmp_path / "ansible" / "labs" / "nginx-lab" / "hosts.yml").read_text()
+        assert "10.100.50.50" in inv_text
+
+        wipe = await orch.destroy_pool(confirmed=True)
+        assert wipe["ok"] is True
+        assert backend.deleted_vmids == [9000]

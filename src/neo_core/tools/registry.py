@@ -644,17 +644,20 @@ class ToolRegistry:
             ToolDefinition(
                 name="pve_lab_inspect",
                 description=(
-                    "Inspect isolated Proxmox VE lab status: cluster nodes, storages, cloneable "
-                    "templates, confined neo-lab guests, guest IPs, or snapshots."
+                    "Inspect isolated Proxmox VE lab status: cluster nodes, storages, templates, "
+                    "downloaded/catalog LXC OS appliances (vztmpl), lab guests, IPs, or snapshots."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["overview", "interfaces", "snapshots"],
+                            "enum": ["overview", "appliances", "interfaces", "snapshots"],
                         },
                         "vmid": {"type": "integer", "minimum": 100},
+                        "node": {"type": "string"},
+                        "search": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 60},
                     },
                     "required": ["action"],
                 },
@@ -662,8 +665,8 @@ class ToolRegistry:
             ToolDefinition(
                 name="pve_lab_provision",
                 description=(
-                    "Clone QEMU Cloud-Init or LXC templates strictly into the neo-lab pool and "
-                    "configured lab VMID range, provision multi-node stacks, or export Ansible "
+                    "Provision Proxmox lab guests without pre-built VM templates (download_vztmpl, "
+                    "create_lxc) or clone existing templates (clone, stack), plus export Ansible "
                     "inventory to /workspace/ansible/labs/."
                 ),
                 input_schema={
@@ -671,17 +674,33 @@ class ToolRegistry:
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["clone", "stack", "export_inventory"],
+                            "enum": [
+                                "download_vztmpl",
+                                "create_lxc",
+                                "clone",
+                                "stack",
+                                "export_inventory",
+                            ],
                         },
+                        "template": {"type": "string"},
+                        "ostemplate": {"type": "string"},
                         "source_vmid": {"type": "integer", "minimum": 100},
                         "newid": {"type": "integer", "minimum": 100},
                         "name": {"type": "string"},
                         "lab_name": {"type": "string"},
+                        "node": {"type": "string"},
                         "target_node": {"type": "string"},
                         "storage": {"type": "string"},
+                        "rootfs_storage": {"type": "string"},
+                        "disk_gb": {"type": "integer", "minimum": 1, "maximum": 200},
                         "full_clone": {"type": "boolean"},
                         "cores": {"type": "integer", "minimum": 1, "maximum": 16},
                         "memory_mb": {"type": "integer", "minimum": 128, "maximum": 65536},
+                        "bridge": {"type": "string"},
+                        "ip": {"type": "string"},
+                        "gateway": {"type": "string"},
+                        "vlan_tag": {"type": "integer", "minimum": 1, "maximum": 4094},
+                        "ssh_public_keys": {"type": "string"},
                         "ipconfig0": {"type": "string"},
                         "ciuser": {"type": "string"},
                         "start": {"type": "boolean"},
@@ -1126,6 +1145,12 @@ class ToolRegistry:
             act = args["action"]
             if act == "overview":
                 return await self._pve_lab.inspect_overview()
+            if act == "appliances":
+                return await self._pve_lab.list_appliances(
+                    node=args.get("node", ""),
+                    search=args.get("search", ""),
+                    limit=int(args.get("limit", 25)),
+                )
             if act == "interfaces":
                 return await self._pve_lab.get_guest_interfaces(int(args["vmid"]))
             if act == "snapshots":
@@ -1134,6 +1159,31 @@ class ToolRegistry:
 
         if name == "pve_lab_provision":
             act = args["action"]
+            if act == "download_vztmpl":
+                return await self._pve_lab.download_vztmpl(
+                    template=args["template"],
+                    node=args.get("node", ""),
+                    storage=args.get("storage", "local"),
+                )
+            if act == "create_lxc":
+                return await self._pve_lab.create_lxc(
+                    name=args["name"],
+                    ostemplate=args["ostemplate"],
+                    newid=args.get("newid"),
+                    node=args.get("node", args.get("target_node", "")),
+                    rootfs_storage=args.get(
+                        "rootfs_storage", args.get("storage", "local-lvm")
+                    ),
+                    disk_gb=int(args.get("disk_gb", 8)),
+                    cores=int(args.get("cores", 2)),
+                    memory_mb=int(args.get("memory_mb", 1024)),
+                    bridge=args.get("bridge", "vmbr0"),
+                    ip=args.get("ip", "dhcp"),
+                    gateway=args.get("gateway", ""),
+                    vlan_tag=args.get("vlan_tag"),
+                    ssh_public_keys=args.get("ssh_public_keys", ""),
+                    start=bool(args.get("start", True)),
+                )
             if act == "clone":
                 return await self._pve_lab.clone_template(
                     source_vmid=int(args["source_vmid"]),

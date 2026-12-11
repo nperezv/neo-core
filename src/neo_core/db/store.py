@@ -231,7 +231,11 @@ class InMemoryStore:
         return dict(record)
 
     async def list_projects(self, status: str | None = "active") -> list[dict[str, Any]]:
-        items = list(self.projects.values())
+        items = [
+            p
+            for p in self.projects.values()
+            if not str(p.get("slug", "")).startswith("private:")
+        ]
         if status:
             items = [p for p in items if p["status"] == status]
         return items
@@ -261,10 +265,13 @@ class InMemoryStore:
         cleaned = identifier.strip().lower()
         if not cleaned:
             return None
-        if cleaned in self.projects:
+        if cleaned in self.projects and not cleaned.startswith("private:"):
             return dict(self.projects[cleaned])
         for proj in self.projects.values():
-            if proj["name"].strip().lower() == cleaned:
+            if (
+                not str(proj.get("slug", "")).startswith("private:")
+                and proj["name"].strip().lower() == cleaned
+            ):
                 return dict(proj)
         return None
 
@@ -565,13 +572,15 @@ class PostgresStore:
             if status:
                 cur = await conn.execute(
                     "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
-                    "FROM neo_v3.projects WHERE status = %s ORDER BY updated_at DESC",
+                    "FROM neo_v3.projects WHERE status = %s AND slug NOT LIKE 'private:%%' "
+                    "ORDER BY updated_at DESC",
                     (status,),
                 )
             else:
                 cur = await conn.execute(
                     "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
-                    "FROM neo_v3.projects ORDER BY updated_at DESC"
+                    "FROM neo_v3.projects WHERE slug NOT LIKE 'private:%%' "
+                    "ORDER BY updated_at DESC"
                 )
             rows = await cur.fetchall()
         return [_normalize_row(r) for r in rows]
@@ -613,7 +622,8 @@ class PostgresStore:
         async with pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
-                "FROM neo_v3.projects WHERE slug = %s OR lower(name) = %s "
+                "FROM neo_v3.projects "
+                "WHERE (slug = %s OR lower(name) = %s) AND slug NOT LIKE 'private:%%' "
                 "ORDER BY updated_at DESC LIMIT 1",
                 (cleaned, cleaned),
             )

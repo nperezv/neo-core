@@ -202,6 +202,7 @@ def test_project_chat_stream_and_projects_endpoints_preserve_voice(
         monkeypatch.setattr(container.router, "complete_stream", fake_stream)
         monkeypatch.setattr(container, "dispatch_clip_cast", fake_cast)
 
+        asyncio.run(store.upsert_project("private:legacyhash:atlas", "Atlas"))
         asyncio.run(store.upsert_project("atlas", "Atlas"))
         sel = client.post(
             "/v1/projects/select", json={"session_id": "hud_main", "slug": "atlas"}
@@ -211,6 +212,7 @@ def test_project_chat_stream_and_projects_endpoints_preserve_voice(
 
         proj_list = client.get("/v1/projects", params={"session_id": "hud_main"}).json()
         assert proj_list["active_project"]["slug"] == "atlas"
+        assert [p["slug"] for p in proj_list["projects"]] == ["atlas"]
 
         resp = client.post(
             "/v1/chat/stream",

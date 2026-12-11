@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.projects import normalize_project_slug, project_history_session
 from neo_core.core.protocols import (
     ConfirmationRequiredError,
     EventSeverity,
@@ -245,23 +246,62 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="open_project",
-                description='Create or update a living project record ("Index as: Mark II").',
+                description=(
+                    "Create or open an isolated personal NEO mission/workspace project (with its "
+                    "own conversation history, memories, and /workspace/projects/<slug>/ folder — "
+                    "distinct from AWX SCM Git projects)."
+                ),
                 input_schema={
                     "type": "object",
                     "properties": {
-                        "slug": {"type": "string"},
                         "name": {"type": "string"},
+                        "slug": {"type": "string"},
                         "description": {"type": "string"},
                         "repo_path": {"type": "string"},
                         "set_active": {"type": "boolean"},
                     },
-                    "required": ["slug", "name"],
+                    "required": ["name"],
+                },
+            ),
+            ToolDefinition(
+                name="resume_project",
+                description=(
+                    "Resume an active or archived NEO project by name or slug, binding this "
+                    "session to its isolated context and returning its notes, recent turns, and "
+                    "workspace files."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "name_or_slug": {"type": "string"},
+                    },
+                    "required": ["name_or_slug"],
+                },
+            ),
+            ToolDefinition(
+                name="close_project",
+                description=(
+                    "Close (or optionally archive) the active NEO project on this session and "
+                    "return cleanly to General context without deleting files or memories."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "archive": {"type": "boolean"},
+                    },
                 },
             ),
             ToolDefinition(
                 name="list_projects",
-                description="List active living projects.",
-                input_schema={"type": "object", "properties": {}},
+                description=(
+                    "List NEO personal mission/workspace projects (distinct from AWX SCM projects)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "include_archived": {"type": "boolean"},
+                    },
+                },
             ),
             ToolDefinition(
                 name="save_memory",
@@ -282,12 +322,17 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="search_memories",
-                description="Search stored memories and decisions using full-text search.",
+                description=(
+                    "Search stored memories and decisions using full-text search (automatically "
+                    "scoped to the active project unless all_projects=true)."
+                ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+                        "project_slug": {"type": "string"},
+                        "all_projects": {"type": "boolean"},
                     },
                 },
             ),
@@ -549,10 +594,11 @@ class ToolRegistry:
             ToolDefinition(
                 name="awx_manage",
                 description=(
-                    "Create AWX inventories/hosts, sync SCM projects, create Job Templates "
-                    "(with credentials & survey_spec), launch Jobs, or wait/follow a running "
-                    "AWX job until completion. Creating templates and launching jobs require "
-                    "explicit user confirmation (confirmed=true) and NEO_AWX_ALLOW_WRITE=true."
+                    "Create AWX inventories/hosts, create/sync SCM projects, create Machine "
+                    "credentials (including securely from the managed Lab Ed25519 SSH key), create "
+                    "Job Templates, launch Jobs, or wait/follow a running job until completion. "
+                    "Creating credentials/projects/templates and launching jobs require explicit "
+                    "user confirmation (confirmed=true) and NEO_AWX_ALLOW_WRITE=true."
                 ),
                 input_schema={
                     "type": "object",
@@ -562,7 +608,9 @@ class ToolRegistry:
                             "enum": [
                                 "create_inventory",
                                 "add_host",
+                                "create_project",
                                 "sync_project",
+                                "create_credential",
                                 "create_template",
                                 "launch_job",
                                 "wait_job",
@@ -575,6 +623,17 @@ class ToolRegistry:
                         "hostname": {"type": "string"},
                         "variables": {"type": "string"},
                         "project_id": {"type": "integer", "minimum": 1},
+                        "scm_type": {"type": "string", "enum": ["git", ""]},
+                        "scm_url": {"type": "string"},
+                        "scm_branch": {"type": "string"},
+                        "local_path": {"type": "string"},
+                        "scm_update_on_launch": {"type": "boolean"},
+                        "credential_type": {"type": "string"},
+                        "username": {"type": "string"},
+                        "use_lab_ssh_key": {"type": "boolean"},
+                        "ssh_private_key": {"type": "string"},
+                        "password": {"type": "string"},
+                        "become_method": {"type": "string"},
                         "playbook": {"type": "string"},
                         "template_id": {"type": "integer", "minimum": 1},
                         "job_id": {"type": "integer", "minimum": 1},
@@ -705,7 +764,13 @@ class ToolRegistry:
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["overview", "appliances", "interfaces", "snapshots"],
+                            "enum": [
+                                "overview",
+                                "appliances",
+                                "interfaces",
+                                "snapshots",
+                                "lab_ssh_key",
+                            ],
                         },
                         "vmid": {"type": "integer", "minimum": 100},
                         "node": {"type": "string"},
@@ -737,6 +802,11 @@ class ToolRegistry:
                         },
                         "template": {"type": "string"},
                         "ostemplate": {"type": "string"},
+                        "vmids": {"type": "array", "minItems": 1,
+                                  "items": {"type": "integer"},
+                                  "description": "Exact guests for export_inventory."},
+                        "whole_pool": {"type": "boolean",
+                                       "description": "Explicit pool-wide inventory snapshot."},
                         "source_vmid": {"type": "integer", "minimum": 100},
                         "newid": {"type": "integer", "minimum": 100},
                         "name": {"type": "string"},
@@ -754,6 +824,8 @@ class ToolRegistry:
                         "gateway": {"type": "string"},
                         "vlan_tag": {"type": "integer", "minimum": 1, "maximum": 4094},
                         "ssh_public_keys": {"type": "string"},
+                        "password": {"type": "string"},
+                        "auto_ssh_key": {"type": "boolean"},
                         "ipconfig0": {"type": "string"},
                         "ciuser": {"type": "string"},
                         "start": {"type": "boolean"},
@@ -810,7 +882,8 @@ class ToolRegistry:
         started = time_mod.perf_counter()
         ok = True
         try:
-            result = await self._dispatch(name, arguments)
+            project = (await self._store.project_session(session_id)).get("project")
+            result = await self._dispatch(name, arguments, session_id, project)
             payload = json.dumps(result, ensure_ascii=False)
         except Exception as exc:
             ok = False
@@ -830,12 +903,19 @@ class ToolRegistry:
             pass
         return payload, not ok
 
+    def project_workshop(self, project: dict[str, Any] | None) -> WorkspaceWorkshop:
+        if project is None:
+            return self._workshop
+        return self._workshop.for_project(project["slug"])
+
     def _require_ha(self) -> HomeAssistantClient:
         if self._ha is None:
             raise RuntimeError("Home Assistant is not configured (missing NEO_HA_TOKEN in .env).")
         return self._ha
 
-    async def _dispatch(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    async def _dispatch(
+        self, name: str, args: dict[str, Any], session_id: str, project: dict[str, Any] | None
+    ) -> dict[str, Any]:
         if name == "control_lights":
             ha = self._require_ha()
             report = await ha.set_lights(
@@ -969,32 +1049,124 @@ class ToolRegistry:
             }
 
         if name == "open_project":
+            clean_slug = normalize_project_slug(args.get("slug") or args["name"])
             proj = await self._store.upsert_project(
-                slug=args["slug"],
-                name=args["name"],
+                slug=clean_slug,
+                name=args["name"].strip(),
                 description=args.get("description", ""),
                 repo_path=args.get("repo_path", ""),
+                status="active",
             )
             if args.get("set_active", True):
-                self._protocols.active_project = proj["slug"]
-            return {"ok": True, "project": proj}
+                await self._store.set_project_session(session_id, proj["slug"])
+            existing_memories = await self._store.search_memories(
+                project_slug=proj["slug"], limit=8
+            )
+            return {
+                "ok": True,
+                "project": proj,
+                "workspace_subdir": f"projects/{proj['slug']}",
+                "existing_memories": existing_memories,
+            }
+
+        if name == "resume_project":
+            target = str(args["name_or_slug"]).strip()
+            proj = await self._store.find_project(target)
+            if proj is None:
+                try:
+                    proj = await self._store.find_project(normalize_project_slug(target))
+                except ValueError:
+                    proj = None
+            if proj is None:
+                return {"ok": False, "error": f"Project not found: {target}"}
+            if proj.get("status") != "active":
+                proj = await self._store.upsert_project(
+                    slug=proj["slug"],
+                    name=proj["name"],
+                    description=proj.get("description", ""),
+                    repo_path=proj.get("repo_path", ""),
+                    status="active",
+                )
+            await self._store.set_project_session(session_id, proj["slug"])
+            proj_ws = self.project_workshop(proj)
+            files: list[dict[str, Any]] = []
+            if proj_ws.root.exists():
+                listing = proj_ws.list_files(".", max_depth=2, max_entries=40)
+                files = listing.get("entries", [])
+            memories = await self._store.search_memories(project_slug=proj["slug"], limit=15)
+            recent = await self._store.get_recent_messages(project_history_session(proj), limit=6)
+            return {
+                "ok": True,
+                "project": proj,
+                "workspace_subdir": f"projects/{proj['slug']}",
+                "memories": memories,
+                "recent_messages": [
+                    {"role": r["role"], "content": str(r.get("content", ""))[:400]}
+                    for r in recent
+                ],
+                "files": files,
+            }
+
+        if name == "close_project":
+            if project is None:
+                return {"ok": True, "closed": None, "note": "No active project on this session."}
+            archive = bool(args.get("archive", False))
+            if archive:
+                await self._store.upsert_project(
+                    slug=project["slug"],
+                    name=project["name"],
+                    description=project.get("description", ""),
+                    repo_path=project.get("repo_path", ""),
+                    status="archived",
+                )
+            await self._store.set_project_session(session_id, None)
+            return {
+                "ok": True,
+                "closed": project["slug"],
+                "archived": archive,
+                "active_project": None,
+            }
 
         if name == "list_projects":
-            return {"ok": True, "projects": await self._store.list_projects()}
+            status_filter = None if bool(args.get("include_archived", False)) else "active"
+            return {"ok": True, "projects": await self._store.list_projects(status=status_filter)}
 
         if name == "save_memory":
+            slug = project["slug"] if project else args.get("project_slug")
             mem = await self._store.save_memory(
                 kind=args["kind"],
                 title=args["title"],
                 body=args["body"],
-                project_slug=args.get("project_slug") or self._protocols.active_project,
+                project_slug=slug,
             )
             return {"ok": True, "memory": mem}
 
         if name == "search_memories":
-            rows = await self._store.search_memories(
-                query=args.get("query", ""), limit=int(args.get("limit", 8))
-            )
+            all_projects = bool(args.get("all_projects", False))
+            explicit_slug = str(args.get("project_slug") or "").strip() or None
+            if explicit_slug is not None:
+                rows = await self._store.search_memories(
+                    query=args.get("query", ""),
+                    limit=int(args.get("limit", 8)),
+                    project_slug=explicit_slug,
+                )
+            elif all_projects:
+                rows = await self._store.search_memories(
+                    query=args.get("query", ""),
+                    limit=int(args.get("limit", 8)),
+                )
+            elif project is not None:
+                rows = await self._store.search_memories(
+                    query=args.get("query", ""),
+                    limit=int(args.get("limit", 8)),
+                    project_slug=project["slug"],
+                )
+            else:
+                rows = await self._store.search_memories(
+                    query=args.get("query", ""),
+                    limit=int(args.get("limit", 8)),
+                    general_only=True,
+                )
             return {"ok": True, "memories": rows}
 
         if name == "create_draft":
@@ -1052,29 +1224,30 @@ class ToolRegistry:
             report, _ = await watchdog.collect_report()
             return report
 
+        workshop = self.project_workshop(project)
         if name == "workspace_list":
-            return self._workshop.list_files(
+            return workshop.list_files(
                 path=args.get("path", "."),
                 max_depth=int(args.get("max_depth", 3)),
                 max_entries=int(args.get("max_entries", 200)),
             )
 
         if name == "workspace_read":
-            return self._workshop.read_file(
+            return workshop.read_file(
                 path=args["path"],
                 start_line=int(args.get("start_line", 1)),
                 end_line=int(args.get("end_line", 200)),
             )
 
         if name == "workspace_write":
-            return self._workshop.write_file(
+            return workshop.write_file(
                 path=args["path"],
                 content=args["content"],
                 overwrite=bool(args.get("overwrite", False)),
             )
 
         if name == "workspace_edit":
-            return self._workshop.edit_file(
+            return workshop.edit_file(
                 path=args["path"],
                 old_text=args["old_text"],
                 new_text=args["new_text"],
@@ -1082,7 +1255,7 @@ class ToolRegistry:
             )
 
         if name == "workspace_search":
-            return self._workshop.search(
+            return workshop.search(
                 pattern=args["pattern"],
                 path=args.get("path", "."),
                 glob=args.get("glob", ""),
@@ -1091,7 +1264,7 @@ class ToolRegistry:
             )
 
         if name == "workspace_git":
-            return await self._workshop.git(
+            return await workshop.git(
                 action=args["action"],
                 path=args.get("path", "."),
                 message=args.get("message", ""),
@@ -1102,7 +1275,7 @@ class ToolRegistry:
             )
 
         if name == "sandbox_run":
-            return await self._workshop.run_sandbox(
+            return await workshop.run_sandbox(
                 command=args["command"],
                 cwd=args.get("cwd", "."),
                 timeout_seconds=args.get("timeout_seconds"),
@@ -1166,6 +1339,39 @@ class ToolRegistry:
                     description=args.get("description", ""),
                     variables=args.get("variables", ""),
                 )
+            if act == "create_project":
+                return await self._awx.create_project(
+                    name=args["name"],
+                    scm_type=args.get("scm_type", "git"),
+                    scm_url=args.get("scm_url", ""),
+                    scm_branch=args.get("scm_branch", ""),
+                    local_path=args.get("local_path", ""),
+                    organization_id=args.get("organization_id"),
+                    description=args.get("description", ""),
+                    scm_update_on_launch=bool(args.get("scm_update_on_launch", True)),
+                    wait=bool(args.get("wait", True)),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
+            if act == "create_credential":
+                raw_priv = str(args.get("ssh_private_key", ""))
+                raw_pw = str(args.get("password", ""))
+                auth_source = "provided"
+                use_lab = args.get("use_lab_ssh_key")
+                if not raw_priv.strip() and not raw_pw.strip() and use_lab is not False:
+                    raw_priv = self._workshop.get_lab_ssh_private_key()
+                    auth_source = "neo_lab_ed25519"
+                return await self._awx.create_credential(
+                    name=args["name"],
+                    credential_type=args.get("credential_type", "Machine"),
+                    organization_id=args.get("organization_id"),
+                    description=args.get("description", ""),
+                    username=args.get("username", "root"),
+                    ssh_key_data=raw_priv,
+                    password=raw_pw,
+                    become_method=args.get("become_method", ""),
+                    auth_source_label=auth_source,
+                    confirmed=bool(args.get("confirmed", False)),
+                )
             if act == "sync_project":
                 return await self._awx.sync_project(
                     project_id=int(args["project_id"]),
@@ -1209,13 +1415,13 @@ class ToolRegistry:
             ws_path = str(args.get("workspace_path", "")).strip()
             raw_content = str(args.get("content", "")).strip()
             if ws_path:
-                _, file_text = self._workshop.read_raw_text(ws_path)
+                _, file_text = workshop.read_raw_text(ws_path)
                 return audit_ansible_playbook(file_text, source_name=ws_path)
             return audit_ansible_playbook(raw_content, source_name="inline_playbook.yml")
 
         if name == "awx_scaffold_bundle":
             return scaffold_awx_bundle(
-                self._workshop,
+                workshop,
                 slug=args["slug"],
                 name=args["name"],
                 hosts=args.get("hosts", "all"),
@@ -1233,6 +1439,7 @@ class ToolRegistry:
                 objective=args["objective"],
                 tier=args.get("tier", "engineer"),
                 notify_on_complete=bool(args.get("notify_on_complete", True)),
+                project_slug=project["slug"] if project else None,
             )
             return {"ok": True, "job": job.to_summary(include_result=True)}
 
@@ -1271,18 +1478,23 @@ class ToolRegistry:
                 return await self._pve_lab.get_guest_interfaces(int(args["vmid"]))
             if act == "snapshots":
                 return await self._pve_lab.list_snapshots(int(args["vmid"]))
+            if act == "lab_ssh_key":
+                return self._pve_lab.get_lab_ssh_key_info()
             raise ValueError(f"Unsupported pve_lab_inspect action: {act!r}")
 
         if name == "pve_lab_provision":
+            lab = self._pve_lab
+            if project:
+                lab = self._pve_lab.with_workshop(workshop)
             act = args["action"]
             if act == "download_vztmpl":
-                return await self._pve_lab.download_vztmpl(
+                return await lab.download_vztmpl(
                     template=args["template"],
                     node=args.get("node", ""),
                     storage=args.get("storage", "local"),
                 )
             if act == "create_lxc":
-                return await self._pve_lab.create_lxc(
+                return await lab.create_lxc(
                     name=args["name"],
                     ostemplate=args["ostemplate"],
                     newid=args.get("newid"),
@@ -1298,10 +1510,12 @@ class ToolRegistry:
                     gateway=args.get("gateway", ""),
                     vlan_tag=args.get("vlan_tag"),
                     ssh_public_keys=args.get("ssh_public_keys", ""),
+                    password=args.get("password", ""),
+                    auto_ssh_key=bool(args.get("auto_ssh_key", True)),
                     start=bool(args.get("start", True)),
                 )
             if act == "clone":
-                return await self._pve_lab.clone_template(
+                return await lab.clone_template(
                     source_vmid=int(args["source_vmid"]),
                     name=args["name"],
                     newid=args.get("newid"),
@@ -1315,14 +1529,17 @@ class ToolRegistry:
                     start=bool(args.get("start", True)),
                 )
             if act == "stack":
-                return await self._pve_lab.provision_stack(
+                return await lab.provision_stack(
                     lab_name=args["lab_name"],
                     nodes=args.get("nodes") or [],
                     start=bool(args.get("start", True)),
                 )
             if act == "export_inventory":
-                return await self._pve_lab.export_ansible_inventory(
-                    lab_name=args.get("lab_name", "current")
+                vmids = args.get("vmids")
+                if (vmids is not None) == (args.get("whole_pool") is True):
+                    raise ValueError("Specify vmids for this lab, or whole_pool=true.")
+                return await lab.export_ansible_inventory(
+                    lab_name=args.get("lab_name", "current"), vmids=vmids,
                 )
             raise ValueError(f"Unsupported pve_lab_provision action: {act!r}")
 

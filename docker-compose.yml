@@ -68,10 +68,12 @@ services:
       NEO_WORKSPACE_UID: "10001"
       NEO_WORKSPACE_GID: "10001"
       NEO_SANDBOX_SOCKET_PATH: /run/neo-sandbox/runner.sock
+      NEO_LAB_SECRETS_DIR: /run/neo-secrets
     ports:
       - "8080:8080"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      - neo_secrets:/run/neo-secrets
       - neo_workspace:/workspace
       - neo_sandbox_sock:/run/neo-sandbox
     depends_on:
@@ -81,6 +83,7 @@ services:
         condition: service_healthy
 
 volumes:
+  neo_secrets:
   neo_pgdata:
   neo_workspace:
   neo_sandbox_sock:

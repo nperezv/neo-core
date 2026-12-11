@@ -19,6 +19,11 @@ CREATE TABLE IF NOT EXISTS neo_v3.projects (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS neo_v3.project_sessions (
+    session_id TEXT PRIMARY KEY,
+    project_slug TEXT REFERENCES neo_v3.projects(slug) ON DELETE SET NULL
+);
+
 -- 2. Episodic & Semantic Memory (Spanish full-text search + ready for pgvector)
 CREATE TABLE IF NOT EXISTS neo_v3.memories (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

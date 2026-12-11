@@ -3,6 +3,7 @@
 import json
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -14,6 +15,37 @@ from neo_core.db.store import InMemoryStore
 from neo_core.main import create_app
 from neo_core.tools.awx import AWXClient, audit_ansible_playbook
 from neo_core.tools.registry import ToolRegistry
+
+
+@pytest.mark.parametrize(
+    ("variables", "status"),
+    [
+        ("ansible_host: 10.100.30.150\nansible_password: hidden", "stored"),
+        ('{"ansible_host":"10.100.30.150"}', "stored"),
+        ("{}", "not_set_on_host"),
+        ("[invalid", "unreadable"),
+        ("ansible_host: '{{ target }}'", "unresolved"),
+        (None, "unavailable"),
+    ],
+)
+async def test_inventory_address(variables: str | None, status: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        if request.url.path == "/api/v2/inventories/2/hosts/":
+            row = {"id": 2, "name": "neo-lab-test-debian"}
+            if variables and variables.startswith("{"):
+                row["variables"] = variables
+            return httpx.Response(200, json={"results": [row]})
+        assert request.url.path == "/api/v2/hosts/2/"
+        return httpx.Response(200, json={"inventory": 2, "id": 2, "variables": variables})
+
+    cfg = Settings(awx_url="http://awx.test", awx_token="test")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await AWXClient(cfg, client=client).list_inventory_hosts(2)
+    host = result["hosts"][0]
+    assert host["ansible_host_status"] == status
+    assert host.get("ansible_host") == ("10.100.30.150" if status == "stored" else None)
+    assert "hidden" not in json.dumps(result)
 
 
 @pytest.mark.asyncio
@@ -469,3 +501,87 @@ async def test_awx_write_create_template_launch_and_wait_flow() -> None:
         assert launched["ok"] is True
         assert launched["job"]["status"] == "successful"
         assert "PLAY RECAP" in launched["stdout_tail"]
+
+
+@pytest.mark.asyncio
+async def test_awx_create_credential_and_project_via_registry(tmp_path: Path) -> None:
+    posts: list[tuple[str, dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        m = request.method
+        p = request.url.path
+        if m == "GET":
+            if p == "/api/v2/organizations/":
+                return httpx.Response(200, json={"results": [{"id": 1, "name": "Default"}]})
+            if p == "/api/v2/credential_types/":
+                return httpx.Response(200, json={"results": [{"id": 1, "name": "Machine"}]})
+            if p == "/api/v2/project_updates/44/":
+                return httpx.Response(200, json={"id": 44, "status": "successful"})
+        if m == "POST":
+            body = json.loads(request.content.decode() or "{}")
+            posts.append((p, body))
+            if p == "/api/v2/credentials/":
+                return httpx.Response(201, json={"id": 12, "name": body["name"]})
+            if p == "/api/v2/projects/":
+                return httpx.Response(
+                    201,
+                    json={"id": 18, "name": body["name"], "status": "pending"},
+                )
+            if p == "/api/v2/projects/18/update/":
+                return httpx.Response(202, json={"project_update": 44})
+        return httpx.Response(404)
+
+    ws_dir = tmp_path / "ws"
+    cfg = Settings(
+        awx_url="http://10.100.30.104",
+        awx_token="tok",
+        awx_allow_write=True,
+        workspace_root=str(ws_dir),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        awx = AWXClient(cfg, client=c, poll_interval=0.01)
+        tools = ToolRegistry(cfg, InMemoryStore(), ProtocolManager(), awx=awx)
+
+        gate_out, err = await tools.execute(
+            "awx_manage",
+            {"action": "create_credential", "name": "NEO Lab SSH", "confirmed": False},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        assert json.loads(gate_out)["requires_confirmation"] is True
+        assert not any(p == "/api/v2/credentials/" for p, _ in posts)
+        assert "OPENSSH PRIVATE KEY" not in gate_out
+
+        cred_out, err = await tools.execute(
+            "awx_manage",
+            {"action": "create_credential", "name": "NEO Lab SSH", "confirmed": True},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        cred_json = json.loads(cred_out)
+        assert cred_json["ok"] is True
+        assert cred_json["credential"]["id"] == 12
+        assert cred_json["credential"]["auth_method"] == "neo_lab_ed25519"
+        assert "OPENSSH PRIVATE KEY" not in cred_out
+        sent_cred = next(b for p, b in posts if p == "/api/v2/credentials/")
+        assert "OPENSSH PRIVATE KEY" in sent_cred["inputs"]["ssh_key_data"]
+
+        proj_out, err = await tools.execute(
+            "awx_manage",
+            {
+                "action": "create_project",
+                "name": "Neo Lab Ops",
+                "scm_type": "git",
+                "scm_url": "https://github.com/example/ansible-ops.git",
+                "confirmed": True,
+            },
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        proj_json = json.loads(proj_out)
+        assert proj_json["ok"] is True
+        assert proj_json["project"]["id"] == 18
+        assert proj_json["sync"]["status"] == "successful"

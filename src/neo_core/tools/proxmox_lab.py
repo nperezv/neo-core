@@ -90,6 +90,12 @@ class ProxmoxLabOrchestrator:
         self._external_client = client
         self._poll_interval = max(0.01, float(task_poll_interval))
 
+    def with_workshop(self, workshop: WorkspaceWorkshop) -> ProxmoxLabOrchestrator:
+        return ProxmoxLabOrchestrator(
+            self._settings, self._protocols, workshop=workshop,
+            client=self._external_client, task_poll_interval=self._poll_interval,
+        )
+
     def _base_api_url(self) -> str:
         base = self._settings.effective_pve_lab_url.rstrip("/")
         if not base:
@@ -401,9 +407,54 @@ class ProxmoxLabOrchestrator:
             "volid": f"{clean_storage}:vztmpl/{clean_tpl}",
         }
 
+    def get_lab_ssh_key_info(self) -> dict[str, Any]:
+        """Inspect or initialize the dedicated NEO Lab Ed25519 public key (never private key)."""
+        info = self._workshop.get_lab_ssh_public_key_info()
+        return {"ok": True, **info}
+
+    async def _wait_guest_ready(
+        self,
+        vmid: int,
+        *,
+        wait_seconds: float = 20.0,
+    ) -> dict[str, Any]:
+        """Poll until a started lab guest reaches running state and reports an IPv4 address."""
+        if wait_seconds <= 0:
+            try:
+                info = await self.get_guest_interfaces(vmid)
+                return {
+                    "status": info.get("status", "unknown"),
+                    "ipv4": info.get("ipv4") or [],
+                    "ip_ready": bool(info.get("ipv4")),
+                }
+            except Exception:
+                return {"status": "unknown", "ipv4": [], "ip_ready": False}
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(wait_seconds)
+        last_status = "unknown"
+        while True:
+            try:
+                info = await self.get_guest_interfaces(vmid)
+                last_status = str(info.get("status") or "unknown")
+                ips = info.get("ipv4") or []
+                if last_status == "running" and ips:
+                    return {"status": last_status, "ipv4": ips, "ip_ready": True}
+            except Exception:
+                pass
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return {"status": last_status, "ipv4": [], "ip_ready": False}
+            await asyncio.sleep(min(self._poll_interval, remaining))
+
     async def get_guest_interfaces(self, vmid: int) -> dict[str, Any]:
         """Inspect active non-loopback IPv4 addresses of a running confined lab guest."""
         kind, node, name, status = await self._require_confined_guest(vmid)
+        node_q = quote(node, safe="")
+        if status == "unknown" or name == f"vm-{vmid}":
+            current = await self._request("GET", f"/nodes/{node_q}/{kind}/{vmid}/status/current")
+            name = (current or {}).get("name") or name
+            status = (current or {}).get("status") or status
         if status != "running":
             return {
                 "ok": True,
@@ -412,7 +463,6 @@ class ProxmoxLabOrchestrator:
                 "status": status,
                 "ipv4": [],
             }
-        node_q = quote(node, safe="")
         path = (
             f"/nodes/{node_q}/qemu/{int(vmid)}/agent/network-get-interfaces"
             if kind == "qemu"
@@ -464,6 +514,7 @@ class ProxmoxLabOrchestrator:
         ipconfig0: str = "",
         ciuser: str = "",
         start: bool = True,
+        wait_seconds: float = 20.0,
     ) -> dict[str, Any]:
         """Clone a Proxmox template into the isolated neo-lab pool and VMID range."""
         resources = await self._request("GET", "/cluster/resources") or []
@@ -524,12 +575,14 @@ class ProxmoxLabOrchestrator:
                 data=cfg_updates,
             )
 
+        runtime = {"status": "stopped", "ipv4": [], "ip_ready": False}
         if start:
             start_upid = await self._request(
                 "POST",
                 f"/nodes/{quote(dest_node, safe='')}/{kind}/{chosen_id}/status/start",
             )
             await self.wait_task(dest_node, str(start_upid or ""))
+            runtime = await self._wait_guest_ready(chosen_id, wait_seconds=wait_seconds)
 
         return {
             "ok": True,
@@ -539,6 +592,9 @@ class ProxmoxLabOrchestrator:
             "node": dest_node,
             "pool": self._settings.pve_lab_pool,
             "started": start,
+            "status": runtime["status"],
+            "ipv4": runtime["ipv4"],
+            "ip_ready": runtime["ip_ready"],
         }
 
     async def power_action(self, vmid: int, action: str) -> dict[str, Any]:
@@ -654,41 +710,77 @@ class ProxmoxLabOrchestrator:
             "skipped": skipped,
         }
 
-    async def export_ansible_inventory(self, lab_name: str = "current") -> dict[str, Any]:
-        """Write an Ansible YAML inventory file from live neo-lab guests into /workspace."""
+    async def export_ansible_inventory(
+        self, lab_name: str = "current", *, vmids: list[int] | None = None,
+        wait_seconds: float = 60, require_ready: bool = True,
+    ) -> dict[str, Any]:
+        """Export selected guests once ready, or take an explicit pool-wide snapshot."""
         clean_lab = lab_name.strip().lower()
         if not _SLUG_RE.fullmatch(clean_lab):
             raise ValueError("Invalid lab_name; use 2-41 lowercase [a-z0-9_-] characters.")
 
-        members = await self._get_pool_members()
         lo = self._settings.pve_lab_vmid_min
         hi = self._settings.pve_lab_vmid_max
+        if vmids == []:
+            raise ValueError("Provide at least one VMID.")
+        if vmids is None:
+            members = await self._get_pool_members()
+            selected = sorted(vmid for vmid in members if lo <= vmid <= hi)
+        else:
+            selected = sorted({self._assert_vmid_in_range(vmid) for vmid in vmids})
+        require_ready = require_ready and vmids is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + wait_seconds
         hosts: dict[str, dict[str, Any]] = {}
-        for vmid in sorted(members):
-            if vmid < lo or vmid > hi:
-                continue
-            info = await self.get_guest_interfaces(vmid)
-            entry = members[vmid]
-            host_key = str(info.get("name") or f"vm-{vmid}")
-            ips = info.get("ipv4") or []
-            host_vars: dict[str, Any] = {
-                "pve_vmid": vmid,
-                "pve_type": entry.get("type"),
-                "pve_node": entry.get("node"),
-                "pve_status": info.get("status"),
-            }
-            if ips:
-                host_vars["ansible_host"] = ips[0]
-            hosts[host_key] = host_vars
+        while True:
+            members = await self._get_pool_members()
+            hosts.clear()
+            pending = {}
+            for vmid in selected:
+                entry = members.get(vmid)
+                if entry is None:
+                    pending[vmid] = "Guest not visible in the configured pool"
+                    continue
+                info = await self.get_guest_interfaces(vmid)
+                host_key = info["name"]
+                ips = info["ipv4"]
+                unresolved_name = not entry.get("name") and host_key == f"vm-{vmid}"
+                if unresolved_name or info["status"] != "running" or not ips:
+                    pending[vmid] = info.get("note") or (
+                        f"status={info['status']}, name={entry.get('name')}, ipv4={ips}"
+                    )
+                if host_key in hosts:
+                    raise ValueError(f"Duplicate inventory hostname: {host_key}")
+                hosts[host_key] = {
+                    "pve_vmid": vmid,
+                    "pve_type": entry.get("type"),
+                    "pve_node": entry.get("node"),
+                    "pve_status": info["status"],
+                }
+                if ips:
+                    hosts[host_key]["ansible_host"] = ips[0]
+            if not require_ready or not pending:
+                break
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return {"ok": False, "status": "pending", "pending": pending,
+                        "lab_name": clean_lab, "vmids": selected, "inventory_written": False}
+            await asyncio.sleep(min(self._poll_interval, remaining))
 
         inv_doc = {"all": {"children": {"neo_lab": {"hosts": hosts}}}}
         yaml_text = "---\n" + yaml.safe_dump(inv_doc, sort_keys=False, allow_unicode=True)
         written = self._workshop.write_file(
             f"ansible/labs/{clean_lab}/hosts.yml", yaml_text, overwrite=True
         )
+        _, saved = self._workshop.read_raw_text(written["path"])
+        if yaml.safe_load(saved) != inv_doc:
+            raise RuntimeError("Inventory verification failed after writing to the workspace.")
         return {
             "ok": True,
             "inventory_path": written["path"],
+            "inventory_written": True,
+            "ssh_authentication": "not_checked",
+            "ready": bool(hosts) and not pending,
             "host_count": len(hosts),
             "hosts": hosts,
         }
@@ -713,7 +805,9 @@ class ProxmoxLabOrchestrator:
         nesting: bool = True,
         ssh_public_keys: str = "",
         password: str = "",
+        auto_ssh_key: bool = True,
         start: bool = True,
+        wait_seconds: float = 20.0,
     ) -> dict[str, Any]:
         """Create an isolated LXC container directly from a Proxmox vztmpl without VM templates."""
         clean_ostpl = ostemplate.strip()
@@ -765,18 +859,40 @@ class ProxmoxLabOrchestrator:
         }
         if nesting:
             payload["features"] = "nesting=1"
+        ssh_key_source = ""
         if ssh_public_keys.strip():
+            access_method = "ssh_public_keys"
             payload["ssh-public-keys"] = ssh_public_keys.strip()
         elif password.strip():
+            access_method = "provided_password"
             payload["password"] = password.strip()
+        elif self._settings.pve_lab_ssh_public_key.strip():
+            access_method = "configured_ssh_public_key"
+            payload["ssh-public-keys"] = self._settings.pve_lab_ssh_public_key.strip()
+        elif auto_ssh_key:
+            try:
+                _, pub_key = self._workshop.ensure_lab_ssh_key()
+                access_method = "neo_lab_ed25519"
+                ssh_key_source = "neo_lab_ed25519"
+                payload["ssh-public-keys"] = pub_key
+            except RuntimeError:
+                access_method = "generated_password"
+                payload["password"] = secrets.token_urlsafe(18)
         else:
+            access_method = "generated_password"
             payload["password"] = secrets.token_urlsafe(18)
 
         upid = await self._request(
             "POST", f"/nodes/{quote(target_node, safe='')}/lxc", data=payload
         )
         await self.wait_task(target_node, str(upid or ""), timeout_seconds=120.0)
-        return {
+
+        runtime = (
+            await self._wait_guest_ready(chosen_id, wait_seconds=wait_seconds)
+            if start
+            else {"status": "stopped", "ipv4": [], "ip_ready": False}
+        )
+        result: dict[str, Any] = {
             "ok": True,
             "vmid": chosen_id,
             "type": "lxc",
@@ -784,8 +900,20 @@ class ProxmoxLabOrchestrator:
             "node": target_node,
             "pool": self._settings.pve_lab_pool,
             "ostemplate": clean_ostpl,
+            "access_method_requested": access_method,
+            "access_verified": False,
             "started": start,
+            "status": runtime["status"],
+            "ipv4": runtime["ipv4"],
+            "ip_ready": runtime["ip_ready"],
         }
+        if ssh_key_source:
+            result["ssh_key_source"] = ssh_key_source
+            result["note"] = (
+                "Public key neo_lab_ed25519 injected; verify sshd is installed/running on guest "
+                "(debian-12-standard LXC templates may not preinstall openssh-server)."
+            )
+        return result
 
     async def provision_stack(
         self,
@@ -819,6 +947,8 @@ class ProxmoxLabOrchestrator:
                     gateway=str(spec.get("gateway", "")),
                     vlan_tag=spec.get("vlan_tag"),
                     ssh_public_keys=str(spec.get("ssh_public_keys", "")),
+                    password=str(spec.get("password", "")),
+                    auto_ssh_key=bool(spec.get("auto_ssh_key", True)),
                     start=start,
                 )
             elif spec.get("source_vmid") is not None:
@@ -841,5 +971,7 @@ class ProxmoxLabOrchestrator:
                 )
             created.append(res)
 
-        inv = await self.export_ansible_inventory(lab_name)
-        return {"ok": True, "lab_name": lab_name, "created": created, "inventory": inv}
+        inv = await self.export_ansible_inventory(
+            lab_name, vmids=[guest["vmid"] for guest in created], require_ready=start,
+        )
+        return {"ok": inv["ok"], "lab_name": lab_name, "created": created, "inventory": inv}

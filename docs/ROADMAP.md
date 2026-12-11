@@ -1,6 +1,6 @@
 # Hoja de Ruta — De Paso 0 a Mark IV
 
-## Paso 0 — Cimientos y Documentación (Estado actual)
+## Paso 0 — Cimientos y Documentación
 - [x] Documentación de arquitectura, APIs IA, esencia JARVIS y roadmap.
 - [x] Estructura limpia de proyecto Python (`pyproject.toml`, `Dockerfile`, `docker-compose.yml`).
 - [x] Esquema PostgreSQL `neo_v3` preparado (`projects`, `memories`, `agenda`, `wake_schedules`, `events_queue`, `drafts`, `protocols`, `tool_audit`).
@@ -21,12 +21,19 @@
 ---
 
 ## Fase 2 — Mark II: Ingeniero, Investigador y Ojos de Sysadmin
-- [x] **Investigación web profunda:** integración con **SearXNG** (self-hosted en Docker Compose con fallback DuckDuckGo) + lector SSRF-safe de documentación técnica en Markdown (`web_search`, `fetch_url`).
-- [x] **Taller de Código Sandbox:** herramientas de workspace (`read`, `write`, `edit`, `search`, `git`) + contenedor Docker aislado multi-lenguaje (`Python`, `Go`, `Node`, `Bash`, `ansible-lint`) donde Neo escribe, prueba, corrige y verifica.
-- [x] **Copiloto AWX / Ansible:** plantillas idempotentes, Vault, Surveys, consulta API AWX + creación de Job Templates, lanzamiento con confirmación y seguimiento hasta completar (`awx_manage`).
-- [x] **Watchdog en tiempo real:** monitoreo de Docker / LXC / Proxmox / disco-RAM del host + entidades de Home Assistant (`InfraWatchdog` + `check_system_health`) alimentando la cola nocturna y alertas proactivas.
-- [x] **Trabajos en segundo plano:** subagentes asíncronos que avisan al terminar sin bloquear el chat (`BackgroundJobManager` + `/v1/jobs`).
-- [x] **Orquestador de Labs Proxmox VE (ampliación Mark II):** gestión declarativa vía API REST con token dedicado sobre Pool `neo-lab` y rango exclusivo `VMID 9000–9999` (linked clones de plantillas Cloud-Init/LXC, snapshots/rollback, inventario temporal para AWX y teardown seguro bajo protocolo `clean_slate`).
+
+**Objetivo de uso por voz.** «Neo, abre el proyecto Atlas, prepara un Debian de pruebas y comprueba que puedes administrarlo». NEO mantiene cada proyecto con su contexto aislado (historial, memoria y carpeta propia en `/workspace/projects/<slug>/`), conserva la voz neural y el altavoz en todo momento, y opera con Claude + Proxmox + AWX sin atajos forzados.
+
+### Proyectos aislados por voz y contexto
+- [x] Abrir, nombrar, cerrar, archivar y retomar proyectos (`open_project`, `resume_project`, `close_project`, `list_projects`) desde Claude o el selector rápido del HUD.
+- [x] Aislamiento estricto por proyecto en historial de conversación, memorias (`save_memory` / `search_memories`) y archivos (`/workspace/projects/<slug>/`), manteniendo siempre activos Claude, la voz (`EdgeTTS` + altavoz Cast) y todas las herramientas (`pve_lab_*`, `awx_*`, `sandbox_run`).
+- [x] El modelo local (`Ollama` / `qwen3.5:9b`) queda reservado únicamente cuando el usuario solicita de forma explícita el protocolo `private_server` o la marcha `local`.
+
+### Validación de Mark II en el entorno real
+1. [x] **Inspección de AWX:** AWX 24.6.1 operativo (`ok: true`, `write_enabled: true`). Consultas de organizaciones, inventarios, credenciales, proyectos, templates y `ansible_host` en hosts verificadas.
+2. [x] **Proxmox, sandbox e inventario:** `LXC 9000` (`neo-lab-test-debian`, `10.100.30.150`) creado en `neo-lab` y validado en sandbox con `ansible-inventory --list`.
+3. [ ] **Credencial Lab SSH + Job AWX:** Probar creación de credencial Machine en AWX con la clave gestionada (`neo_lab_ed25519`), verificación de `openssh-server` en el LXC y ejecución confirmada de playbook de prueba hasta completar.
+4. [ ] **Retirada controlada del laboratorio:** Validar teardown seguro de recursos temporales con confirmación explícita.
 
 ---
 

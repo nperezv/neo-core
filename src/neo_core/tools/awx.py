@@ -151,6 +151,22 @@ def _redact_mapping(data: Any) -> Any:
     return data
 
 
+def _host_address(host: dict[str, Any]) -> dict[str, str]:
+    raw = host.get("variables")
+    if raw is None:
+        return {"ansible_host_status": "unavailable"}
+    try:
+        values = yaml.safe_load(raw) if isinstance(raw, str) else raw
+    except (yaml.YAMLError, ValueError, RecursionError):
+        return {"ansible_host_status": "unreadable"}
+    if values is None or (isinstance(values, dict) and "ansible_host" not in values):
+        return {"ansible_host_status": "not_set_on_host"}
+    address = values.get("ansible_host") if isinstance(values, dict) else None
+    if not isinstance(address, str) or not re.fullmatch(r"[a-zA-Z0-9._:-]{1,253}", address):
+        return {"ansible_host_status": "unresolved"}
+    return {"ansible_host_status": "stored", "ansible_host": address}
+
+
 def _sanitize_vars_blob(raw_vars: str) -> Any:
     text = (raw_vars or "").strip()
     if not text:
@@ -379,6 +395,20 @@ class AWXClient:
         if search.strip():
             params["search"] = search.strip()
         data = await self._get(f"/inventories/{int(inventory_id)}/hosts/", params=params)
+        rows = data.get("results", [])
+        if len(rows) <= 10:
+            for row in rows:
+                if row.get("variables") is None and row.get("id"):
+                    host_id = int(row["id"])
+                    try:
+                        detail = await self._get(f"/hosts/{host_id}/")
+                    except httpx.HTTPError:
+                        detail = {}
+                    if (
+                        detail.get("inventory") == int(inventory_id)
+                        and detail.get("id") == host_id
+                    ):
+                        row["variables"] = detail.get("variables")
         hosts = [
             {
                 "id": h.get("id"),
@@ -386,8 +416,9 @@ class AWXClient:
                 "enabled": bool(h.get("enabled", True)),
                 "has_active_failures": bool(h.get("has_active_failures", False)),
                 "description": h.get("description", ""),
+                **_host_address(h),
             }
-            for h in data.get("results", [])
+            for h in rows
         ]
         return {"ok": True, "count": data.get("count", len(hosts)), "hosts": hosts}
 
@@ -585,12 +616,191 @@ class AWXClient:
         if variables.strip():
             payload["variables"] = variables.strip()
         created = await self._post(f"/inventories/{int(inventory_id)}/hosts/", json_body=payload)
+        addr = _host_address({"variables": created.get("variables") or variables or None})
         return {
             "ok": True,
             "host": {
                 "id": created.get("id"),
                 "name": created.get("name", clean_host),
                 "inventory_id": int(inventory_id),
+                **addr,
+            },
+        }
+
+    async def create_project(
+        self,
+        *,
+        name: str,
+        scm_type: str = "git",
+        scm_url: str = "",
+        scm_branch: str = "",
+        local_path: str = "",
+        organization_id: int | None = None,
+        description: str = "",
+        scm_update_on_launch: bool = True,
+        wait: bool = True,
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Create an AWX SCM Project after explicit user confirmation."""
+        self._require_write_enabled()
+        clean_name = name.strip()
+        clean_scm = scm_type.strip().lower()
+        clean_url = scm_url.strip()
+        if not clean_name:
+            raise ValueError("AWX Project requires a non-empty name.")
+        if clean_scm not in {"git", ""}:
+            raise ValueError("scm_type must be 'git' or '' (manual).")
+        if clean_scm == "git" and not clean_url:
+            raise ValueError("scm_url is required when scm_type='git'.")
+
+        org_id = organization_id
+        if org_id is None:
+            orgs = (await self.list_organizations(limit=5)).get("organizations", [])
+            if not orgs or orgs[0].get("id") is None:
+                raise RuntimeError("No AWX organization found; pass organization_id explicitly.")
+            org_id = int(orgs[0]["id"])
+
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "create_project",
+                "plan": {
+                    "name": clean_name,
+                    "organization_id": int(org_id),
+                    "scm_type": clean_scm or "manual",
+                    "scm_url": clean_url,
+                    "scm_branch": scm_branch.strip(),
+                    "local_path": local_path.strip(),
+                    "scm_update_on_launch": bool(scm_update_on_launch),
+                },
+                "message": (
+                    "Creating an AWX Project requires explicit confirmation (confirmed=true)."
+                ),
+            }
+
+        payload: dict[str, Any] = {
+            "name": clean_name,
+            "organization": int(org_id),
+            "description": description.strip(),
+            "scm_type": clean_scm,
+            "scm_update_on_launch": bool(scm_update_on_launch),
+        }
+        if clean_scm == "git":
+            payload["scm_url"] = clean_url
+            if scm_branch.strip():
+                payload["scm_branch"] = scm_branch.strip()
+        elif local_path.strip():
+            payload["local_path"] = local_path.strip()
+
+        created = await self._post("/projects/", json_body=payload)
+        pid = int(created["id"])
+        sync_info: dict[str, Any] | None = None
+        if wait and clean_scm == "git":
+            update_id = created.get("current_update")
+            if isinstance(update_id, int):
+                sync_info = {"project_update_id": update_id}
+            else:
+                sync_info = await self.sync_project(pid, wait=True)
+        return {
+            "ok": True,
+            "project": {
+                "id": pid,
+                "name": created.get("name", clean_name),
+                "organization_id": int(org_id),
+                "scm_type": clean_scm or "manual",
+                "scm_url": clean_url,
+                "status": created.get("status", ""),
+            },
+            "sync": sync_info,
+        }
+
+    async def create_credential(
+        self,
+        *,
+        name: str,
+        credential_type: str = "Machine",
+        organization_id: int | None = None,
+        description: str = "",
+        username: str = "root",
+        ssh_key_data: str = "",
+        password: str = "",
+        become_method: str = "",
+        auth_source_label: str = "provided",
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Create an AWX Machine credential cleanly without returning secret inputs."""
+        self._require_write_enabled()
+        clean_name = name.strip()
+        clean_type = credential_type.strip() or "Machine"
+        clean_user = username.strip() or "root"
+        if not clean_name:
+            raise ValueError("AWX Credential requires a non-empty name.")
+        if not ssh_key_data.strip() and not password.strip():
+            raise ValueError("Machine credential requires ssh_key_data or password.")
+
+        org_id = organization_id
+        if org_id is None:
+            orgs = (await self.list_organizations(limit=5)).get("organizations", [])
+            if not orgs or orgs[0].get("id") is None:
+                raise RuntimeError("No AWX organization found; pass organization_id explicitly.")
+            org_id = int(orgs[0]["id"])
+
+        auth_kind = (
+            auth_source_label if ssh_key_data.strip() else "password"
+        )
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "create_credential",
+                "plan": {
+                    "name": clean_name,
+                    "credential_type": clean_type,
+                    "organization_id": int(org_id),
+                    "username": clean_user,
+                    "auth_method": auth_kind,
+                    "become_method": become_method.strip(),
+                },
+                "message": (
+                    "Creating an AWX Credential requires explicit confirmation (confirmed=true)."
+                ),
+            }
+
+        types_resp = await self._get("/credential_types/", params={"name": clean_type})
+        type_rows = types_resp.get("results", [])
+        if not type_rows or type_rows[0].get("id") is None:
+            raise RuntimeError(f"AWX credential_type not found: {clean_type!r}")
+        type_id = int(type_rows[0]["id"])
+
+        inputs: dict[str, Any] = {"username": clean_user}
+        if ssh_key_data.strip():
+            inputs["ssh_key_data"] = ssh_key_data
+        if password.strip():
+            inputs["password"] = password
+        if become_method.strip():
+            inputs["become_method"] = become_method.strip()
+
+        created = await self._post(
+            "/credentials/",
+            json_body={
+                "name": clean_name,
+                "description": description.strip(),
+                "organization": int(org_id),
+                "credential_type": type_id,
+                "inputs": inputs,
+            },
+        )
+        return {
+            "ok": True,
+            "credential": {
+                "id": created.get("id"),
+                "name": created.get("name", clean_name),
+                "credential_type": clean_type,
+                "credential_type_id": type_id,
+                "organization_id": int(org_id),
+                "username": clean_user,
+                "auth_method": auth_kind,
             },
         }
 

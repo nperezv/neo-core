@@ -127,6 +127,13 @@ class ChatRequest(BaseModel):
     images: list[ImagePayload] = Field(default_factory=list)
 
 
+class ProjectSelectRequest(BaseModel):
+    """Payload to activate or clear the current session's isolated project context."""
+
+    session_id: str = "hud_main"
+    slug: str | None = None
+
+
 class SpeakRequest(BaseModel):
     """Direct text-to-speech playback request."""
 
@@ -489,6 +496,8 @@ def create_app(
 
         return {
             "reply": reply.text,
+            "project_slug": reply.project_slug,
+            "project_name": reply.project_name,
             "model_used": reply.model_used,
             "provider": reply.provider,
             "tier": reply.tier,
@@ -563,6 +572,8 @@ def create_app(
                 await queue.put(
                     {
                         "type": "done",
+                        "project_slug": reply.project_slug,
+                        "project_name": reply.project_name,
                         "reply": reply.text,
                         "model_used": reply.model_used,
                         "provider": reply.provider,
@@ -752,6 +763,38 @@ def create_app(
     @app.get("/v1/agenda")
     async def get_agenda() -> dict[str, object]:
         return {"items": await container.store.list_agenda_items(status="pending", limit=30)}
+
+    @app.get("/v1/projects")
+    async def get_projects(
+        session_id: str = "hud_main", include_archived: bool = False
+    ) -> dict[str, object]:
+        status_filter = None if include_archived else "active"
+        projects = await container.store.list_projects(status=status_filter)
+        active = (await container.store.project_session(session_id)).get("project")
+        return {
+            "active_project": active,
+            "projects": projects,
+        }
+
+    @app.post("/v1/projects/select")
+    async def select_project(req: ProjectSelectRequest) -> dict[str, object]:
+        clean_slug = (req.slug or "").strip()
+        if not clean_slug:
+            await container.store.set_project_session(req.session_id, None)
+            return {"ok": True, "active_project": None}
+        project = await container.store.find_project(clean_slug)
+        if project is None:
+            raise HTTPException(status_code=404, detail=f"Project not found: {clean_slug}")
+        if project.get("status") != "active":
+            project = await container.store.upsert_project(
+                slug=project["slug"],
+                name=project["name"],
+                description=project.get("description", ""),
+                repo_path=project.get("repo_path", ""),
+                status="active",
+            )
+        await container.store.set_project_session(req.session_id, project["slug"])
+        return {"ok": True, "active_project": project}
 
     @app.get("/v1/wake-schedules")
     async def get_wake_schedules() -> dict[str, object]:

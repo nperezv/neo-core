@@ -1,12 +1,17 @@
 """Unconstrained cognitive loop with live context injection and tool execution."""
 
+from __future__ import annotations
+
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
+from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.projects import project_history_session
 from neo_core.core.protocols import ProtocolManager
 from neo_core.db.store import NeoStore
 from neo_core.llm.router import (
@@ -71,6 +76,8 @@ class AgentReply:
     tier: str
     tools_used: list[str] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)
+    project_slug: str | None = None
+    project_name: str | None = None
 
 
 class NeoAgent:
@@ -92,6 +99,7 @@ class NeoAgent:
         self._tools = tools
         self._ha = ha
         self._tz = ZoneInfo(settings.timezone)
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     def select_tier(
         self,
@@ -158,7 +166,6 @@ class NeoAgent:
         return LiveContext(
             active_protocol=self._protocols.active_protocol,
             presence=presence,
-            active_project=self._protocols.active_project,
             lights_summary=lights_summary,
             pending_night_events=len(queued_events),
             pending_agenda_items=len(pending_agenda),
@@ -198,16 +205,55 @@ class NeoAgent:
         on_tool_start: Callable[[str], Awaitable[None]] | None = None,
         exclude_tools: set[str] | None = None,
     ) -> AgentReply:
-        """Process a user turn with open reasoning, tool calls, and optional token streaming."""
+        """Process a user turn with isolated per-project context, streaming, and tools."""
+        async with self._locks.setdefault(session_id, asyncio.Lock()):
+            return await self._run_turn(
+                user_text=user_text,
+                session_id=session_id,
+                channel=channel,
+                images=images,
+                requested_tier=requested_tier,
+                on_text_delta=on_text_delta,
+                on_tool_start=on_tool_start,
+                exclude_tools=exclude_tools,
+            )
+
+    async def _run_turn(
+        self,
+        *,
+        user_text: str,
+        session_id: str,
+        channel: str,
+        images: list[ImageAttachment] | None,
+        requested_tier: str,
+        on_text_delta: Callable[[str], Awaitable[None]] | None,
+        on_tool_start: Callable[[str], Awaitable[None]] | None,
+        exclude_tools: set[str] | None,
+    ) -> AgentReply:
         img_list = images or []
         tier, private_mode = self.select_tier(
             user_text, requested_tier=requested_tier, has_images=bool(img_list)
         )
         static_prompt = build_static_system_prompt(self._settings)
         live_ctx = await self._gather_live_context()
+
+        start_project = (await self._store.project_session(session_id)).get("project")
+        if start_project:
+            slug = start_project["slug"]
+            live_ctx.active_project = (
+                f"{start_project['name']} (slug: {slug}, workspace: projects/{slug})"
+            )
+            notes = await self._store.search_memories(project_slug=slug, limit=8)
+            live_ctx.extra_notes = [
+                f"[{n['kind']}] {n['title']}: {n['body'][:500]}" for n in notes
+            ]
+            read_history_key = project_history_session(start_project)
+        else:
+            read_history_key = session_id
+
         live_block = build_live_context_block(self._settings, live_ctx)
 
-        history_rows = await self._store.get_recent_messages(session_id, limit=14)
+        history_rows = await self._store.get_recent_messages(read_history_key, limit=14)
         messages: list[ChatMessage] = [
             ChatMessage(role=row["role"], text=self._format_history_message(row))
             for row in history_rows
@@ -222,7 +268,7 @@ class NeoAgent:
         )
 
         excluded = exclude_tools or set()
-        tool_defs = [t for t in self._tools.definitions() if t.name not in excluded]
+        tool_defs = [tool for tool in self._tools.definitions() if tool.name not in excluded]
         tools_used: list[str] = []
         total_in = 0
         total_out = 0
@@ -292,8 +338,18 @@ class NeoAgent:
                 "Revise los últimos pasos ejecutados y dígame cómo desea continuar."
             )
 
-        await self._store.append_message(session_id, "user", user_text, channel=channel)
-        await self._store.append_message(session_id, "assistant", final_text, channel=channel)
+        end_project = (await self._store.project_session(session_id)).get("project")
+        if end_project:
+            write_history_key = project_history_session(end_project)
+        elif start_project:
+            write_history_key = project_history_session(start_project)
+        else:
+            write_history_key = session_id
+
+        await self._store.append_message(write_history_key, "user", user_text, channel=channel)
+        await self._store.append_message(
+            write_history_key, "assistant", final_text, channel=channel
+        )
 
         return AgentReply(
             text=final_text,
@@ -307,4 +363,6 @@ class NeoAgent:
                 cache_read_tokens=total_cache_read,
                 cache_creation_tokens=total_cache_write,
             ),
+            project_slug=end_project["slug"] if end_project else None,
+            project_name=end_project["name"] if end_project else None,
         )

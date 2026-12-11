@@ -94,6 +94,7 @@ class BackgroundJobManager:
         objective: str,
         tier: str = "engineer",
         notify_on_complete: bool = True,
+        project_slug: str | None = None,
     ) -> BackgroundJob:
         """Queue and start a background subagent task immediately."""
         clean_title = title.strip()
@@ -122,7 +123,7 @@ class BackgroundJobManager:
         self._jobs[job_id] = job
         self._prune_old_jobs()
 
-        task = asyncio.create_task(self._run_job(job), name=f"neo-bg-{job_id}")
+        task = asyncio.create_task(self._run_job(job, project_slug), name=f"neo-bg-{job_id}")
         self._tasks[job_id] = task
         task.add_done_callback(lambda _t, jid=job_id: self._tasks.pop(jid, None))
         return job
@@ -138,12 +139,16 @@ class BackgroundJobManager:
         for jid in finished_ids[: len(self._jobs) - keep_max]:
             self._jobs.pop(jid, None)
 
-    async def _run_job(self, job: BackgroundJob) -> None:
+    async def _run_job(self, job: BackgroundJob, project_slug: str | None) -> None:
         started_perf = time.monotonic()
         try:
             async with self._sem:
                 job.status = JobStatus.RUNNING
                 job.started_at = self._now_iso()
+                if project_slug:
+                    await self._agent._store.set_project_session(
+                        f"bg_{job.job_id}", project_slug
+                    )
                 prompt = (
                     f"[BACKGROUND JOB {job.job_id}: {job.title}]\n"
                     "Execute this objective autonomously and thoroughly. Return a concise, "

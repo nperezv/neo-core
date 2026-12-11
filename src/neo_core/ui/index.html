@@ -268,6 +268,9 @@
       <div class="meta">
         <span id="status-infra">Infra: --</span>
         <span id="status-llm">LLM: --</span>
+        <select id="project-select" onchange="selectHudProject(this.value)" style="background:var(--bg);color:var(--accent);border:1px solid var(--border);border-radius:8px;padding:3px 8px;font-size:0.78rem;" title="Contexto de proyecto activo (historial, memoria y carpeta propios)">
+          <option value="">Proyecto: General</option>
+        </select>
         <button type="button" id="new-session-btn" onclick="startNewSession()" style="padding:3px 9px;font-size:0.74rem;" title="Iniciar conversación limpia">Nueva sesión</button>
       </div>
     </header>
@@ -303,7 +306,10 @@
   </main>
 
   <script>
+    localStorage.removeItem("neo_private_session");
+    localStorage.removeItem("neo_local_mic");
     let sessionId = localStorage.getItem("neo_session_id") || "hud_main";
+    localStorage.setItem("neo_session_id", sessionId);
     let pendingImage = null;
     const seenNotifIds = new Set();
     let recognition = null;
@@ -413,6 +419,45 @@
       audioEl.removeAttribute("src");
     }
 
+    function updateProjectSelect(projects, activeProject) {
+      const sel = document.getElementById("project-select");
+      if (!sel) return;
+      const list = Array.isArray(projects) ? [...projects] : [];
+      if (activeProject && !list.some(p => p.slug === activeProject.slug)) {
+        list.unshift(activeProject);
+      }
+      sel.innerHTML = '<option value="">Proyecto: General</option>';
+      for (const p of list) {
+        const opt = document.createElement("option");
+        opt.value = p.slug;
+        opt.textContent = `Proyecto: ${p.name}`;
+        sel.appendChild(opt);
+      }
+      sel.value = activeProject?.slug || "";
+    }
+
+    async function selectHudProject(slug) {
+      try {
+        const res = await fetch("/v1/projects/select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: sessionId, slug: slug || null }),
+        }).then(r => r.json());
+        if (res.active_project) {
+          appendMsg(
+            "neo",
+            `Contexto aislado activado: **${res.active_project.name}** (carpeta \`projects/${res.active_project.slug}\`).`,
+            "Proyecto activo"
+          );
+        } else {
+          appendMsg("neo", "De vuelta en contexto general, señor.", "Sin proyecto activo");
+        }
+      } catch (err) {
+        appendMsg("neo", `No se pudo cambiar de proyecto: ${err.message}`);
+      }
+      await refreshAll();
+    }
+
     function startNewSession() {
       sessionId = `hud_${Date.now()}`;
       localStorage.setItem("neo_session_id", sessionId);
@@ -426,6 +471,7 @@
         "Sesión reiniciada, señor. Contexto conversacional limpio.",
         `session_id: ${sessionId}`
       );
+      refreshAll();
     }
 
     function playStreamUrl(url) {
@@ -494,6 +540,11 @@
         `Altavoz: ${status.integrations.ha_media_player || "Solo navegador"}`;
       document.getElementById("status-llm").textContent =
         `LLM (${status.integrations.llm_provider}): ${status.integrations.llm_configured ? "OK" : "Sin API Key"}`;
+
+      try {
+        const projData = await fetch(`/v1/projects?session_id=${encodeURIComponent(sessionId)}`).then(r => r.json());
+        updateProjectSelect(projData.projects, projData.active_project);
+      } catch {}
 
       try {
         const infra = await fetch("/v1/infra/health").then(r => r.json());
@@ -606,7 +657,10 @@
       if (!text && !pendingImage) return;
 
       const btn = document.getElementById("send-btn");
+      if (btn.disabled) return;
       btn.disabled = true;
+      document.getElementById("new-session-btn").disabled = true;
+      document.getElementById("mic-btn").disabled = true;
       inputEl.value = "";
       appendMsg("user", text || "[Análisis de imagen]");
 
@@ -662,9 +716,10 @@
                 bubble.setText(ev.reply || bufferedText);
                 const toolsMeta = ev.tools_used?.length
                   ? ` · tools: ${ev.tools_used.join(", ")}` : "";
+                const projMeta = ev.project_name ? ` · proyecto: ${ev.project_name}` : "";
                 const cacheMeta = ev.usage?.cache_read_tokens
                   ? ` · cache hit: ${ev.usage.cache_read_tokens} tok` : "";
-                bubble.setMeta(`${ev.model_used} (${ev.tier})${toolsMeta}${cacheMeta}`);
+                bubble.setMeta(`${ev.model_used} (${ev.tier})${projMeta}${toolsMeta}${cacheMeta}`);
               } else if (ev.type === "error") {
                 throw new Error(ev.detail || "Error en streaming");
               }
@@ -675,6 +730,8 @@
         bubble.setText(`Señor, hubo un fallo: ${err.message}`);
       } finally {
         btn.disabled = false;
+        document.getElementById("new-session-btn").disabled = false;
+        document.getElementById("mic-btn").disabled = false;
         await refreshAll();
       }
     });

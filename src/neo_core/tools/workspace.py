@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import fnmatch
+import hashlib
 import os
 import re
 import shutil
 import stat
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -15,10 +18,13 @@ from typing import Any
 import aiohttp
 
 from neo_core.config import Settings
+from neo_core.core.projects import normalize_project_slug
 
 _IGNORED_DIRS: frozenset[str] = frozenset(
     {
         ".git",
+        ".keys",
+        ".neo-secrets",
         "__pycache__",
         "node_modules",
         ".venv",
@@ -55,6 +61,94 @@ class WorkspaceWorkshop:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._root = Path(settings.workspace_root).resolve()
+        self._sandbox_root = self._root
+
+    def for_project(self, project_slug: str) -> WorkspaceWorkshop:
+        """Return a confined Workshop scoped strictly inside projects/<slug>/."""
+        clean_slug = normalize_project_slug(project_slug)
+        base = self._sandbox_root / "projects"
+        folder = base / clean_slug
+        if base.is_symlink() or folder.is_symlink():
+            raise ValueError("Invalid project directory (symlink not permitted).")
+        child = WorkspaceWorkshop(self._settings)
+        child._sandbox_root = self._sandbox_root
+        child._root = folder.resolve()
+        if not child._root.is_relative_to(self._sandbox_root):
+            raise ValueError("Project workspace must remain confined inside workspace_root.")
+        return child
+
+    def _lab_secrets_dir(self) -> Path:
+        configured = self._settings.lab_secrets_dir.strip()
+        target = (
+            Path(configured).resolve()
+            if configured
+            else (self._sandbox_root.parent / ".neo-secrets").resolve()
+        )
+        if target.is_relative_to(self._sandbox_root):
+            raise ValueError("Lab SSH secrets directory must reside outside workspace_root.")
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(target, 0o700)
+        except OSError:
+            pass
+        return target
+
+    def ensure_lab_ssh_key(self) -> tuple[Path, str]:
+        """Return (private_key_path, public_key_text), generating Ed25519 pair if missing."""
+        secrets_dir = self._lab_secrets_dir()
+        priv_path = secrets_dir / "neo_lab_ed25519"
+        pub_path = secrets_dir / "neo_lab_ed25519.pub"
+        if not priv_path.exists() or not pub_path.exists():
+            ssh_keygen = shutil.which("ssh-keygen")
+            if not ssh_keygen:
+                raise RuntimeError(
+                    "ssh-keygen binary not available; cannot generate managed Lab SSH keypair."
+                )
+            if priv_path.exists():
+                priv_path.unlink()
+            if pub_path.exists():
+                pub_path.unlink()
+            proc = subprocess.run(
+                [ssh_keygen, "-t", "ed25519", "-N", "", "-C", "neo-lab", "-f", str(priv_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not priv_path.exists() or not pub_path.exists():
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"ssh-keygen failed: {err or proc.returncode}")
+            try:
+                os.chmod(priv_path, 0o600)
+                os.chmod(pub_path, 0o644)
+            except OSError:
+                pass
+        pub_text = pub_path.read_text(encoding="utf-8").strip()
+        if not pub_text.startswith("ssh-"):
+            raise RuntimeError("Managed Lab SSH public key file has invalid format.")
+        return priv_path, pub_text
+
+    def get_lab_ssh_private_key(self) -> str:
+        """Read private Ed25519 key content strictly for internal AWX credential calls."""
+        priv_path, _ = self.ensure_lab_ssh_key()
+        return priv_path.read_text(encoding="utf-8")
+
+    def get_lab_ssh_public_key_info(self) -> dict[str, Any]:
+        """Return public key and SHA256 fingerprint (never exposing the private key)."""
+        _, pub_text = self.ensure_lab_ssh_key()
+        parts = pub_text.split()
+        fingerprint = ""
+        if len(parts) >= 2:
+            try:
+                digest = hashlib.sha256(base64.b64decode(parts[1])).digest()
+                b64 = base64.b64encode(digest).decode("ascii").rstrip("=")
+                fingerprint = f"SHA256:{b64}"
+            except Exception:
+                fingerprint = ""
+        return {
+            "key_name": "neo_lab_ed25519",
+            "public_key": pub_text,
+            "fingerprint_sha256": fingerprint,
+        }
 
     @property
     def root(self) -> Path:
@@ -104,6 +198,8 @@ class WorkspaceWorkshop:
             raise ValueError(f"Path {cleaned!r} escapes the workspace root.") from exc
         if not allow_root and rel == Path("."):
             raise ValueError("A non-root relative file or folder path is required.")
+        if rel.parts and rel.parts[0] in {".keys", ".neo-secrets"}:
+            raise PermissionError("Direct workspace access to managed SSH key paths is forbidden.")
         if must_exist and not resolved.exists():
             raise FileNotFoundError(f"Path not found in workspace: {cleaned!r}")
         if must_be_dir and (not resolved.exists() or not resolved.is_dir()):
@@ -579,7 +675,7 @@ class WorkspaceWorkshop:
             raise ValueError("Command must be non-empty.")
 
         resolved_cwd = self._resolve_path(cwd, must_exist=True, must_be_dir=True)
-        rel_cwd = resolved_cwd.relative_to(self._root).as_posix() or "."
+        rel_cwd = resolved_cwd.relative_to(self._sandbox_root).as_posix() or "."
         bounded_timeout = max(
             5,
             min(

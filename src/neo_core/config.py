@@ -205,6 +205,8 @@ class Settings(BaseSettings):
     pve_lab_vmid_min: int = Field(default=9000, ge=100, le=999999)
     pve_lab_vmid_max: int = Field(default=9999, ge=100, le=999999)
     pve_lab_timeout_seconds: float = Field(default=20.0, ge=5.0, le=120.0)
+    pve_lab_ssh_public_key: str = ""
+    lab_secrets_dir: str = ""
 
     # Background Subagent Jobs (Mark II)
     bg_max_concurrent_jobs: int = Field(default=3, ge=1, le=10)

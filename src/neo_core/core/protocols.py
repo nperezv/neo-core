@@ -121,7 +121,6 @@ class ProtocolManager:
     def __init__(self, catalog: dict[str, ProtocolSpec] | None = None) -> None:
         self._catalog = catalog or DEFAULT_PROTOCOLS
         self.active_protocol: str = "standard"
-        self.active_project: str | None = None
 
     @property
     def current_spec(self) -> ProtocolSpec:

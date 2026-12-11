@@ -64,6 +64,10 @@ class NeoStore(Protocol):
     ) -> dict[str, Any]: ...
     async def list_projects(self, status: str | None = "active") -> list[dict[str, Any]]: ...
 
+    async def find_project(self, identifier: str) -> dict[str, Any] | None: ...
+    async def project_session(self, session_id: str) -> dict[str, Any]: ...
+    async def set_project_session(self, session_id: str, slug: str | None) -> None: ...
+
     # Memories
     async def save_memory(
         self,
@@ -73,7 +77,14 @@ class NeoStore(Protocol):
         project_slug: str | None = None,
         source: str = "conversation",
     ) -> dict[str, Any]: ...
-    async def search_memories(self, query: str = "", limit: int = 8) -> list[dict[str, Any]]: ...
+    async def search_memories(
+        self,
+        query: str = "",
+        limit: int = 8,
+        *,
+        project_slug: str | None = None,
+        general_only: bool = False,
+    ) -> list[dict[str, Any]]: ...
 
     # Agenda & reminders
     async def create_agenda_item(
@@ -142,6 +153,7 @@ class InMemoryStore:
         self._seq: dict[str, int] = {}
         self.chat_history: list[dict[str, Any]] = []
         self.projects: dict[str, dict[str, Any]] = {}
+        self.project_sessions: dict[str, dict[str, Any]] = {}
         self.memories: list[dict[str, Any]] = []
         self.agenda: list[dict[str, Any]] = []
         self.wake_schedules: list[dict[str, Any]] = []
@@ -245,14 +257,43 @@ class InMemoryStore:
         self.memories.append(record)
         return dict(record)
 
-    async def search_memories(self, query: str = "", limit: int = 8) -> list[dict[str, Any]]:
+    async def find_project(self, identifier: str) -> dict[str, Any] | None:
+        cleaned = identifier.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned in self.projects:
+            return dict(self.projects[cleaned])
+        for proj in self.projects.values():
+            if proj["name"].strip().lower() == cleaned:
+                return dict(proj)
+        return None
+
+    async def project_session(self, session_id: str) -> dict[str, Any]:
+        slug = self.project_sessions.get(session_id, {}).get("slug")
+        proj = self.projects.get(slug) if slug else None
+        return {"project": dict(proj) if proj else None}
+
+    async def set_project_session(self, session_id: str, slug: str | None) -> None:
+        self.project_sessions[session_id] = {"slug": slug}
+
+    async def search_memories(
+        self,
+        query: str = "",
+        limit: int = 8,
+        *,
+        project_slug: str | None = None,
+        general_only: bool = False,
+    ) -> list[dict[str, Any]]:
         terms = [t.lower() for t in query.split() if t.strip()]
-        if not terms:
-            return list(reversed(self.memories))[:limit]
         matches = []
         for m in reversed(self.memories):
-            hay = f"{m['title']} {m['body']} {m.get('project_slug') or ''}".lower()
-            if any(term in hay for term in terms):
+            slug = m.get("project_slug")
+            if project_slug is not None and slug != project_slug:
+                continue
+            if project_slug is None and general_only and slug is not None:
+                continue
+            hay = f"{m['title']} {m['body']} {slug or ''}".lower()
+            if not terms or any(term in hay for term in terms):
                 matches.append(m)
             if len(matches) >= limit:
                 break
@@ -564,28 +605,94 @@ class PostgresStore:
             row = await cur.fetchone()
         return _normalize_row(row) if row else {}
 
-    async def search_memories(self, query: str = "", limit: int = 8) -> list[dict[str, Any]]:
+    async def find_project(self, identifier: str) -> dict[str, Any] | None:
+        cleaned = identifier.strip().lower()
+        if not cleaned:
+            return None
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
+                "FROM neo_v3.projects WHERE slug = %s OR lower(name) = %s "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (cleaned, cleaned),
+            )
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else None
+
+    async def project_session(self, session_id: str) -> dict[str, Any]:
+        async with self._require_pool().connection() as conn:
+            cur = await conn.execute(
+                """SELECT p.id, p.slug, p.name, p.description, p.repo_path, p.status,
+                          p.created_at, p.updated_at
+                   FROM neo_v3.project_sessions s
+                   LEFT JOIN neo_v3.projects p ON p.slug = s.project_slug
+                   WHERE s.session_id = %s""",
+                (session_id,),
+            )
+            row = await cur.fetchone()
+        if not row or not row.get("slug"):
+            return {"project": None}
+        return {"project": _normalize_row(row)}
+
+    async def set_project_session(self, session_id: str, slug: str | None) -> None:
+        async with self._require_pool().connection() as conn:
+            await conn.execute(
+                """INSERT INTO neo_v3.project_sessions (session_id, project_slug)
+                   VALUES (%s, %s)
+                   ON CONFLICT (session_id) DO UPDATE SET
+                     project_slug = EXCLUDED.project_slug""",
+                (session_id, slug),
+            )
+
+    async def search_memories(
+        self,
+        query: str = "",
+        limit: int = 8,
+        *,
+        project_slug: str | None = None,
+        general_only: bool = False,
+    ) -> list[dict[str, Any]]:
         pool = self._require_pool()
         cleaned = query.strip()
+        if project_slug is not None:
+            scope = "p.slug = %s"
+            params: tuple[Any, ...] = (project_slug,)
+        elif general_only:
+            scope = "m.project_id IS NULL"
+            params = ()
+        else:
+            scope = "TRUE"
+            params = ()
         async with pool.connection() as conn:
             if not cleaned:
                 cur = await conn.execute(
-                    "SELECT id, project_id, kind, title, body, source, created_at "
-                    "FROM neo_v3.memories ORDER BY created_at DESC LIMIT %s",
-                    (limit,),
+                    f"""
+                    SELECT m.id, m.project_id, p.slug AS project_slug, m.kind,
+                           m.title, m.body, m.source, m.created_at
+                    FROM neo_v3.memories m
+                    LEFT JOIN neo_v3.projects p ON p.id = m.project_id
+                    WHERE {scope}
+                    ORDER BY m.id DESC
+                    LIMIT %s
+                    """,
+                    (*params, limit),
                 )
             else:
                 cur = await conn.execute(
-                    """
-                    SELECT id, project_id, kind, title, body, source, created_at
-                    FROM neo_v3.memories
-                    WHERE search_tsv @@ websearch_to_tsquery('spanish', %s)
-                       OR title ILIKE %s OR body ILIKE %s
-                    ORDER BY ts_rank(search_tsv, websearch_to_tsquery('spanish', %s)) DESC,
-                             created_at DESC
+                    f"""
+                    SELECT m.id, m.project_id, p.slug AS project_slug, m.kind,
+                           m.title, m.body, m.source, m.created_at
+                    FROM neo_v3.memories m
+                    LEFT JOIN neo_v3.projects p ON p.id = m.project_id
+                    WHERE {scope}
+                      AND (m.search_tsv @@ websearch_to_tsquery('spanish', %s)
+                           OR m.title ILIKE %s OR m.body ILIKE %s)
+                    ORDER BY ts_rank(m.search_tsv, websearch_to_tsquery('spanish', %s)) DESC,
+                             m.created_at DESC
                     LIMIT %s
                     """,
-                    (cleaned, f"%{cleaned}%", f"%{cleaned}%", cleaned, limit),
+                    (*params, cleaned, f"%{cleaned}%", f"%{cleaned}%", cleaned, limit),
                 )
             rows = await cur.fetchall()
         return [_normalize_row(r) for r in rows]

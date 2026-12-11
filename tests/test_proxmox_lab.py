@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from neo_core.config import Settings
@@ -424,12 +425,123 @@ async def test_pve_lab_template_free_lxc_download_and_stack(tmp_path: Path) -> N
         assert stack["ok"] is True
         assert stack["created"][0]["type"] == "lxc"
         assert stack["created"][0]["name"] == "neo-lab-nginx-lab-proxy"
-        assert "password" in backend.lxc_create_calls[0]
+        assert stack["created"][0]["access_method_requested"] == "neo_lab_ed25519"
+        assert stack["created"][0]["access_verified"] is False
+        assert stack["created"][0]["ipv4"] == ["10.100.50.50"]
+        assert "ssh-public-keys" in backend.lxc_create_calls[0]
+        assert backend.lxc_create_calls[0]["ssh-public-keys"].startswith("ssh-ed25519 ")
         assert "tag=30" in backend.lxc_create_calls[0]["net0"]
 
         inv_text = (tmp_path / "ansible" / "labs" / "nginx-lab" / "hosts.yml").read_text()
         assert "10.100.50.50" in inv_text
 
+        key_info = orch.get_lab_ssh_key_info()
+        assert key_info["ok"] is True
+        assert key_info["fingerprint_sha256"].startswith("SHA256:")
+
         wipe = await orch.destroy_pool(confirmed=True)
         assert wipe["ok"] is True
         assert backend.deleted_vmids == [9000]
+
+
+@pytest.mark.parametrize(
+    ("public_key", "password", "auto_ssh_key", "expected_method"),
+    [
+        ("", "", True, "neo_lab_ed25519"),
+        ("", "example-test-value", False, "provided_password"),
+        ("", "", False, "generated_password"),
+        ("ssh-ed25519 test-key", "example-test-value", True, "ssh_public_keys"),
+    ],
+)
+async def test_lxc_reports_requested_method_only(
+    tmp_path: Path,
+    public_key: str,
+    password: str,
+    auto_ssh_key: bool,
+    expected_method: str,
+) -> None:
+    backend = _FakePVEBackend()
+    cfg = _lab_settings(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg,
+            ProtocolManager(),
+            workshop=WorkspaceWorkshop(cfg),
+            client=client,
+            task_poll_interval=0.01,
+        )
+        result = await orch.create_lxc(
+            name="test-debian",
+            ostemplate="local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst",
+            ssh_public_keys=public_key,
+            password=password,
+            auto_ssh_key=auto_ssh_key,
+        )
+    assert result["access_method_requested"] == expected_method
+    assert result["access_verified"] is False
+    assert "example-test-value" not in json.dumps(result)
+    assert "BEGIN OPENSSH PRIVATE KEY" not in json.dumps(result)
+    sent = backend.lxc_create_calls[0]
+    if public_key:
+        assert sent["ssh-public-keys"] == public_key
+        assert "password" not in sent
+        assert public_key not in json.dumps(result)
+    elif expected_method == "neo_lab_ed25519":
+        assert sent["ssh-public-keys"].startswith("ssh-ed25519 ")
+        assert "password" not in sent
+    elif password:
+        assert sent["password"] == password
+    else:
+        assert sent["password"] and sent["password"] not in json.dumps(result)
+
+
+async def test_resume_existing_lxc_inventory_after_dhcp(tmp_path: Path) -> None:
+    backend = _FakePVEBackend()
+    cfg = _lab_settings(tmp_path)
+    queries = 0
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal queries
+        if request.url.path.endswith("/9000/status/current"):
+            current = {"name": "neo-lab-debian", "status": "running"}
+            return httpx.Response(200, json={"data": current})
+        if request.url.path.endswith("/9000/interfaces"):
+            queries += 1
+            if queries <= 2:
+                return httpx.Response(200, json={"data": []})
+        return backend.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg,
+            ProtocolManager(),
+            workshop=WorkspaceWorkshop(cfg),
+            client=client,
+            task_poll_interval=0.01,
+        )
+        for name in ("debian", "another"):
+            await orch.create_lxc(
+                name=name,
+                ostemplate="local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst",
+                wait_seconds=0,
+            )
+        backend.pool_members[9000].pop("status")
+        backend.pool_members[9000].pop("name")
+        path = tmp_path / "ansible/labs/test-debian/hosts.yml"
+        path.parent.mkdir(parents=True)
+        path.write_text("previous inventory")
+        pending = await orch.export_ansible_inventory("test-debian", vmids=[9000], wait_seconds=0)
+        assert pending["status"] == "pending"
+        assert path.read_text() == "previous inventory"
+        registry = ToolRegistry(cfg, InMemoryStore(), ProtocolManager(), pve_lab=orch)
+        out, error = await registry.execute(
+            "pve_lab_provision",
+            {"action": "export_inventory", "lab_name": "test-debian", "vmids": [9000]},
+            session_id="test", model_used="test",
+        )
+        assert not error and json.loads(out)["ready"]
+        assert json.loads(out)["ssh_authentication"] == "not_checked"
+        hosts = yaml.safe_load(path.read_text())["all"]["children"]["neo_lab"]["hosts"]
+        assert list(hosts) == ["neo-lab-debian"]
+        assert hosts["neo-lab-debian"]["ansible_host"] == "10.100.50.50"
+        assert len(backend.lxc_create_calls) == 2

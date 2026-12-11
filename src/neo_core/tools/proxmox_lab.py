@@ -1429,7 +1429,7 @@ class ProxmoxLabOrchestrator:
             "boot": "order=scsi0",
             "net0": net0,
             "serial0": "socket",
-            "vga": "serial0",
+            "vga": "std",
             "ciuser": effective_user,
             "ipconfig0": effective_ipcfg,
         }

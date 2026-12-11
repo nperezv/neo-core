@@ -611,11 +611,13 @@ class ToolRegistry:
             ToolDefinition(
                 name="awx_manage",
                 description=(
-                    "Create AWX inventories/hosts, create/sync SCM projects, create Machine "
-                    "credentials (including securely from the managed Lab Ed25519 SSH key), create "
-                    "Job Templates, launch Jobs, or wait/follow a running job until completion. "
-                    "Creating credentials/projects/templates and launching jobs require explicit "
-                    "user confirmation (confirmed=true) and NEO_AWX_ALLOW_WRITE=true."
+                    "Manage AWX resources: create/delete inventories (`create_inventory`, "
+                    "`delete_inventory`), add hosts, create/sync/delete SCM projects, create "
+                    "Machine credentials (including securely from neo_lab_ed25519), create/delete "
+                    "Job Templates (`create_template`, `delete_template`), and launch/wait Jobs. "
+                    "Creating credentials/projects/templates, launching jobs, and deleting any "
+                    "AWX resource require explicit user confirmation (confirmed=true) and "
+                    "NEO_AWX_ALLOW_WRITE=true."
                 ),
                 input_schema={
                     "type": "object",
@@ -804,8 +806,9 @@ class ToolRegistry:
                 name="pve_lab_provision",
                 description=(
                     "Provision Proxmox lab guests without pre-built VM templates (download_vztmpl, "
-                    "create_lxc) or clone existing templates (clone, stack), plus export Ansible "
-                    "inventory to /workspace/ansible/labs/."
+                    "create_lxc) or clone existing templates (clone, stack), plus export or "
+                    "delete workspace Ansible lab inventories under /workspace/ansible/labs/ "
+                    "(`export_inventory`, `delete_inventory` with confirmed=true)."
                 ),
                 input_schema={
                     "type": "object",

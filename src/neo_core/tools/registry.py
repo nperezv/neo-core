@@ -292,6 +292,23 @@ class ToolRegistry:
                 },
             ),
             ToolDefinition(
+                name="delete_project",
+                description=(
+                    "Permanently delete one NEO project (or all non-General projects with "
+                    "delete_all=true), cleaning its database record, memories, chat history, and "
+                    "/workspace/projects/<slug>/ directory. Requires explicit confirmation "
+                    "(confirmed=true)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "name_or_slug": {"type": "string"},
+                        "delete_all": {"type": "boolean"},
+                        "confirmed": {"type": "boolean"},
+                    },
+                },
+            ),
+            ToolDefinition(
                 name="list_projects",
                 description=(
                     "List NEO personal mission/workspace projects (distinct from AWX SCM projects)."
@@ -1126,6 +1143,61 @@ class ToolRegistry:
                 "archived": archive,
                 "active_project": None,
             }
+
+        if name == "delete_project":
+            confirmed = bool(args.get("confirmed", False))
+            delete_all = bool(args.get("delete_all", False))
+            target_input = str(args.get("name_or_slug") or "").strip()
+            all_rows = await self._store.list_projects(status=None, include_legacy=True)
+            if delete_all:
+                targets = list(all_rows)
+            elif target_input:
+                matches = [
+                    p
+                    for p in all_rows
+                    if p["slug"].lower() == target_input.lower()
+                    or p["name"].strip().lower() == target_input.lower()
+                ]
+                if not matches:
+                    try:
+                        norm = normalize_project_slug(target_input)
+                        matches = [p for p in all_rows if p["slug"] == norm]
+                    except ValueError:
+                        matches = []
+                targets = matches
+            else:
+                raise ValueError("Provide name_or_slug or set delete_all=true.")
+
+            if not targets:
+                return {"ok": False, "error": "No matching project(s) found to delete."}
+
+            if not confirmed:
+                return {
+                    "ok": False,
+                    "requires_confirmation": True,
+                    "action": "delete_project",
+                    "targets": [
+                        {"slug": p["slug"], "name": p["name"], "status": p.get("status")}
+                        for p in targets
+                    ],
+                    "message": (
+                        "Deleting project(s) permanently removes database records, memories, "
+                        "chat history, and workspace project folders. Confirm with confirmed=true."
+                    ),
+                }
+
+            deleted: list[dict[str, Any]] = []
+            for item in targets:
+                res = await self._store.delete_project(item["slug"])
+                if not str(item["slug"]).startswith("private:"):
+                    try:
+                        res["files_removed"] = self._workshop.delete_project_dir(item["slug"])
+                    except ValueError:
+                        res["files_removed"] = False
+                else:
+                    res["files_removed"] = False
+                deleted.append(res)
+            return {"ok": True, "deleted": deleted}
 
         if name == "list_projects":
             status_filter = None if bool(args.get("include_archived", False)) else "active"

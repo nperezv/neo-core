@@ -77,6 +77,20 @@ class WorkspaceWorkshop:
             raise ValueError("Project workspace must remain confined inside workspace_root.")
         return child
 
+    def delete_project_dir(self, project_slug: str) -> bool:
+        """Remove a confined /workspace/projects/<slug>/ directory safely if present."""
+        clean_slug = normalize_project_slug(project_slug)
+        base = (self._sandbox_root / "projects").resolve()
+        target = (base / clean_slug).resolve()
+        if target.parent != base or not target.is_relative_to(self._sandbox_root):
+            raise ValueError("Refusing to delete directory outside projects/ root.")
+        if target.is_symlink():
+            raise ValueError("Refusing to delete symlinked project directory.")
+        if target.exists() and target.is_dir():
+            shutil.rmtree(target)
+            return True
+        return False
+
     def _lab_secrets_dir(self) -> Path:
         configured = self._settings.lab_secrets_dir.strip()
         target = (

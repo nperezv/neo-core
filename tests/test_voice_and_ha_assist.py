@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from neo_core.config import Settings
+from neo_core.db.store import InMemoryStore
 from neo_core.llm.router import LLMResponse, TokenUsage
 from neo_core.main import create_app
 from neo_core.tools.home_assistant import HomeAssistantClient
@@ -492,7 +493,13 @@ def test_chat_stream_sse_joins_multi_sentence_audio_and_casts_early(monkeypatch)
 def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> None:
     from neo_core.llm.router import ToolCall
 
-    cfg = Settings(llm_api_key="sk-ant-test", ha_token="", tts_enabled=True)
+    cfg = Settings(
+        llm_api_key="sk-ant-test",
+        ha_token="",
+        tts_enabled=True,
+        awx_url="http://awx.local",
+        awx_token="tok",
+    )
     synth = DummySynthesizer()
     app = create_app(cfg, synthesizer=synth, enable_background=False)
 
@@ -507,8 +514,8 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
                 tool_calls=[
                     ToolCall(
                         id="call_awx_1",
-                        name="awx_inspect",
-                        arguments={"action": "ping"},
+                        name="awx_manage",
+                        arguments={"action": "sync_project", "project_id": 6},
                     )
                 ],
                 model="claude-haiku-5-5",
@@ -516,7 +523,7 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
                 usage=TokenUsage(),
             )
         cb = kwargs.get("on_text_delta")
-        final = "AWX conectado, señor."
+        final = "Proyecto sincronizado, señor."
         if cb:
             await cb(final)
         return LLMResponse(
@@ -527,18 +534,18 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
             usage=TokenUsage(),
         )
 
-    async def fake_ping():
-        return {"ok": True, "version": "24.6.1"}
+    async def fake_sync(project_id: int, **kwargs):
+        return {"ok": True, "project_id": project_id, "status": "successful"}
 
     with TestClient(app) as client:
         container = client.app.state.container
         monkeypatch.setattr(container.router, "complete_stream", fake_stream)
-        monkeypatch.setattr(container.awx, "ping", fake_ping)
+        monkeypatch.setattr(container.awx, "sync_project", fake_sync)
 
         with client.stream(
             "POST",
             "/v1/chat/stream",
-            json={"message": "Comprueba AWX", "speak_mode": "browser"},
+            json={"message": "Sincroniza el proyecto AWX", "speak_mode": "browser"},
         ) as resp:
             assert resp.status_code == 200
             events = [
@@ -555,3 +562,33 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
     assert len(audio_events) == 2
     assert types.index("ack") < types.index("done")
     assert types.index("audio") < events.index(next(e for e in events if e["type"] == "done"))
+
+
+async def test_cast_serialized_prevents_ack_cutoffs() -> None:
+    from neo_core.main import AppContainer
+
+    cfg = Settings(
+        llm_api_key="",
+        ha_url="http://ha.local",
+        ha_token="tok",
+        ha_media_player="media_player.mi_smart_speaker_lite1372",
+        tts_enabled=True,
+    )
+    container = AppContainer(cfg, store=InMemoryStore(), synthesizer=DummySynthesizer())
+    timestamps: list[tuple[str, float]] = []
+
+    class _FakeHA:
+        async def play_audio_url(self, target: str, url: str) -> None:
+            timestamps.append((url, asyncio.get_running_loop().time()))
+
+    container.ha = _FakeHA()  # type: ignore[assignment]
+    container._rebuild_runtime_services()
+
+    container.dispatch_house_speaker("Conectando con AWX, señor.", reserve_seconds=0.15)
+    clip_id, _, _ = container.broadcaster.prepare_clip("Resultado completo.")
+    assert clip_id is not None
+    container.dispatch_clip_cast(clip_id)
+
+    await asyncio.gather(*list(container._bg_tasks))
+    assert len(timestamps) == 2
+    assert (timestamps[1][1] - timestamps[0][1]) >= 0.12

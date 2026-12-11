@@ -62,9 +62,12 @@ class NeoStore(Protocol):
         repo_path: str = "",
         status: str = "active",
     ) -> dict[str, Any]: ...
-    async def list_projects(self, status: str | None = "active") -> list[dict[str, Any]]: ...
+    async def list_projects(
+        self, status: str | None = "active", *, include_legacy: bool = False
+    ) -> list[dict[str, Any]]: ...
 
     async def find_project(self, identifier: str) -> dict[str, Any] | None: ...
+    async def delete_project(self, slug: str) -> dict[str, Any]: ...
     async def project_session(self, session_id: str) -> dict[str, Any]: ...
     async def set_project_session(self, session_id: str, slug: str | None) -> None: ...
 
@@ -230,11 +233,13 @@ class InMemoryStore:
         self.projects[slug] = record
         return dict(record)
 
-    async def list_projects(self, status: str | None = "active") -> list[dict[str, Any]]:
+    async def list_projects(
+        self, status: str | None = "active", *, include_legacy: bool = False
+    ) -> list[dict[str, Any]]:
         items = [
             p
             for p in self.projects.values()
-            if not str(p.get("slug", "")).startswith("private:")
+            if include_legacy or not str(p.get("slug", "")).startswith("private:")
         ]
         if status:
             items = [p for p in items if p["status"] == status]
@@ -274,6 +279,32 @@ class InMemoryStore:
             ):
                 return dict(proj)
         return None
+
+    async def delete_project(self, slug: str) -> dict[str, Any]:
+        proj = self.projects.pop(slug, None)
+        if proj is None:
+            return {"deleted": False, "slug": slug}
+        for state in self.project_sessions.values():
+            if state.get("slug") == slug:
+                state["slug"] = None
+        before_mems = len(self.memories)
+        self.memories = [m for m in self.memories if m.get("project_slug") != slug]
+        hist_prefix = f"project:{slug}"
+        legacy_prefix = f"project/{proj['id']}/"
+        before_msgs = len(self.chat_history)
+        self.chat_history = [
+            m
+            for m in self.chat_history
+            if m.get("session_id") != hist_prefix
+            and not str(m.get("session_id", "")).startswith(legacy_prefix)
+        ]
+        return {
+            "deleted": True,
+            "slug": slug,
+            "name": proj["name"],
+            "memories_deleted": before_mems - len(self.memories),
+            "messages_deleted": before_msgs - len(self.chat_history),
+        }
 
     async def project_session(self, session_id: str) -> dict[str, Any]:
         slug = self.project_sessions.get(session_id, {}).get("slug")
@@ -566,21 +597,35 @@ class PostgresStore:
             row = await cur.fetchone()
         return _normalize_row(row) if row else {}
 
-    async def list_projects(self, status: str | None = "active") -> list[dict[str, Any]]:
+    async def list_projects(
+        self, status: str | None = "active", *, include_legacy: bool = False
+    ) -> list[dict[str, Any]]:
         pool = self._require_pool()
+        legacy_filter = "" if include_legacy else "slug NOT LIKE 'private:%%'"
         async with pool.connection() as conn:
-            if status:
+            if status and legacy_filter:
                 cur = await conn.execute(
                     "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
                     "FROM neo_v3.projects WHERE status = %s AND slug NOT LIKE 'private:%%' "
                     "ORDER BY updated_at DESC",
                     (status,),
                 )
-            else:
+            elif status:
+                cur = await conn.execute(
+                    "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
+                    "FROM neo_v3.projects WHERE status = %s ORDER BY updated_at DESC",
+                    (status,),
+                )
+            elif legacy_filter:
                 cur = await conn.execute(
                     "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
                     "FROM neo_v3.projects WHERE slug NOT LIKE 'private:%%' "
                     "ORDER BY updated_at DESC"
+                )
+            else:
+                cur = await conn.execute(
+                    "SELECT id, slug, name, description, repo_path, status, created_at, updated_at "
+                    "FROM neo_v3.projects ORDER BY updated_at DESC"
                 )
             rows = await cur.fetchall()
         return [_normalize_row(r) for r in rows]
@@ -629,6 +674,38 @@ class PostgresStore:
             )
             row = await cur.fetchone()
         return _normalize_row(row) if row else None
+
+    async def delete_project(self, slug: str) -> dict[str, Any]:
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            pcur = await conn.execute(
+                "SELECT id, slug, name FROM neo_v3.projects WHERE slug = %s",
+                (slug,),
+            )
+            prow = await pcur.fetchone()
+            if not prow:
+                return {"deleted": False, "slug": slug}
+            pid = int(prow["id"])
+            await conn.execute(
+                "UPDATE neo_v3.project_sessions SET project_slug = NULL WHERE project_slug = %s",
+                (slug,),
+            )
+            mcur = await conn.execute(
+                "DELETE FROM neo_v3.memories WHERE project_id = %s",
+                (pid,),
+            )
+            ccur = await conn.execute(
+                "DELETE FROM neo_v3.chat_history WHERE session_id = %s OR session_id LIKE %s",
+                (f"project:{slug}", f"project/{pid}/%"),
+            )
+            await conn.execute("DELETE FROM neo_v3.projects WHERE id = %s", (pid,))
+        return {
+            "deleted": True,
+            "slug": slug,
+            "name": str(prow["name"]),
+            "memories_deleted": mcur.rowcount or 0,
+            "messages_deleted": ccur.rowcount or 0,
+        }
 
     async def project_session(self, session_id: str) -> dict[str, Any]:
         async with self._require_pool().connection() as conn:

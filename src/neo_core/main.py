@@ -6,7 +6,7 @@ import logging
 import re
 import time as time_mod
 import uuid
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import datetime
@@ -39,6 +39,7 @@ from neo_core.voice.tts import (
     Synthesizer,
     TurnAudioStream,
     VoiceBroadcaster,
+    clean_text_for_speech,
     split_ready_sentences,
 )
 
@@ -234,8 +235,32 @@ class AppContainer:
         )
         self.clips = AudioClipStore()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._cast_lock = asyncio.Lock()
+        self._cast_busy_until = 0.0
         self.broadcaster = VoiceBroadcaster(settings, self.tts, self.clips, self.ha)
         self._rebuild_runtime_services()
+
+    @staticmethod
+    def _estimate_cast_seconds(text: str) -> float:
+        spoken = clean_text_for_speech(text)
+        if not spoken:
+            return 0.0
+        return max(2.6, min(len(spoken) * 0.085 + 1.1, 12.0))
+
+    async def _cast_serialized(
+        self,
+        coro_fn: Callable[[], Awaitable[dict[str, object]]],
+        *,
+        reserve_seconds: float = 0.0,
+    ) -> dict[str, object]:
+        async with self._cast_lock:
+            now = asyncio.get_running_loop().time()
+            if self._cast_busy_until > now:
+                await asyncio.sleep(self._cast_busy_until - now)
+            res = await coro_fn()
+            if res.get("ok") and reserve_seconds > 0:
+                self._cast_busy_until = asyncio.get_running_loop().time() + reserve_seconds
+            return res
 
     def _track_bg(self, coro: Awaitable[Any], *, name: str) -> None:
         async def _runner() -> None:
@@ -269,7 +294,7 @@ class AppContainer:
                 await asyncio.sleep(min(delay_seconds, 2.5))
             return await self.broadcaster.cast_clip_id(clip_id)
 
-        self._track_bg(_cast(), name=f"cast-{clip_id[:8]}")
+        self._track_bg(self._cast_serialized(_cast), name=f"cast-{clip_id[:8]}")
         return {
             "ok": True,
             "queued": True,
@@ -277,7 +302,9 @@ class AppContainer:
             "audio_url": self.broadcaster.public_clip_url(clip_id),
         }
 
-    def dispatch_house_speaker(self, text: str) -> dict[str, object]:
+    def dispatch_house_speaker(
+        self, text: str, *, reserve_seconds: float | None = None
+    ) -> dict[str, object]:
         """Queue non-blocking speaker playback so HTTP chat replies return immediately."""
         target, err = self._check_speaker_ready()
         if err is not None or target is None:
@@ -288,8 +315,16 @@ class AppContainer:
 
         # Ensure synthesis begins immediately and shares any in-flight browser task.
         self.broadcaster.prepare_clip(text)
+        hold = (
+            self._estimate_cast_seconds(text)
+            if reserve_seconds is None
+            else max(0.0, float(reserve_seconds))
+        )
         self._track_bg(
-            self.broadcaster.speak_on_house_speaker(text),
+            self._cast_serialized(
+                lambda: self.broadcaster.speak_on_house_speaker(text),
+                reserve_seconds=hold,
+            ),
             name=f"cast-{clip_id[:8]}",
         )
         return {
@@ -548,13 +583,24 @@ def create_app(
             turn_audio = TurnAudioStream(container.broadcaster)
             speaker_cast: dict[str, object] | None = None
             ack_sent = False
-            ack_cast_ready_at = 0.0
             turn_done = False
             has_delta_text = False
+            active_tool: str | None = None
             ack_task: asyncio.Task[None] | None = None
+            heavy_ack_tools = frozenset(
+                {
+                    "pve_lab_provision",
+                    "pve_lab_lifecycle",
+                    "awx_manage",
+                    "sandbox_run",
+                    "spawn_background_job",
+                    "web_search",
+                    "fetch_url",
+                }
+            )
 
             async def _emit_voice_ack(phrase: str) -> None:
-                nonlocal ack_sent, ack_cast_ready_at
+                nonlocal ack_sent
                 if not wants_voice or ack_sent or turn_done or turn_audio.started:
                     return
                 ack_sent = True
@@ -566,7 +612,6 @@ def create_app(
                     )
                 if clip_id and wants_speaker:
                     container.dispatch_house_speaker(phrase)
-                    ack_cast_ready_at = asyncio.get_running_loop().time() + 1.8
 
             async def _ack_watchdog() -> None:
                 try:
@@ -577,7 +622,7 @@ def create_app(
                         and not turn_audio.started
                         and not has_delta_text
                     ):
-                        await _emit_voice_ack(_voice_ack_phrase(None))
+                        await _emit_voice_ack(_voice_ack_phrase(active_tool))
                 except asyncio.CancelledError:
                     return
 
@@ -593,19 +638,11 @@ def create_app(
                             {"type": "audio", "index": 1 if ack_sent else 0, "url": url}
                         )
                     if wants_speaker:
-                        delay = max(
-                            0.0, ack_cast_ready_at - asyncio.get_running_loop().time()
-                        )
-                        speaker_cast = (
-                            container.dispatch_clip_cast(
-                                turn_audio.turn_id, delay_seconds=delay
-                            )
-                            if delay > 0
-                            else container.dispatch_clip_cast(turn_audio.turn_id)
-                        )
+                        speaker_cast = container.dispatch_clip_cast(turn_audio.turn_id)
 
             async def _on_tool(tool_name: str) -> None:
-                nonlocal sentence_buf
+                nonlocal sentence_buf, active_tool
+                active_tool = tool_name
                 if sentence_buf.strip() and wants_voice:
                     await _push_voice_segment(sentence_buf.strip())
                 sentence_buf = ""
@@ -614,9 +651,7 @@ def create_app(
                     wants_voice
                     and not ack_sent
                     and not turn_audio.started
-                    and tool_name.startswith(
-                        ("pve_lab_", "awx_", "web_", "fetch_", "sandbox_", "spawn_")
-                    )
+                    and tool_name in heavy_ack_tools
                 ):
                     await _emit_voice_ack(_voice_ack_phrase(tool_name))
 

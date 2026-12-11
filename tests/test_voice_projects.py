@@ -241,3 +241,28 @@ def test_project_chat_stream_and_projects_endpoints_preserve_voice(
         clip_path = audio_ev["url"].removeprefix("http://localhost:8080")
         clip_res = client.get(clip_path)
         assert clip_res.status_code in {200, 206}
+
+        # delete_project requires confirmation, then cleans DB + legacy private slugs + folder
+        gate_out, err = asyncio.run(
+            container.tools.execute(
+                "delete_project",
+                {"delete_all": True, "confirmed": False},
+                session_id="hud_main",
+                model_used="test",
+            )
+        )
+        assert not err and json.loads(gate_out)["requires_confirmation"] is True
+
+        container.workshop.for_project("atlas").write_file("tmp.txt", "bye")
+        del_out, err = asyncio.run(
+            container.tools.execute(
+                "delete_project",
+                {"delete_all": True, "confirmed": True},
+                session_id="hud_main",
+                model_used="test",
+            )
+        )
+        assert not err and len(json.loads(del_out)["deleted"]) == 2
+        assert not (tmp_path / "workspace" / "projects" / "atlas").exists()
+        rem = client.get("/v1/projects", params={"include_archived": True}).json()
+        assert rem["projects"] == []

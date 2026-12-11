@@ -26,6 +26,7 @@ from neo_core.core.protocols import ConfirmationRequiredError, ProtocolManager
 from neo_core.core.scheduler import NeoScheduler, ProactiveNotification
 from neo_core.db.store import InMemoryStore, NeoStore, PostgresStore
 from neo_core.llm.router import ImageAttachment, LLMRouter
+from neo_core.tools.awx import AWXClient
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.registry import ToolRegistry
 from neo_core.tools.watchdog import InfraWatchdog, ProbeIssue
@@ -262,6 +263,7 @@ class AppContainer:
     def _rebuild_runtime_services(self) -> None:
         self.broadcaster = VoiceBroadcaster(self.settings, self.tts, self.clips, self.ha)
         self.workshop = WorkspaceWorkshop(self.settings)
+        self.awx = AWXClient(self.settings)
         self.watchdog = InfraWatchdog(
             self.settings,
             self.store,
@@ -277,6 +279,7 @@ class AppContainer:
             self.broadcaster,
             watchdog=self.watchdog,
             workshop=self.workshop,
+            awx=self.awx,
         )
         self.agent = NeoAgent(
             self.settings, self.store, self.router, self.protocols, self.tools, self.ha
@@ -423,6 +426,7 @@ def create_app(
                 "searxng_configured": bool(cfg.searxng_url.strip()),
                 "watchdog_enabled": cfg.watchdog_enabled,
                 "pve_configured": cfg.pve_configured,
+                "awx_configured": cfg.awx_configured,
                 "docker_socket_available": Path(cfg.docker_socket_path).exists(),
                 "sandbox_socket_available": Path(cfg.sandbox_socket_path).exists(),
                 "workspace_root": str(container.workshop.root),
@@ -749,6 +753,20 @@ def create_app(
         except Exception as exc:
             projects = [{"error": str(exc)}]
         return {**health, "entries": projects}
+
+    @app.get("/v1/awx/status")
+    async def get_awx_status() -> dict[str, object]:
+        if not cfg.awx_configured:
+            return {
+                "ok": False,
+                "configured": False,
+                "error": "AWX is not configured (set NEO_AWX_URL and token/credentials in .env).",
+            }
+        try:
+            ping = await container.awx.ping()
+            return {"configured": True, **ping}
+        except Exception as exc:
+            return {"ok": False, "configured": True, "error": str(exc)}
 
     @app.get("/v1/notifications")
     async def get_notifications() -> dict[str, object]:

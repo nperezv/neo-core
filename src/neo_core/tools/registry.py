@@ -16,6 +16,7 @@ from neo_core.core.protocols import (
 )
 from neo_core.db.store import NeoStore
 from neo_core.llm.router import ToolDefinition
+from neo_core.tools.awx import AWXClient, audit_ansible_playbook, scaffold_awx_bundle
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.watchdog import InfraWatchdog
 from neo_core.tools.weather import fetch_weather
@@ -41,6 +42,7 @@ class ToolRegistry:
         broadcaster: VoiceBroadcaster | None = None,
         watchdog: InfraWatchdog | None = None,
         workshop: WorkspaceWorkshop | None = None,
+        awx: AWXClient | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -49,6 +51,7 @@ class ToolRegistry:
         self._broadcaster = broadcaster
         self._watchdog = watchdog
         self._workshop = workshop or WorkspaceWorkshop(settings)
+        self._awx = awx or AWXClient(settings)
         self._tz = ZoneInfo(settings.timezone)
 
     def definitions(self) -> list[ToolDefinition]:
@@ -489,6 +492,89 @@ class ToolRegistry:
                     "required": ["command"],
                 },
             ),
+            ToolDefinition(
+                name="awx_inspect",
+                description=(
+                    "Strictly read-only query against the configured AWX / Ansible Automation "
+                    "Controller API (ping, templates, template_detail, inventories, hosts, "
+                    "projects, jobs, job_log)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "ping",
+                                "templates",
+                                "template_detail",
+                                "inventories",
+                                "hosts",
+                                "projects",
+                                "jobs",
+                                "job_log",
+                            ],
+                        },
+                        "template_id": {"type": "integer", "minimum": 1},
+                        "inventory_id": {"type": "integer", "minimum": 1},
+                        "job_id": {"type": "integer", "minimum": 1},
+                        "search": {"type": "string"},
+                        "status": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                        "tail_lines": {"type": "integer", "minimum": 10, "maximum": 300},
+                    },
+                    "required": ["action"],
+                },
+            ),
+            ToolDefinition(
+                name="awx_audit_playbook",
+                description=(
+                    "Audit Ansible playbook/vars YAML for syntax errors, plaintext Vault secret "
+                    "leaks, missing FQCN modules, and non-idempotent shell/command tasks."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string"},
+                        "workspace_path": {"type": "string"},
+                    },
+                },
+            ),
+            ToolDefinition(
+                name="awx_scaffold_bundle",
+                description=(
+                    "Generate an idempotent AWX playbook, survey_spec.json, and Ansible Vault "
+                    "example under ansible/<slug>/ in /workspace."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "slug": {"type": "string"},
+                        "name": {"type": "string"},
+                        "hosts": {"type": "string"},
+                        "description": {"type": "string"},
+                        "become": {"type": "boolean"},
+                        "overwrite": {"type": "boolean"},
+                        "survey_vars": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "variable": {"type": "string"},
+                                    "question_name": {"type": "string"},
+                                    "question_description": {"type": "string"},
+                                    "type": {"type": "string"},
+                                    "required": {"type": "boolean"},
+                                    "default": {},
+                                    "choices": {"type": "string"},
+                                },
+                                "required": ["variable"],
+                            },
+                        },
+                    },
+                    "required": ["slug", "name"],
+                },
+            ),
         ]
 
     async def execute(
@@ -799,6 +885,60 @@ class ToolRegistry:
                 command=args["command"],
                 cwd=args.get("cwd", "."),
                 timeout_seconds=args.get("timeout_seconds"),
+            )
+
+        if name == "awx_inspect":
+            act = args["action"]
+            if act == "ping":
+                return await self._awx.ping()
+            if act == "templates":
+                return await self._awx.list_job_templates(
+                    search=args.get("search", ""), limit=int(args.get("limit", 25))
+                )
+            if act == "template_detail":
+                return await self._awx.get_job_template_detail(int(args["template_id"]))
+            if act == "inventories":
+                return await self._awx.list_inventories(
+                    search=args.get("search", ""), limit=int(args.get("limit", 25))
+                )
+            if act == "hosts":
+                return await self._awx.list_inventory_hosts(
+                    int(args["inventory_id"]),
+                    search=args.get("search", ""),
+                    limit=int(args.get("limit", 50)),
+                )
+            if act == "projects":
+                return await self._awx.list_projects(
+                    search=args.get("search", ""), limit=int(args.get("limit", 25))
+                )
+            if act == "jobs":
+                return await self._awx.list_jobs(
+                    status=args.get("status", ""), limit=int(args.get("limit", 20))
+                )
+            if act == "job_log":
+                return await self._awx.get_job_log(
+                    int(args["job_id"]), tail_lines=int(args.get("tail_lines", 120))
+                )
+            raise ValueError(f"Unsupported AWX action: {act!r}")
+
+        if name == "awx_audit_playbook":
+            ws_path = str(args.get("workspace_path", "")).strip()
+            raw_content = str(args.get("content", "")).strip()
+            if ws_path:
+                _, file_text = self._workshop.read_raw_text(ws_path)
+                return audit_ansible_playbook(file_text, source_name=ws_path)
+            return audit_ansible_playbook(raw_content, source_name="inline_playbook.yml")
+
+        if name == "awx_scaffold_bundle":
+            return scaffold_awx_bundle(
+                self._workshop,
+                slug=args["slug"],
+                name=args["name"],
+                hosts=args.get("hosts", "all"),
+                description=args.get("description", ""),
+                survey_vars=args.get("survey_vars"),
+                become=bool(args.get("become", True)),
+                overwrite=bool(args.get("overwrite", False)),
             )
 
         raise ValueError(f"Unknown tool: {name!r}")

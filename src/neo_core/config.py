@@ -187,6 +187,14 @@ class Settings(BaseSettings):
     sandbox_timeout_seconds: int = Field(default=30, ge=5, le=120)
     sandbox_allow_local_fallback: bool = False
 
+    # AWX / Ansible Copilot (Mark II: Read-only API inspection)
+    awx_url: str = ""
+    awx_token: str = ""
+    awx_username: str = ""
+    awx_password: str = ""
+    awx_verify_ssl: bool = False
+    awx_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
+
     @field_validator("quiet_hours_start", "quiet_hours_end", mode="before")
     @classmethod
     def _validate_hhmm(cls, value: str | time) -> time:
@@ -246,6 +254,22 @@ class Settings(BaseSettings):
             and secret
             and "replace" not in secret
         )
+
+    @property
+    def awx_configured(self) -> bool:
+        """Return True when AWX URL and non-placeholder credentials are configured."""
+        if not self.awx_url.strip():
+            return False
+        token = self.awx_token.strip().lower()
+        has_token = bool(token and "replace" not in token and "reemplazar" not in token)
+        pwd = self.awx_password.strip().lower()
+        has_basic = bool(
+            self.awx_username.strip()
+            and pwd
+            and "replace" not in pwd
+            and "reemplazar" not in pwd
+        )
+        return has_token or has_basic
 
     @property
     def watched_ha_entities(self) -> list[str]:

@@ -173,6 +173,16 @@ class WorkspaceWorkshop:
             "truncated": truncated,
         }
 
+    def read_raw_text(self, path: str) -> tuple[Path, str]:
+        """Read bounded UTF-8 text from a confined workspace file."""
+        target = self._resolve_path(path, allow_root=False, must_exist=True, must_be_file=True)
+        if target.stat().st_size > _MAX_READ_FILE_BYTES:
+            raise ValueError(f"File exceeds maximum readable size ({_MAX_READ_FILE_BYTES} bytes).")
+        raw_bytes = target.read_bytes()
+        if b"\x00" in raw_bytes[:4096]:
+            raise ValueError("Cannot read binary file as UTF-8 text.")
+        return target, raw_bytes.decode("utf-8", errors="replace")
+
     def read_file(
         self,
         path: str,
@@ -181,16 +191,7 @@ class WorkspaceWorkshop:
         end_line: int = 200,
     ) -> dict[str, Any]:
         """Read a bounded 1-based line range from a UTF-8 text file in workspace."""
-        target = self._resolve_path(path, allow_root=False, must_exist=True, must_be_file=True)
-        size = target.stat().st_size
-        if size > _MAX_READ_FILE_BYTES:
-            raise ValueError(f"File exceeds maximum readable size ({_MAX_READ_FILE_BYTES} bytes).")
-
-        raw_bytes = target.read_bytes()
-        if b"\x00" in raw_bytes[:4096]:
-            raise ValueError("Cannot read binary file as UTF-8 text.")
-
-        text = raw_bytes.decode("utf-8", errors="replace")
+        target, text = self.read_raw_text(path)
         lines = text.splitlines()
         total = len(lines)
         start = max(1, int(start_line))

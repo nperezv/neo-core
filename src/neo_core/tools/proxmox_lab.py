@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import re
 import secrets
 from typing import Any
@@ -25,6 +26,7 @@ _IMPORT_VOL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*:import/[a-zA-Z0-9._-]+
 _TPL_FILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]+$")
 _MAC_RE = re.compile(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
 _POWER_ACTIONS: frozenset[str] = frozenset({"start", "shutdown", "stop", "reboot"})
+logger = logging.getLogger(__name__)
 
 _CLOUD_IMAGE_CATALOG: dict[str, dict[str, str]] = {
     "debian12": {
@@ -631,16 +633,17 @@ class ProxmoxLabOrchestrator:
 
     async def _lookup_opnsense_ipv4(
         self, macs: list[str], guest_name: str
-    ) -> tuple[list[str], str]:
+    ) -> tuple[list[str], str, str]:
         """Fallback IP discovery via OPNsense ARP table and DHCPv4 leases."""
         if not self._settings.opnsense_configured:
-            return [], ""
+            return [], "", ""
         mac_set = {m.lower() for m in macs if m}
         name_lower = guest_name.strip().lower()
         base = self._settings.opnsense_url.rstrip("/")
         auth = (self._settings.opnsense_api_key.strip(), self._settings.opnsense_api_secret.strip())
 
-        async def _query(client: httpx.AsyncClient) -> tuple[list[str], str]:
+        async def _query(client: httpx.AsyncClient) -> tuple[list[str], str, str]:
+            errors: list[str] = []
             arp_resp = await client.get(f"{base}/api/diagnostics/interface/get_arp", auth=auth)
             if arp_resp.is_success:
                 rows = arp_resp.json()
@@ -654,7 +657,9 @@ class ProxmoxLabOrchestrator:
                         if mac and mac in mac_set and ip:
                             found.append(ip)
                     if found:
-                        return list(dict.fromkeys(found)), "opnsense_arp"
+                        return list(dict.fromkeys(found)), "opnsense_arp", ""
+            else:
+                errors.append(f"get_arp HTTP {arp_resp.status_code}")
 
             lease_resp = await client.post(
                 f"{base}/api/dhcpv4/leases/searchLease",
@@ -671,8 +676,10 @@ class ProxmoxLabOrchestrator:
                     if ip and ((mac and mac in mac_set) or (name_lower and host == name_lower)):
                         found.append(ip)
                 if found:
-                    return list(dict.fromkeys(found)), "opnsense_dhcp"
-            return [], ""
+                    return list(dict.fromkeys(found)), "opnsense_dhcp", ""
+            else:
+                errors.append(f"searchLease HTTP {lease_resp.status_code}")
+            return [], "", "; ".join(errors)
 
         try:
             if self._opnsense_client is not None:
@@ -682,8 +689,9 @@ class ProxmoxLabOrchestrator:
                 timeout=8.0,
             ) as client:
                 return await _query(client)
-        except Exception:
-            return [], ""
+        except Exception as exc:
+            logger.warning("OPNsense IP lookup failed: %s", exc)
+            return [], "", str(exc)
 
     def get_lab_ssh_key_info(self) -> dict[str, Any]:
         """Inspect or initialize the dedicated NEO Lab Ed25519 public key (never private key)."""
@@ -765,18 +773,20 @@ class ProxmoxLabOrchestrator:
                 "ip_source": "proxmox",
             }
 
+        opn_err = ""
         if self._settings.opnsense_configured:
             try:
                 cfg = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config") or {}
-            except Exception:
+            except Exception as exc:
                 cfg = {}
+                opn_err = f"pve_config: {exc}"
             macs: list[str] = []
             for key, val in cfg.items():
                 if str(key).startswith("net"):
                     m = _MAC_RE.search(str(val))
                     if m:
                         macs.append(m.group(1).lower())
-            opn_ips, source = await self._lookup_opnsense_ipv4(macs, name)
+            opn_ips, source, lookup_err = await self._lookup_opnsense_ipv4(macs, name)
             if opn_ips:
                 return {
                     "ok": True,
@@ -786,6 +796,8 @@ class ProxmoxLabOrchestrator:
                     "ipv4": opn_ips,
                     "ip_source": source,
                 }
+            if lookup_err:
+                opn_err = lookup_err
 
         res: dict[str, Any] = {
             "ok": True,
@@ -795,6 +807,8 @@ class ProxmoxLabOrchestrator:
             "ipv4": [],
             "opnsense_configured": self._settings.opnsense_configured,
         }
+        if opn_err:
+            res["opnsense_error"] = opn_err
         if raw_err:
             res["note"] = f"Interfaces unavailable yet ({raw_err})"
         elif not self._settings.opnsense_configured:
@@ -1405,6 +1419,7 @@ class ProxmoxLabOrchestrator:
             "name": vm_name,
             "pool": self._settings.pve_lab_pool.strip(),
             "ostype": "l26",
+            "cpu": "x86-64-v2-AES",
             "cores": str(max(1, min(int(cores), 16))),
             "memory": str(max(256, min(int(memory_mb), 65536))),
             "agent": "enabled=1",

@@ -763,6 +763,7 @@ async def test_cloud_init_vm_and_opnsense_ip_fallback(tmp_path: Path) -> None:
         assert vm["ipv4"] == ["10.100.30.177"]
         assert "%20" in backend.qemu_create_calls[0]["sshkeys"]
         assert "+" not in backend.qemu_create_calls[0]["sshkeys"]
+        assert backend.qemu_create_calls[0]["cpu"] == "x86-64-v2-AES"
         assert backend.qemu_create_calls[0]["scsi0"].startswith(
             "local-lvm:0,import-from=local:import/ubuntu-24.04-server-cloudimg-amd64.qcow2"
         )

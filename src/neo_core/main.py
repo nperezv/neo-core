@@ -1135,6 +1135,14 @@ def create_app(
         except Exception as exc:
             return {"ok": False, "configured": True, "error": str(exc)}
 
+    @app.get("/v1/lab/ssh-key")
+    async def get_lab_ssh_key() -> dict[str, object]:
+        """Return the public key and fingerprint of neo_lab_ed25519 (never private key)."""
+        try:
+            return {"ok": True, **container.workshop.get_lab_ssh_public_key_info()}
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     @app.get("/v1/notifications")
     async def get_notifications() -> dict[str, object]:
         return {

@@ -391,6 +391,13 @@ async def test_pve_lab_tools_and_fastapi_status_endpoints(tmp_path: Path, monkey
         lab_live = client.get("/v1/lab/status").json()
         assert lab_live["ok"] is True
         assert json.loads(json.dumps(lab_live))["pool"] == "neo-lab"
+        key_res = client.get("/v1/lab/ssh-key")
+        assert key_res.status_code == 200
+        key_data = key_res.json()
+        assert key_data["ok"] is True
+        assert key_data["key_name"] == "neo_lab_ed25519"
+        assert key_data["public_key"].startswith("ssh-ed25519 ")
+        assert "PRIVATE KEY" not in key_res.text
 
 
 @pytest.mark.asyncio

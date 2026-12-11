@@ -17,13 +17,18 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
+if ! command -v pct >/dev/null 2>&1; then
+  echo "Command 'pct' not found: run this script on the Proxmox VE host (root@pve), not inside pmadinf-neo01." >&2
+  exit 1
+fi
+
 if pct status "$TEMPLATE_VMID" >/dev/null 2>&1; then
   echo "VMID $TEMPLATE_VMID already exists. Remove it first or pass TEMPLATE_VMID=<free_id>." >&2
   exit 1
 fi
 
 echo "[1/6] Fetching NEO lab SSH public key from ${NEO_URL}/v1/lab/ssh-key ..."
-PUB_KEY="$(python3 -c "import json,urllib.request; print(json.load(urllib.request.urlopen('${NEO_URL}/v1/lab/ssh-key', timeout=10))['public_key'])")"
+PUB_KEY="${PUB_KEY:-$(python3 -c "import json,urllib.request; print(json.load(urllib.request.urlopen('${NEO_URL}/v1/lab/ssh-key', timeout=10))['public_key'])")}"
 if [ -z "$PUB_KEY" ]; then
   echo "Could not fetch neo_lab_ed25519 public key from NEO." >&2
   exit 1

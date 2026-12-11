@@ -25,7 +25,8 @@
 - [x] **Taller de Código Sandbox:** herramientas de workspace (`read`, `write`, `edit`, `search`, `git`) + contenedor Docker aislado multi-lenguaje (`Python`, `Go`, `Node`, `Bash`, `ansible-lint`) donde Neo escribe, prueba, corrige y verifica.
 - [x] **Copiloto AWX / Ansible:** plantillas idempotentes, Vault, Surveys y consulta read-only a la API de AWX.
 - [x] **Watchdog en tiempo real:** monitoreo de Docker / LXC / Proxmox / disco-RAM del host + entidades de Home Assistant (`InfraWatchdog` + `check_system_health`) alimentando la cola nocturna y alertas proactivas.
-- [ ] **Trabajos en segundo plano:** subagentes asíncronos que avisan al terminar sin bloquear el chat.
+- [x] **Trabajos en segundo plano:** subagentes asíncronos que avisan al terminar sin bloquear el chat (`BackgroundJobManager` + `/v1/jobs`).
+- [ ] **Orquestador de Labs Proxmox VE (ampliación Mark II):** gestión declarativa vía API REST con token dedicado sobre Pool `neo-lab` y rango exclusivo `VMID 9000–9999` (linked clones de plantillas Cloud-Init/LXC, snapshots/rollback, inventario temporal para AWX y teardown seguro bajo protocolo `clean_slate`).
 
 ---
 

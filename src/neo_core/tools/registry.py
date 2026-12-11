@@ -4,7 +4,7 @@ import json
 import time as time_mod
 from dataclasses import asdict
 from datetime import date, datetime, time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
@@ -23,6 +23,9 @@ from neo_core.tools.weather import fetch_weather
 from neo_core.tools.web import fetch_url, web_search
 from neo_core.tools.workspace import WorkspaceWorkshop
 from neo_core.voice.tts import VoiceBroadcaster
+
+if TYPE_CHECKING:
+    from neo_core.core.jobs import BackgroundJobManager
 
 
 def _parse_iso_dt(raw: str, tz: ZoneInfo) -> datetime:
@@ -43,6 +46,7 @@ class ToolRegistry:
         watchdog: InfraWatchdog | None = None,
         workshop: WorkspaceWorkshop | None = None,
         awx: AWXClient | None = None,
+        jobs: BackgroundJobManager | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -52,7 +56,12 @@ class ToolRegistry:
         self._watchdog = watchdog
         self._workshop = workshop or WorkspaceWorkshop(settings)
         self._awx = awx or AWXClient(settings)
+        self._jobs = jobs
         self._tz = ZoneInfo(settings.timezone)
+
+    def set_job_manager(self, jobs: BackgroundJobManager) -> None:
+        """Bind the background job manager after NeoAgent initialization."""
+        self._jobs = jobs
 
     def definitions(self) -> list[ToolDefinition]:
         """Return JSON Schema tool definitions for the LLM."""
@@ -575,6 +584,56 @@ class ToolRegistry:
                     "required": ["slug", "name"],
                 },
             ),
+            ToolDefinition(
+                name="spawn_background_job",
+                description=(
+                    "Launch an asynchronous background subagent for deep research, sandbox tests, "
+                    "or multi-step audits without blocking chat; notifies on completion."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "objective": {"type": "string"},
+                        "tier": {
+                            "type": "string",
+                            "enum": ["auto", "fast", "engineer", "local"],
+                        },
+                        "notify_on_complete": {"type": "boolean"},
+                    },
+                    "required": ["title", "objective"],
+                },
+            ),
+            ToolDefinition(
+                name="list_background_jobs",
+                description="List queued, running, or recently completed background jobs.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "status": {
+                            "type": "string",
+                            "enum": [
+                                "all",
+                                "queued",
+                                "running",
+                                "completed",
+                                "failed",
+                                "cancelled",
+                            ],
+                        },
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    },
+                },
+            ),
+            ToolDefinition(
+                name="cancel_background_job",
+                description="Cancel a queued or running background job by job_id.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"job_id": {"type": "string"}},
+                    "required": ["job_id"],
+                },
+            ),
         ]
 
     async def execute(
@@ -940,5 +999,37 @@ class ToolRegistry:
                 become=bool(args.get("become", True)),
                 overwrite=bool(args.get("overwrite", False)),
             )
+
+        if name == "spawn_background_job":
+            if self._jobs is None:
+                raise RuntimeError("Background job manager is not configured.")
+            job = self._jobs.spawn(
+                title=args["title"],
+                objective=args["objective"],
+                tier=args.get("tier", "engineer"),
+                notify_on_complete=bool(args.get("notify_on_complete", True)),
+            )
+            return {"ok": True, "job": job.to_summary(include_result=True)}
+
+        if name == "list_background_jobs":
+            if self._jobs is None:
+                return {"ok": True, "jobs": []}
+            jobs = self._jobs.list_jobs(
+                status=args.get("status", "all"),
+                limit=int(args.get("limit", 20)),
+            )
+            return {
+                "ok": True,
+                "active_count": self._jobs.active_count(),
+                "jobs": [j.to_summary() for j in jobs],
+            }
+
+        if name == "cancel_background_job":
+            if self._jobs is None:
+                raise RuntimeError("Background job manager is not configured.")
+            cancelled = await self._jobs.cancel(args["job_id"])
+            if cancelled is None:
+                return {"ok": False, "error": f"Job not found: {args['job_id']}"}
+            return {"ok": True, "job": cancelled.to_summary()}
 
         raise ValueError(f"Unknown tool: {name!r}")

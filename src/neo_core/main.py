@@ -22,6 +22,7 @@ from neo_core import __version__
 from neo_core.agent.loop import NeoAgent
 from neo_core.channels.telegram import TelegramChannel
 from neo_core.config import Settings, get_settings
+from neo_core.core.jobs import BackgroundJobManager
 from neo_core.core.protocols import ConfirmationRequiredError, ProtocolManager
 from neo_core.core.scheduler import NeoScheduler, ProactiveNotification
 from neo_core.db.store import InMemoryStore, NeoStore, PostgresStore
@@ -159,6 +160,15 @@ class OpenAIChatCompletionRequest(BaseModel):
     stream: bool = False
 
 
+class BackgroundJobRequest(BaseModel):
+    """Direct API payload to start an asynchronous background subagent job."""
+
+    title: str = Field(min_length=1, max_length=120)
+    objective: str = Field(min_length=1, max_length=8000)
+    tier: str = "engineer"
+    notify_on_complete: bool = True
+
+
 def _extract_last_user_text(messages: list[OpenAIChatMessage]) -> str:
     for msg in reversed(messages):
         if msg.role != "user":
@@ -293,6 +303,12 @@ class AppContainer:
             on_notify=self._fanout_notification,
             watchdog=self.watchdog,
         )
+        self.jobs = BackgroundJobManager(
+            self.settings,
+            self.agent,
+            on_notify=self.scheduler.emit_custom_notification,
+        )
+        self.tools.set_job_manager(self.jobs)
 
     async def _fanout_notification(self, notif: ProactiveNotification) -> None:
         await self.telegram.broadcast_notification(notif)
@@ -336,6 +352,8 @@ class AppContainer:
 
     async def close(self) -> None:
         """Release async resources cleanly on shutdown."""
+        if hasattr(self, "jobs"):
+            await self.jobs.shutdown()
         for bg in list(self._bg_tasks):
             bg.cancel()
         self._bg_tasks.clear()
@@ -427,6 +445,7 @@ def create_app(
                 "watchdog_enabled": cfg.watchdog_enabled,
                 "pve_configured": cfg.pve_configured,
                 "awx_configured": cfg.awx_configured,
+                "background_jobs_active": container.jobs.active_count(),
                 "docker_socket_available": Path(cfg.docker_socket_path).exists(),
                 "sandbox_socket_available": Path(cfg.sandbox_socket_path).exists(),
                 "workspace_root": str(container.workshop.root),
@@ -773,6 +792,41 @@ def create_app(
         return {
             "notifications": [asdict(n) for n in container.scheduler.recent_notifications]
         }
+
+    @app.get("/v1/jobs")
+    async def list_jobs(status: str = "all", limit: int = 20) -> dict[str, object]:
+        jobs = container.jobs.list_jobs(status=status, limit=limit)
+        return {
+            "active_count": container.jobs.active_count(),
+            "jobs": [j.to_summary() for j in jobs],
+        }
+
+    @app.post("/v1/jobs")
+    async def create_job(req: BackgroundJobRequest) -> dict[str, object]:
+        try:
+            job = container.jobs.spawn(
+                title=req.title,
+                objective=req.objective,
+                tier=req.tier,
+                notify_on_complete=req.notify_on_complete,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "job": job.to_summary(include_result=True)}
+
+    @app.get("/v1/jobs/{job_id}")
+    async def get_job(job_id: str) -> dict[str, object]:
+        job = container.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return {"ok": True, "job": job.to_summary(include_result=True)}
+
+    @app.post("/v1/jobs/{job_id}/cancel")
+    async def cancel_job(job_id: str) -> dict[str, object]:
+        job = await container.jobs.cancel(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return {"ok": True, "job": job.to_summary(include_result=True)}
 
     @app.post("/v1/briefing/trigger")
     async def trigger_briefing() -> dict[str, object]:

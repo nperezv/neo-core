@@ -193,6 +193,7 @@ class NeoAgent:
         requested_tier: str = "auto",
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_tool_start: Callable[[str], Awaitable[None]] | None = None,
+        exclude_tools: set[str] | None = None,
     ) -> AgentReply:
         """Process a user turn with open reasoning, tool calls, and optional token streaming."""
         img_list = images or []
@@ -217,7 +218,8 @@ class NeoAgent:
             )
         )
 
-        tool_defs = self._tools.definitions()
+        excluded = exclude_tools or set()
+        tool_defs = [t for t in self._tools.definitions() if t.name not in excluded]
         tools_used: list[str] = []
         total_in = 0
         total_out = 0

@@ -195,6 +195,10 @@ class Settings(BaseSettings):
     awx_verify_ssl: bool = False
     awx_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
 
+    # Background Subagent Jobs (Mark II)
+    bg_max_concurrent_jobs: int = Field(default=3, ge=1, le=10)
+    bg_job_timeout_seconds: int = Field(default=300, ge=30, le=1800)
+
     @field_validator("quiet_hours_start", "quiet_hours_end", mode="before")
     @classmethod
     def _validate_hhmm(cls, value: str | time) -> time:

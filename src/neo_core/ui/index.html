@@ -250,6 +250,11 @@
       <h2>Agenda Pendiente</h2>
       <div id="agenda-list" style="font-size:0.8rem;color:var(--muted);">Sin tareas</div>
     </div>
+
+    <div class="card">
+      <h2>Trabajos en 2º Plano</h2>
+      <div id="jobs-list" style="font-size:0.8rem;color:var(--muted);">Sin trabajos</div>
+    </div>
   </aside>
 
   <main>
@@ -541,8 +546,18 @@
       const agenda = await fetch("/v1/agenda").then(r => r.json());
       const aWrap = document.getElementById("agenda-list");
       aWrap.innerHTML = agenda.items.length
-        ? agenda.items.slice(0, 6).map(a => `<div class="list-item"><span>${a.title}</span><span>${a.kind}</span></div>`).join("")
+        ? agenda.items.slice(0, 6).map(a => `<div class="list-item"><span>${escapeHtml(a.title)}</span><span>${escapeHtml(a.kind)}</span></div>`).join("")
         : "Sin tareas pendientes";
+
+      try {
+        const jobsData = await fetch("/v1/jobs?limit=6").then(r => r.json());
+        const jWrap = document.getElementById("jobs-list");
+        jWrap.innerHTML = jobsData.jobs.length
+          ? jobsData.jobs.map(j => `<div class="list-item"><span>${escapeHtml(j.title)}</span><span>${escapeHtml(j.status)}</span></div>`).join("")
+          : "Sin trabajos";
+      } catch {
+        document.getElementById("jobs-list").textContent = "Sin trabajos";
+      }
 
       const notifs = await fetch("/v1/notifications").then(r => r.json());
       for (const n of notifs.notifications.reverse()) {

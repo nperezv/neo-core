@@ -102,6 +102,10 @@ class NeoScheduler:
         if self._on_notify is not None:
             await self._on_notify(notif)
 
+    async def emit_custom_notification(self, notif: ProactiveNotification) -> None:
+        """Dispatch an explicit proactive notification through scheduler fan-out."""
+        await self._emit(notif)
+
     async def emit_watchdog_alert(self, issue: ProbeIssue, when: datetime) -> None:
         """Dispatch an immediate Watchdog anomaly to HA persistent notifications and channels."""
         clean_id = issue.key.replace(":", "_")[:48]

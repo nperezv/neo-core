@@ -261,7 +261,12 @@ async def test_scaffold_awx_bundle_and_fastapi_awx_status(tmp_path: Path, monkey
     tools = ToolRegistry(cfg, store, protocols)
 
     names = {t.name for t in tools.definitions()}
-    assert {"awx_inspect", "awx_audit_playbook", "awx_scaffold_bundle"}.issubset(names)
+    assert {
+        "awx_inspect",
+        "awx_audit_playbook",
+        "awx_scaffold_bundle",
+        "awx_manage",
+    }.issubset(names)
 
     out, is_err = await tools.execute(
         "awx_scaffold_bundle",
@@ -323,6 +328,144 @@ async def test_scaffold_awx_bundle_and_fastapi_awx_status(tmp_path: Path, monkey
     with TestClient(app_live) as client:
         monkeypatch.setattr(app_live.state.container.awx, "ping", fake_ping)
         assert client.get("/v1/status").json()["integrations"]["awx_configured"] is True
+        assert client.get("/v1/status").json()["integrations"]["awx_write_enabled"] is False
         live = client.get("/v1/awx/status").json()
         assert live["ok"] is True
+        assert live["write_enabled"] is False
         assert live["active_node"] == "pmadinf-awx01"
+
+
+@pytest.mark.asyncio
+async def test_awx_write_create_template_launch_and_wait_flow() -> None:
+    posts: list[tuple[str, dict]] = []
+    job_polls = 0
+    proj_polls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal job_polls, proj_polls
+        p = request.url.path
+        m = request.method
+        if m == "GET":
+            if p == "/api/v2/organizations/":
+                return httpx.Response(200, json={"count": 1, "results": [{"id": 1, "name": "Ops"}]})
+            if p == "/api/v2/credentials/":
+                return httpx.Response(
+                    200,
+                    json={
+                        "count": 1,
+                        "results": [
+                            {
+                                "id": 5,
+                                "name": "SSH Homelab",
+                                "summary_fields": {"credential_type": {"name": "Machine"}},
+                            }
+                        ],
+                    },
+                )
+            if p == "/api/v2/projects/2/playbooks/":
+                return httpx.Response(200, json=["patch.yml", "docker_setup.yml"])
+            if p == "/api/v2/project_updates/30/":
+                proj_polls += 1
+                st = "running" if proj_polls == 1 else "successful"
+                return httpx.Response(200, json={"id": 30, "status": st})
+            if p == "/api/v2/job_templates/99/":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": 99,
+                        "name": "Patch Debian",
+                        "playbook": "patch.yml",
+                        "job_type": "run",
+                        "limit": "",
+                        "summary_fields": {"inventory": {"name": "Lab Hosts"}},
+                    },
+                )
+            if p == "/api/v2/jobs/77/":
+                job_polls += 1
+                st = "running" if job_polls == 1 else "successful"
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": 77,
+                        "name": "Patch Debian",
+                        "status": st,
+                        "failed": False,
+                        "playbook": "patch.yml",
+                    },
+                )
+            if p == "/api/v2/jobs/77/stdout/":
+                return httpx.Response(200, text="PLAY RECAP\npmadinf-neo01 : ok=3 changed=1")
+
+        if m == "POST":
+            body = json.loads(request.content.decode() or "{}")
+            posts.append((p, body))
+            if p == "/api/v2/inventories/":
+                return httpx.Response(201, json={"id": 10, "name": body["name"]})
+            if p == "/api/v2/inventories/10/hosts/":
+                return httpx.Response(201, json={"id": 101, "name": body["name"]})
+            if p == "/api/v2/projects/2/update/":
+                return httpx.Response(202, json={"project_update": 30})
+            if p == "/api/v2/job_templates/":
+                return httpx.Response(201, json={"id": 99, "name": body["name"]})
+            if p == "/api/v2/job_templates/99/credentials/":
+                return httpx.Response(204)
+            if p == "/api/v2/job_templates/99/survey_spec/":
+                return httpx.Response(200, json={"ok": True})
+            if p == "/api/v2/job_templates/99/launch/":
+                return httpx.Response(201, json={"job": 77, "status": "pending"})
+
+        return httpx.Response(404)
+
+    ro_cfg = Settings(awx_url="http://10.100.30.104", awx_token="tok", awx_allow_write=False)
+    rw_cfg = Settings(awx_url="http://10.100.30.104", awx_token="tok", awx_allow_write=True)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        ro_awx = AWXClient(ro_cfg, client=c, poll_interval=0.01)
+        with pytest.raises(PermissionError, match="NEO_AWX_ALLOW_WRITE"):
+            await ro_awx.create_inventory("Test Inv")
+
+        awx = AWXClient(rw_cfg, client=c, poll_interval=0.01)
+        assert (await awx.list_organizations())["organizations"][0]["name"] == "Ops"
+        assert (await awx.list_credentials())["credentials"][0]["id"] == 5
+        assert "patch.yml" in (await awx.list_project_playbooks(2))["playbooks"]
+
+        inv = await awx.create_inventory("Lab Hosts")
+        assert inv["inventory"]["id"] == 10
+        host = await awx.add_inventory_host(10, "neo-lab-web1")
+        assert host["host"]["id"] == 101
+        sync = await awx.sync_project(2, wait=True)
+        assert sync["status"] == "successful"
+
+        # Confirmation gates MUST prevent HTTP POST before confirmed=True
+        tpl_gate = await awx.create_job_template(
+            name="Patch Debian",
+            inventory_id=10,
+            project_id=2,
+            playbook="patch.yml",
+            credential_ids=[5],
+            extra_vars={"api_token": "plain-secret"},
+            confirmed=False,
+        )
+        assert tpl_gate["requires_confirmation"] is True
+        assert tpl_gate["plan"]["extra_vars"]["api_token"] == "***REDACTED***"
+        assert not any(p == "/api/v2/job_templates/" for p, _ in posts)
+
+        tpl_ok = await awx.create_job_template(
+            name="Patch Debian",
+            inventory_id=10,
+            project_id=2,
+            playbook="patch.yml",
+            credential_ids=[5],
+            survey_spec={"name": "Patch", "spec": [{"variable": "reboot", "type": "text"}]},
+            confirmed=True,
+        )
+        assert tpl_ok["template"]["id"] == 99
+
+        launch_gate = await awx.launch_job_template(99, limit="web*", confirmed=False)
+        assert launch_gate["requires_confirmation"] is True
+        assert not any(p.endswith("/launch/") for p, _ in posts)
+
+        launched = await awx.launch_job_template(99, limit="web*", wait=True, confirmed=True)
+        assert launched["ok"] is True
+        assert launched["job"]["status"] == "successful"
+        assert "PLAY RECAP" in launched["stdout_tail"]

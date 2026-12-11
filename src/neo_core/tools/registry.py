@@ -511,9 +511,9 @@ class ToolRegistry:
             ToolDefinition(
                 name="awx_inspect",
                 description=(
-                    "Strictly read-only query against the configured AWX / Ansible Automation "
-                    "Controller API (ping, templates, template_detail, inventories, hosts, "
-                    "projects, jobs, job_log)."
+                    "Read-only query against the configured AWX / Ansible Automation Controller "
+                    "API (ping, organizations, credentials, templates, template_detail, "
+                    "inventories, hosts, projects, project_playbooks, jobs, job_log)."
                 ),
                 input_schema={
                     "type": "object",
@@ -522,22 +522,75 @@ class ToolRegistry:
                             "type": "string",
                             "enum": [
                                 "ping",
+                                "organizations",
+                                "credentials",
                                 "templates",
                                 "template_detail",
                                 "inventories",
                                 "hosts",
                                 "projects",
+                                "project_playbooks",
                                 "jobs",
                                 "job_log",
                             ],
                         },
                         "template_id": {"type": "integer", "minimum": 1},
                         "inventory_id": {"type": "integer", "minimum": 1},
+                        "project_id": {"type": "integer", "minimum": 1},
                         "job_id": {"type": "integer", "minimum": 1},
                         "search": {"type": "string"},
                         "status": {"type": "string"},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                         "tail_lines": {"type": "integer", "minimum": 10, "maximum": 300},
+                    },
+                    "required": ["action"],
+                },
+            ),
+            ToolDefinition(
+                name="awx_manage",
+                description=(
+                    "Create AWX inventories/hosts, sync SCM projects, create Job Templates "
+                    "(with credentials & survey_spec), launch Jobs, or wait/follow a running "
+                    "AWX job until completion. Creating templates and launching jobs require "
+                    "explicit user confirmation (confirmed=true) and NEO_AWX_ALLOW_WRITE=true."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "create_inventory",
+                                "add_host",
+                                "sync_project",
+                                "create_template",
+                                "launch_job",
+                                "wait_job",
+                            ],
+                        },
+                        "name": {"type": "string"},
+                        "description": {"type": "string"},
+                        "organization_id": {"type": "integer", "minimum": 1},
+                        "inventory_id": {"type": "integer", "minimum": 1},
+                        "hostname": {"type": "string"},
+                        "variables": {"type": "string"},
+                        "project_id": {"type": "integer", "minimum": 1},
+                        "playbook": {"type": "string"},
+                        "template_id": {"type": "integer", "minimum": 1},
+                        "job_id": {"type": "integer", "minimum": 1},
+                        "job_type": {"type": "string", "enum": ["run", "check"]},
+                        "limit": {"type": "string"},
+                        "extra_vars": {},
+                        "become_enabled": {"type": "boolean"},
+                        "credential_ids": {
+                            "type": "array",
+                            "items": {"type": "integer", "minimum": 1},
+                        },
+                        "survey_spec": {"type": "object"},
+                        "wait": {"type": "boolean"},
+                        "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 1800},
+                        "tail_lines": {"type": "integer", "minimum": 10, "maximum": 300},
+                        "confirmed": {"type": "boolean"},
                     },
                     "required": ["action"],
                 },
@@ -1059,6 +1112,12 @@ class ToolRegistry:
             act = args["action"]
             if act == "ping":
                 return await self._awx.ping()
+            if act == "organizations":
+                return await self._awx.list_organizations(limit=int(args.get("limit", 25)))
+            if act == "credentials":
+                return await self._awx.list_credentials(
+                    search=args.get("search", ""), limit=int(args.get("limit", 25))
+                )
             if act == "templates":
                 return await self._awx.list_job_templates(
                     search=args.get("search", ""), limit=int(args.get("limit", 25))
@@ -1079,6 +1138,8 @@ class ToolRegistry:
                 return await self._awx.list_projects(
                     search=args.get("search", ""), limit=int(args.get("limit", 25))
                 )
+            if act == "project_playbooks":
+                return await self._awx.list_project_playbooks(int(args["project_id"]))
             if act == "jobs":
                 return await self._awx.list_jobs(
                     status=args.get("status", ""), limit=int(args.get("limit", 20))
@@ -1088,6 +1149,61 @@ class ToolRegistry:
                     int(args["job_id"]), tail_lines=int(args.get("tail_lines", 120))
                 )
             raise ValueError(f"Unsupported AWX action: {act!r}")
+
+        if name == "awx_manage":
+            act = args["action"]
+            if act == "create_inventory":
+                return await self._awx.create_inventory(
+                    name=args["name"],
+                    organization_id=args.get("organization_id"),
+                    description=args.get("description", ""),
+                    variables=args.get("variables", ""),
+                )
+            if act == "add_host":
+                return await self._awx.add_inventory_host(
+                    inventory_id=int(args["inventory_id"]),
+                    hostname=args["hostname"],
+                    description=args.get("description", ""),
+                    variables=args.get("variables", ""),
+                )
+            if act == "sync_project":
+                return await self._awx.sync_project(
+                    project_id=int(args["project_id"]),
+                    wait=bool(args.get("wait", True)),
+                    timeout_seconds=int(args.get("timeout_seconds", 90)),
+                )
+            if act == "create_template":
+                return await self._awx.create_job_template(
+                    name=args["name"],
+                    inventory_id=int(args["inventory_id"]),
+                    project_id=int(args["project_id"]),
+                    playbook=args["playbook"],
+                    job_type=args.get("job_type", "run"),
+                    description=args.get("description", ""),
+                    limit=args.get("limit", ""),
+                    extra_vars=args.get("extra_vars", ""),
+                    become_enabled=bool(args.get("become_enabled", True)),
+                    credential_ids=args.get("credential_ids"),
+                    survey_spec=args.get("survey_spec"),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
+            if act == "launch_job":
+                return await self._awx.launch_job_template(
+                    template_id=int(args["template_id"]),
+                    extra_vars=args.get("extra_vars", ""),
+                    limit=args.get("limit", ""),
+                    job_type=args.get("job_type", ""),
+                    wait=bool(args.get("wait", False)),
+                    wait_timeout_seconds=int(args.get("timeout_seconds", 180)),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
+            if act == "wait_job":
+                return await self._awx.wait_for_job(
+                    job_id=int(args["job_id"]),
+                    timeout_seconds=int(args.get("timeout_seconds", 300)),
+                    tail_lines=int(args.get("tail_lines", 80)),
+                )
+            raise ValueError(f"Unsupported AWX manage action: {act!r}")
 
         if name == "awx_audit_playbook":
             ws_path = str(args.get("workspace_path", "")).strip()

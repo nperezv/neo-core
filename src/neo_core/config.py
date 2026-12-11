@@ -187,13 +187,14 @@ class Settings(BaseSettings):
     sandbox_timeout_seconds: int = Field(default=30, ge=5, le=120)
     sandbox_allow_local_fallback: bool = False
 
-    # AWX / Ansible Copilot (Mark II: Read-only API inspection)
+    # AWX / Ansible Copilot (Mark II: Read inspection + confirmed template/job automation)
     awx_url: str = ""
     awx_token: str = ""
     awx_username: str = ""
     awx_password: str = ""
     awx_verify_ssl: bool = False
     awx_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
+    awx_allow_write: bool = False
 
     # Proxmox VE Lab Orchestrator (Mark II Extension — Pool- & VMID-isolated)
     pve_lab_url: str = ""

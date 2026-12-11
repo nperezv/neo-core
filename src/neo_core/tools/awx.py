@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any
@@ -104,6 +105,9 @@ _TASK_IGNORE_KEYS: frozenset[str] = frozenset(
 _SUPPORTED_SURVEY_TYPES: frozenset[str] = frozenset(
     {"text", "textarea", "password", "integer", "float", "multiplechoice", "multiselect"}
 )
+_AWX_TERMINAL_STATUSES: frozenset[str] = frozenset(
+    {"successful", "failed", "error", "canceled"}
+)
 
 
 class _AnsibleSafeLoader(yaml.SafeLoader):
@@ -161,11 +165,18 @@ def _sanitize_vars_blob(raw_vars: str) -> Any:
 
 
 class AWXClient:
-    """Strictly read-only (HTTP GET) client for an AWX / Ansible Automation Controller API."""
+    """AWX / Ansible Automation Controller client (GET reads + confirmed write actions)."""
 
-    def __init__(self, settings: Settings, *, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        client: httpx.AsyncClient | None = None,
+        poll_interval: float = 2.0,
+    ) -> None:
         self._settings = settings
         self._external_client = client
+        self._poll_interval = max(0.01, float(poll_interval))
 
     def _base_api_url(self) -> str:
         base = self._settings.awx_url.strip().rstrip("/")
@@ -218,6 +229,38 @@ class AWXClient:
             resp = await client.get(url, params=params, headers=headers, auth=auth)
             resp.raise_for_status()
             return resp.json() if expect_json else resp.text
+
+    def _require_write_enabled(self) -> None:
+        if not self._settings.awx_allow_write:
+            raise PermissionError(
+                "AWX write operations are disabled "
+                "(set NEO_AWX_ALLOW_WRITE=true in .env with a Write-scoped token)."
+            )
+
+    async def _post(self, path: str, *, json_body: dict[str, Any] | None = None) -> Any:
+        self._require_write_enabled()
+        url = f"{self._base_api_url()}/{path.lstrip('/')}"
+        headers, auth = self._auth_kwargs()
+        headers["Content-Type"] = "application/json"
+
+        if self._external_client is not None:
+            resp = await self._external_client.post(
+                url, json=json_body, headers=headers, auth=auth
+            )
+            resp.raise_for_status()
+            if resp.status_code == 204 or not resp.content:
+                return {}
+            return resp.json()
+
+        async with httpx.AsyncClient(
+            verify=self._settings.awx_verify_ssl,
+            timeout=self._settings.awx_timeout_seconds,
+        ) as client:
+            resp = await client.post(url, json=json_body, headers=headers, auth=auth)
+            resp.raise_for_status()
+            if resp.status_code == 204 or not resp.content:
+                return {}
+            return resp.json()
 
     async def ping(self) -> dict[str, Any]:
         """Query /api/v2/ping/ to verify AWX version, active node, and instance capacity."""
@@ -418,6 +461,334 @@ class AWXClient:
             "stdout_tail": excerpt,
             "total_lines": len(lines),
             "truncated": truncated,
+        }
+
+    async def list_organizations(self, *, limit: int = 25) -> dict[str, Any]:
+        """List AWX organizations."""
+        data = await self._get(
+            "/organizations/", params={"page_size": max(1, min(int(limit), 50))}
+        )
+        orgs = [
+            {"id": o.get("id"), "name": o.get("name", "")}
+            for o in data.get("results", [])
+        ]
+        return {"ok": True, "count": data.get("count", len(orgs)), "organizations": orgs}
+
+    async def list_credentials(self, *, search: str = "", limit: int = 25) -> dict[str, Any]:
+        """List AWX credential metadata (names and types only; never exposes secrets)."""
+        params: dict[str, Any] = {"page_size": max(1, min(int(limit), 50)), "order_by": "name"}
+        if search.strip():
+            params["search"] = search.strip()
+        data = await self._get("/credentials/", params=params)
+        creds = []
+        for row in data.get("results", []):
+            sf = row.get("summary_fields") or {}
+            creds.append(
+                {
+                    "id": row.get("id"),
+                    "name": row.get("name", ""),
+                    "kind": (sf.get("credential_type") or {}).get("name", ""),
+                }
+            )
+        return {"ok": True, "count": data.get("count", len(creds)), "credentials": creds}
+
+    async def list_project_playbooks(self, project_id: int) -> dict[str, Any]:
+        """List playbook files discovered inside an AWX project."""
+        playbooks = await self._get(f"/projects/{int(project_id)}/playbooks/")
+        return {
+            "ok": True,
+            "project_id": int(project_id),
+            "playbooks": list(playbooks) if isinstance(playbooks, list) else [],
+        }
+
+    async def wait_for_job(
+        self,
+        job_id: int,
+        *,
+        timeout_seconds: int = 300,
+        tail_lines: int = 80,
+    ) -> dict[str, Any]:
+        """Poll an AWX job via read-only GET until terminal state and fetch stdout tail."""
+        jid = int(job_id)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(5, min(int(timeout_seconds), 1800))
+        while True:
+            meta = await self._get(f"/jobs/{jid}/")
+            status = str(meta.get("status") or "").lower()
+            if status in _AWX_TERMINAL_STATUSES:
+                log_res = await self.get_job_log(jid, tail_lines=tail_lines)
+                return {
+                    "ok": (status == "successful" and not bool(meta.get("failed"))),
+                    "job": log_res["job"],
+                    "stdout_tail": log_res["stdout_tail"],
+                    "truncated": log_res["truncated"],
+                }
+            if loop.time() >= deadline:
+                raise TimeoutError(
+                    f"AWX job {jid} still {status or 'running'} after {timeout_seconds}s."
+                )
+            await asyncio.sleep(self._poll_interval)
+
+    async def create_inventory(
+        self,
+        name: str,
+        *,
+        organization_id: int | None = None,
+        description: str = "",
+        variables: str = "",
+    ) -> dict[str, Any]:
+        """Create a new AWX inventory (auto-resolves first organization when omitted)."""
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Inventory name must be non-empty.")
+        org_id = organization_id
+        if org_id is None:
+            orgs = (await self.list_organizations(limit=5)).get("organizations", [])
+            if not orgs or orgs[0].get("id") is None:
+                raise RuntimeError("No AWX organization found; pass organization_id explicitly.")
+            org_id = int(orgs[0]["id"])
+        payload: dict[str, Any] = {
+            "name": clean_name,
+            "organization": int(org_id),
+            "description": description.strip(),
+        }
+        if variables.strip():
+            payload["variables"] = variables.strip()
+        created = await self._post("/inventories/", json_body=payload)
+        return {
+            "ok": True,
+            "inventory": {
+                "id": created.get("id"),
+                "name": created.get("name", clean_name),
+                "organization": org_id,
+            },
+        }
+
+    async def add_inventory_host(
+        self,
+        inventory_id: int,
+        hostname: str,
+        *,
+        description: str = "",
+        variables: str = "",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Add a host entry to an existing AWX inventory."""
+        clean_host = hostname.strip()
+        if not clean_host:
+            raise ValueError("Hostname must be non-empty.")
+        payload: dict[str, Any] = {
+            "name": clean_host,
+            "enabled": bool(enabled),
+            "description": description.strip(),
+        }
+        if variables.strip():
+            payload["variables"] = variables.strip()
+        created = await self._post(f"/inventories/{int(inventory_id)}/hosts/", json_body=payload)
+        return {
+            "ok": True,
+            "host": {
+                "id": created.get("id"),
+                "name": created.get("name", clean_host),
+                "inventory_id": int(inventory_id),
+            },
+        }
+
+    async def sync_project(
+        self,
+        project_id: int,
+        *,
+        wait: bool = True,
+        timeout_seconds: int = 90,
+    ) -> dict[str, Any]:
+        """Trigger an SCM update on an AWX project and optionally wait for completion."""
+        pid = int(project_id)
+        res = await self._post(f"/projects/{pid}/update/", json_body={})
+        update_id = res.get("project_update") or res.get("id")
+        if not wait or not update_id:
+            return {"ok": True, "project_id": pid, "project_update_id": update_id}
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(5, int(timeout_seconds))
+        while True:
+            upd = await self._get(f"/project_updates/{int(update_id)}/")
+            status = str(upd.get("status") or "").lower()
+            if status in _AWX_TERMINAL_STATUSES:
+                return {
+                    "ok": status == "successful",
+                    "project_id": pid,
+                    "project_update_id": int(update_id),
+                    "status": status,
+                }
+            if loop.time() >= deadline:
+                raise TimeoutError(f"AWX project update {update_id} timed out ({status}).")
+            await asyncio.sleep(self._poll_interval)
+
+    async def create_job_template(
+        self,
+        *,
+        name: str,
+        inventory_id: int,
+        project_id: int,
+        playbook: str,
+        job_type: str = "run",
+        description: str = "",
+        limit: str = "",
+        extra_vars: str | dict[str, Any] = "",
+        become_enabled: bool = True,
+        ask_variables_on_launch: bool = True,
+        ask_limit_on_launch: bool = True,
+        credential_ids: list[int] | None = None,
+        survey_spec: dict[str, Any] | None = None,
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Create an AWX Job Template (plus credentials and survey) after explicit confirmation."""
+        self._require_write_enabled()
+        clean_name = name.strip()
+        clean_playbook = playbook.strip()
+        clean_job_type = job_type.strip().lower() or "run"
+        if not clean_name or not clean_playbook:
+            raise ValueError("Job Template requires non-empty name and playbook.")
+        if clean_job_type not in {"run", "check"}:
+            raise ValueError("job_type must be 'run' or 'check'.")
+
+        if isinstance(extra_vars, dict):
+            extra_vars_str = yaml.safe_dump(extra_vars, sort_keys=False, allow_unicode=True)
+            preview_vars = _redact_mapping(extra_vars)
+        else:
+            extra_vars_str = str(extra_vars or "").strip()
+            preview_vars = _sanitize_vars_blob(extra_vars_str)
+
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "create_template",
+                "plan": {
+                    "name": clean_name,
+                    "inventory_id": int(inventory_id),
+                    "project_id": int(project_id),
+                    "playbook": clean_playbook,
+                    "job_type": clean_job_type,
+                    "limit": limit.strip(),
+                    "become_enabled": bool(become_enabled),
+                    "credential_ids": [int(c) for c in (credential_ids or [])],
+                    "survey_enabled": survey_spec is not None,
+                    "extra_vars": preview_vars,
+                },
+                "message": (
+                    "Creating an AWX Job Template requires explicit confirmation (confirmed=true)."
+                ),
+            }
+
+        payload: dict[str, Any] = {
+            "name": clean_name,
+            "description": description.strip(),
+            "job_type": clean_job_type,
+            "inventory": int(inventory_id),
+            "project": int(project_id),
+            "playbook": clean_playbook,
+            "limit": limit.strip(),
+            "become_enabled": bool(become_enabled),
+            "ask_variables_on_launch": bool(ask_variables_on_launch),
+            "ask_limit_on_launch": bool(ask_limit_on_launch),
+            "survey_enabled": survey_spec is not None,
+        }
+        if extra_vars_str:
+            payload["extra_vars"] = extra_vars_str
+
+        created = await self._post("/job_templates/", json_body=payload)
+        tid = int(created["id"])
+
+        for cid in credential_ids or []:
+            await self._post(f"/job_templates/{tid}/credentials/", json_body={"id": int(cid)})
+
+        if survey_spec is not None:
+            await self._post(f"/job_templates/{tid}/survey_spec/", json_body=survey_spec)
+
+        return {
+            "ok": True,
+            "template": {
+                "id": tid,
+                "name": created.get("name", clean_name),
+                "playbook": clean_playbook,
+                "inventory_id": int(inventory_id),
+                "project_id": int(project_id),
+                "credential_ids": [int(c) for c in (credential_ids or [])],
+                "survey_enabled": survey_spec is not None,
+            },
+        }
+
+    async def launch_job_template(
+        self,
+        template_id: int,
+        *,
+        extra_vars: str | dict[str, Any] = "",
+        limit: str = "",
+        job_type: str = "",
+        wait: bool = False,
+        wait_timeout_seconds: int = 180,
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Launch an AWX Job Template after explicit confirmation and optionally wait for log."""
+        self._require_write_enabled()
+        tid = int(template_id)
+        tpl = await self._get(f"/job_templates/{tid}/")
+        sf = tpl.get("summary_fields") or {}
+
+        clean_job_type = job_type.strip().lower()
+        if clean_job_type and clean_job_type not in {"run", "check"}:
+            raise ValueError("job_type override must be 'run' or 'check'.")
+
+        if isinstance(extra_vars, dict):
+            launch_vars: str | dict[str, Any] = extra_vars
+            preview_vars = _redact_mapping(extra_vars)
+        else:
+            launch_vars = str(extra_vars or "").strip()
+            preview_vars = _sanitize_vars_blob(launch_vars)
+
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "launch_job",
+                "template": {
+                    "id": tid,
+                    "name": tpl.get("name", ""),
+                    "playbook": tpl.get("playbook", ""),
+                    "inventory": (sf.get("inventory") or {}).get("name", tpl.get("inventory")),
+                },
+                "launch_params": {
+                    "job_type": clean_job_type or tpl.get("job_type", "run"),
+                    "limit": limit.strip() or tpl.get("limit", ""),
+                    "extra_vars": preview_vars,
+                },
+                "message": (
+                    "Launching an AWX Job requires explicit user confirmation (confirmed=true)."
+                ),
+            }
+
+        launch_body: dict[str, Any] = {}
+        if launch_vars:
+            launch_body["extra_vars"] = launch_vars
+        if limit.strip():
+            launch_body["limit"] = limit.strip()
+        if clean_job_type:
+            launch_body["job_type"] = clean_job_type
+
+        launched = await self._post(f"/job_templates/{tid}/launch/", json_body=launch_body)
+        job_id = int(launched.get("job") or launched["id"])
+        if wait:
+            waited = await self.wait_for_job(job_id, timeout_seconds=wait_timeout_seconds)
+            return {"launched": True, "template_id": tid, **waited}
+
+        return {
+            "ok": True,
+            "launched": True,
+            "template_id": tid,
+            "template_name": tpl.get("name", ""),
+            "job_id": job_id,
+            "status": str(launched.get("status") or "pending"),
         }
 
 

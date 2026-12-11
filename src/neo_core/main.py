@@ -451,6 +451,7 @@ def create_app(
                 "pve_configured": cfg.pve_configured,
                 "pve_lab_configured": cfg.pve_lab_configured,
                 "awx_configured": cfg.awx_configured,
+                "awx_write_enabled": cfg.awx_allow_write,
                 "background_jobs_active": container.jobs.active_count(),
                 "docker_socket_available": Path(cfg.docker_socket_path).exists(),
                 "sandbox_socket_available": Path(cfg.sandbox_socket_path).exists(),
@@ -789,7 +790,7 @@ def create_app(
             }
         try:
             ping = await container.awx.ping()
-            return {"configured": True, **ping}
+            return {"configured": True, "write_enabled": cfg.awx_allow_write, **ping}
         except Exception as exc:
             return {"ok": False, "configured": True, "error": str(exc)}
 

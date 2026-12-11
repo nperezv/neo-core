@@ -23,7 +23,7 @@
 ## Fase 2 — Mark II: Ingeniero, Investigador y Ojos de Sysadmin
 - [x] **Investigación web profunda:** integración con **SearXNG** (self-hosted en Docker Compose con fallback DuckDuckGo) + lector SSRF-safe de documentación técnica en Markdown (`web_search`, `fetch_url`).
 - [x] **Taller de Código Sandbox:** herramientas de workspace (`read`, `write`, `edit`, `search`, `git`) + contenedor Docker aislado multi-lenguaje (`Python`, `Go`, `Node`, `Bash`, `ansible-lint`) donde Neo escribe, prueba, corrige y verifica.
-- [x] **Copiloto AWX / Ansible:** plantillas idempotentes, Vault, Surveys y consulta read-only a la API de AWX.
+- [x] **Copiloto AWX / Ansible:** plantillas idempotentes, Vault, Surveys, consulta API AWX + creación de Job Templates, lanzamiento con confirmación y seguimiento hasta completar (`awx_manage`).
 - [x] **Watchdog en tiempo real:** monitoreo de Docker / LXC / Proxmox / disco-RAM del host + entidades de Home Assistant (`InfraWatchdog` + `check_system_health`) alimentando la cola nocturna y alertas proactivas.
 - [x] **Trabajos en segundo plano:** subagentes asíncronos que avisan al terminar sin bloquear el chat (`BackgroundJobManager` + `/v1/jobs`).
 - [x] **Orquestador de Labs Proxmox VE (ampliación Mark II):** gestión declarativa vía API REST con token dedicado sobre Pool `neo-lab` y rango exclusivo `VMID 9000–9999` (linked clones de plantillas Cloud-Init/LXC, snapshots/rollback, inventario temporal para AWX y teardown seguro bajo protocolo `clean_slate`).

@@ -33,6 +33,8 @@ def test_build_system_prompt_injects_live_context() -> None:
     assert "Active project: awx-homelab" in prompt
     assert "Night events queued for morning briefing: 2" in prompt
     assert "Node proxmox-01 at 82% RAM" in prompt
+    assert "NEVER recite the time, lighting states" in prompt
+    assert "silent background reference only" in prompt
 
 
 def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:

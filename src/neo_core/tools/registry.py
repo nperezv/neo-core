@@ -1,5 +1,7 @@
 """Tool registry wiring schemas and deterministic executors for NEO."""
 
+from __future__ import annotations
+
 import json
 import time as time_mod
 from dataclasses import asdict
@@ -18,6 +20,7 @@ from neo_core.db.store import NeoStore
 from neo_core.llm.router import ToolDefinition
 from neo_core.tools.awx import AWXClient, audit_ansible_playbook, scaffold_awx_bundle
 from neo_core.tools.home_assistant import HomeAssistantClient
+from neo_core.tools.proxmox_lab import ProxmoxLabOrchestrator
 from neo_core.tools.watchdog import InfraWatchdog
 from neo_core.tools.weather import fetch_weather
 from neo_core.tools.web import fetch_url, web_search
@@ -47,6 +50,7 @@ class ToolRegistry:
         workshop: WorkspaceWorkshop | None = None,
         awx: AWXClient | None = None,
         jobs: BackgroundJobManager | None = None,
+        pve_lab: ProxmoxLabOrchestrator | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
@@ -57,6 +61,9 @@ class ToolRegistry:
         self._workshop = workshop or WorkspaceWorkshop(settings)
         self._awx = awx or AWXClient(settings)
         self._jobs = jobs
+        self._pve_lab = pve_lab or ProxmoxLabOrchestrator(
+            settings, protocols, workshop=self._workshop
+        )
         self._tz = ZoneInfo(settings.timezone)
 
     def set_job_manager(self, jobs: BackgroundJobManager) -> None:
@@ -634,6 +641,89 @@ class ToolRegistry:
                     "required": ["job_id"],
                 },
             ),
+            ToolDefinition(
+                name="pve_lab_inspect",
+                description=(
+                    "Inspect isolated Proxmox VE lab status: cluster nodes, storages, cloneable "
+                    "templates, confined neo-lab guests, guest IPs, or snapshots."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["overview", "interfaces", "snapshots"],
+                        },
+                        "vmid": {"type": "integer", "minimum": 100},
+                    },
+                    "required": ["action"],
+                },
+            ),
+            ToolDefinition(
+                name="pve_lab_provision",
+                description=(
+                    "Clone QEMU Cloud-Init or LXC templates strictly into the neo-lab pool and "
+                    "configured lab VMID range, provision multi-node stacks, or export Ansible "
+                    "inventory to /workspace/ansible/labs/."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["clone", "stack", "export_inventory"],
+                        },
+                        "source_vmid": {"type": "integer", "minimum": 100},
+                        "newid": {"type": "integer", "minimum": 100},
+                        "name": {"type": "string"},
+                        "lab_name": {"type": "string"},
+                        "target_node": {"type": "string"},
+                        "storage": {"type": "string"},
+                        "full_clone": {"type": "boolean"},
+                        "cores": {"type": "integer", "minimum": 1, "maximum": 16},
+                        "memory_mb": {"type": "integer", "minimum": 128, "maximum": 65536},
+                        "ipconfig0": {"type": "string"},
+                        "ciuser": {"type": "string"},
+                        "start": {"type": "boolean"},
+                        "nodes": {
+                            "type": "array",
+                            "items": {"type": "object"},
+                        },
+                    },
+                    "required": ["action"],
+                },
+            ),
+            ToolDefinition(
+                name="pve_lab_lifecycle",
+                description=(
+                    "Manage power (start/shutdown/stop/reboot), snapshots/rollback, or confirmed "
+                    "destruction strictly for guests confined inside the neo-lab Proxmox pool."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "start",
+                                "shutdown",
+                                "stop",
+                                "reboot",
+                                "snapshot",
+                                "rollback",
+                                "destroy",
+                                "destroy_pool",
+                            ],
+                        },
+                        "vmid": {"type": "integer", "minimum": 100},
+                        "snap_name": {"type": "string"},
+                        "description": {"type": "string"},
+                        "vmstate": {"type": "boolean"},
+                        "confirmed": {"type": "boolean"},
+                    },
+                    "required": ["action"],
+                },
+            ),
         ]
 
     async def execute(
@@ -1031,5 +1121,68 @@ class ToolRegistry:
             if cancelled is None:
                 return {"ok": False, "error": f"Job not found: {args['job_id']}"}
             return {"ok": True, "job": cancelled.to_summary()}
+
+        if name == "pve_lab_inspect":
+            act = args["action"]
+            if act == "overview":
+                return await self._pve_lab.inspect_overview()
+            if act == "interfaces":
+                return await self._pve_lab.get_guest_interfaces(int(args["vmid"]))
+            if act == "snapshots":
+                return await self._pve_lab.list_snapshots(int(args["vmid"]))
+            raise ValueError(f"Unsupported pve_lab_inspect action: {act!r}")
+
+        if name == "pve_lab_provision":
+            act = args["action"]
+            if act == "clone":
+                return await self._pve_lab.clone_template(
+                    source_vmid=int(args["source_vmid"]),
+                    name=args["name"],
+                    newid=args.get("newid"),
+                    target_node=args.get("target_node", ""),
+                    storage=args.get("storage", ""),
+                    full_clone=bool(args.get("full_clone", False)),
+                    cores=args.get("cores"),
+                    memory_mb=args.get("memory_mb"),
+                    ipconfig0=args.get("ipconfig0", ""),
+                    ciuser=args.get("ciuser", ""),
+                    start=bool(args.get("start", True)),
+                )
+            if act == "stack":
+                return await self._pve_lab.provision_stack(
+                    lab_name=args["lab_name"],
+                    nodes=args.get("nodes") or [],
+                    start=bool(args.get("start", True)),
+                )
+            if act == "export_inventory":
+                return await self._pve_lab.export_ansible_inventory(
+                    lab_name=args.get("lab_name", "current")
+                )
+            raise ValueError(f"Unsupported pve_lab_provision action: {act!r}")
+
+        if name == "pve_lab_lifecycle":
+            act = args["action"]
+            if act in {"start", "shutdown", "stop", "reboot"}:
+                return await self._pve_lab.power_action(int(args["vmid"]), act)
+            if act == "snapshot":
+                return await self._pve_lab.create_snapshot(
+                    int(args["vmid"]),
+                    args["snap_name"],
+                    description=args.get("description", ""),
+                    vmstate=bool(args.get("vmstate", False)),
+                )
+            if act == "rollback":
+                return await self._pve_lab.rollback_snapshot(
+                    int(args["vmid"]), args["snap_name"]
+                )
+            if act == "destroy":
+                return await self._pve_lab.destroy_guest(
+                    int(args["vmid"]), confirmed=bool(args.get("confirmed", False))
+                )
+            if act == "destroy_pool":
+                return await self._pve_lab.destroy_pool(
+                    confirmed=bool(args.get("confirmed", False))
+                )
+            raise ValueError(f"Unsupported pve_lab_lifecycle action: {act!r}")
 
         raise ValueError(f"Unknown tool: {name!r}")

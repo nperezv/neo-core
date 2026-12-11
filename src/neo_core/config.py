@@ -195,6 +195,16 @@ class Settings(BaseSettings):
     awx_verify_ssl: bool = False
     awx_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
 
+    # Proxmox VE Lab Orchestrator (Mark II Extension — Pool- & VMID-isolated)
+    pve_lab_url: str = ""
+    pve_lab_token_id: str = ""
+    pve_lab_token_secret: str = ""
+    pve_lab_verify_ssl: bool | None = None
+    pve_lab_pool: str = "neo-lab"
+    pve_lab_vmid_min: int = Field(default=9000, ge=100, le=999999)
+    pve_lab_vmid_max: int = Field(default=9999, ge=100, le=999999)
+    pve_lab_timeout_seconds: float = Field(default=20.0, ge=5.0, le=120.0)
+
     # Background Subagent Jobs (Mark II)
     bg_max_concurrent_jobs: int = Field(default=3, ge=1, le=10)
     bg_job_timeout_seconds: int = Field(default=300, ge=30, le=1800)
@@ -274,6 +284,30 @@ class Settings(BaseSettings):
             and "reemplazar" not in pwd
         )
         return has_token or has_basic
+
+    @property
+    def effective_pve_lab_url(self) -> str:
+        """Return dedicated Lab Proxmox URL or fall back to NEO_PVE_URL."""
+        return (self.pve_lab_url or self.pve_url).strip()
+
+    @property
+    def effective_pve_lab_verify_ssl(self) -> bool:
+        """Return Lab TLS verification override or fall back to NEO_PVE_VERIFY_SSL."""
+        return self.pve_verify_ssl if self.pve_lab_verify_ssl is None else self.pve_lab_verify_ssl
+
+    @property
+    def pve_lab_configured(self) -> bool:
+        """Return True when dedicated Proxmox Lab token settings are valid."""
+        secret = self.pve_lab_token_secret.strip().lower()
+        return bool(
+            self.effective_pve_lab_url
+            and self.pve_lab_token_id.strip()
+            and secret
+            and "replace" not in secret
+            and "reemplazar" not in secret
+            and self.pve_lab_pool.strip()
+            and self.pve_lab_vmid_min <= self.pve_lab_vmid_max
+        )
 
     @property
     def watched_ha_entities(self) -> list[str]:

@@ -29,6 +29,7 @@ from neo_core.db.store import InMemoryStore, NeoStore, PostgresStore
 from neo_core.llm.router import ImageAttachment, LLMRouter
 from neo_core.tools.awx import AWXClient
 from neo_core.tools.home_assistant import HomeAssistantClient
+from neo_core.tools.proxmox_lab import ProxmoxLabOrchestrator
 from neo_core.tools.registry import ToolRegistry
 from neo_core.tools.watchdog import InfraWatchdog, ProbeIssue
 from neo_core.tools.workspace import WorkspaceWorkshop
@@ -274,6 +275,9 @@ class AppContainer:
         self.broadcaster = VoiceBroadcaster(self.settings, self.tts, self.clips, self.ha)
         self.workshop = WorkspaceWorkshop(self.settings)
         self.awx = AWXClient(self.settings)
+        self.pve_lab = ProxmoxLabOrchestrator(
+            self.settings, self.protocols, workshop=self.workshop
+        )
         self.watchdog = InfraWatchdog(
             self.settings,
             self.store,
@@ -290,6 +294,7 @@ class AppContainer:
             watchdog=self.watchdog,
             workshop=self.workshop,
             awx=self.awx,
+            pve_lab=self.pve_lab,
         )
         self.agent = NeoAgent(
             self.settings, self.store, self.router, self.protocols, self.tools, self.ha
@@ -444,6 +449,7 @@ def create_app(
                 "searxng_configured": bool(cfg.searxng_url.strip()),
                 "watchdog_enabled": cfg.watchdog_enabled,
                 "pve_configured": cfg.pve_configured,
+                "pve_lab_configured": cfg.pve_lab_configured,
                 "awx_configured": cfg.awx_configured,
                 "background_jobs_active": container.jobs.active_count(),
                 "docker_socket_available": Path(cfg.docker_socket_path).exists(),
@@ -784,6 +790,25 @@ def create_app(
         try:
             ping = await container.awx.ping()
             return {"configured": True, **ping}
+        except Exception as exc:
+            return {"ok": False, "configured": True, "error": str(exc)}
+
+    @app.get("/v1/lab/status")
+    async def get_lab_status() -> dict[str, object]:
+        if not cfg.pve_lab_configured:
+            return {
+                "ok": False,
+                "configured": False,
+                "pool": cfg.pve_lab_pool,
+                "vmid_range": f"{cfg.pve_lab_vmid_min}..{cfg.pve_lab_vmid_max}",
+                "error": (
+                    "Proxmox Lab API token not configured "
+                    "(set NEO_PVE_LAB_TOKEN_ID and NEO_PVE_LAB_TOKEN_SECRET)."
+                ),
+            }
+        try:
+            overview = await container.pve_lab.inspect_overview()
+            return {"configured": True, **overview}
         except Exception as exc:
             return {"ok": False, "configured": True, "error": str(exc)}
 

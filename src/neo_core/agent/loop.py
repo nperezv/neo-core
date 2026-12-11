@@ -55,6 +55,9 @@ _ENGINEERING_HINTS: tuple[str, ...] = (
     "repositorio",
     "github",
     "refactor",
+    "cloud-init",
+    "laboratorio",
+    "snapshot",
 )
 
 

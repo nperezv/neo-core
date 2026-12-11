@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -136,3 +137,12 @@ async def test_background_job_failure_and_cancellation_and_api(monkeypatch) -> N
 
         listed = client.get("/v1/jobs").json()
         assert len(listed["jobs"]) >= 2
+
+
+def test_modules_using_type_checking_enable_future_annotations() -> None:
+    """Guard against Python 3.12 NameError when running code built/tested on Python 3.14."""
+    src_root = Path(__file__).resolve().parent.parent / "src"
+    for py_file in src_root.rglob("*.py"):
+        text = py_file.read_text(encoding="utf-8")
+        if "TYPE_CHECKING" in text:
+            assert "from __future__ import annotations" in text, str(py_file)

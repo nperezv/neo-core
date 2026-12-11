@@ -1,0 +1,322 @@
+"""Tests for Mark II Proxmox VE Lab Orchestrator (guards, cloning, snapshots, inventory)."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from neo_core.config import Settings
+from neo_core.core.protocols import ProtocolManager
+from neo_core.db.store import InMemoryStore
+from neo_core.main import create_app
+from neo_core.tools.proxmox_lab import ProxmoxLabOrchestrator
+from neo_core.tools.registry import ToolRegistry
+from neo_core.tools.workspace import WorkspaceWorkshop
+
+
+class _FakePVEBackend:
+    """Stateful fake Proxmox VE /api2/json API for end-to-end lab orchestration tests."""
+
+    def __init__(self) -> None:
+        self.resources: list[dict[str, Any]] = [
+            {
+                "type": "node",
+                "node": "pve01",
+                "status": "online",
+                "cpu": 0.12,
+                "mem": 4000,
+                "maxmem": 16000,
+            },
+            {
+                "type": "storage",
+                "storage": "local-lvm",
+                "node": "pve01",
+                "content": "images,rootdir",
+                "status": "available",
+                "disk": 100,
+                "maxdisk": 1000,
+            },
+            {
+                "type": "lxc",
+                "vmid": 106,
+                "name": "pmadinf-neo01",
+                "node": "pve01",
+                "status": "running",
+                "template": 0,
+            },
+            {
+                "type": "qemu",
+                "vmid": 900,
+                "name": "debian-12-cloudinit",
+                "node": "pve01",
+                "status": "stopped",
+                "template": 1,
+            },
+            {
+                "type": "lxc",
+                "vmid": 9050,
+                "name": "stray-outside-pool",
+                "node": "pve01",
+                "status": "stopped",
+                "template": 0,
+            },
+        ]
+        self.pool_members: dict[int, dict[str, Any]] = {}
+        self.snapshots: dict[int, list[dict[str, Any]]] = {}
+        self.config_calls: list[dict[str, Any]] = []
+        self.deleted_vmids: list[int] = []
+        self._task_seq = 0
+        self._poll_counts: dict[str, int] = {}
+
+    def _next_upid(self, tag: str) -> str:
+        self._task_seq += 1
+        upid = f"UPID:pve01:00001:{self._task_seq:04d}:{tag}"
+        self._poll_counts[upid] = 0
+        return upid
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("Authorization") == "PVEAPIToken=neo-lab@pve!lab=secret"
+        path = request.url.path
+        method = request.method
+
+        if method == "GET" and path == "/api2/json/cluster/resources":
+            return httpx.Response(200, json={"data": self.resources})
+
+        if method == "GET" and path == "/api2/json/pools/neo-lab":
+            return httpx.Response(
+                200,
+                json={
+                    "data": {"poolid": "neo-lab", "members": list(self.pool_members.values())}
+                },
+            )
+
+        if method == "GET" and "/tasks/" in path and path.endswith("/status"):
+            upid = path.split("/tasks/", 1)[1].rsplit("/status", 1)[0]
+            self._poll_counts[upid] = self._poll_counts.get(upid, 0) + 1
+            if self._poll_counts[upid] == 1:
+                return httpx.Response(200, json={"data": {"status": "running"}})
+            return httpx.Response(200, json={"data": {"status": "stopped", "exitstatus": "OK"}})
+
+        if method == "POST" and path == "/api2/json/nodes/pve01/qemu/900/clone":
+            body = dict(httpx.QueryParams(request.content.decode()))
+            newid = int(body["newid"])
+            guest = {
+                "type": "qemu",
+                "vmid": newid,
+                "name": body["name"],
+                "node": "pve01",
+                "status": "stopped",
+                "template": 0,
+            }
+            self.resources.append(guest)
+            self.pool_members[newid] = dict(guest)
+            self.snapshots[newid] = []
+            return httpx.Response(200, json={"data": self._next_upid("clone")})
+
+        if method == "PUT" and "/config" in path:
+            body = dict(httpx.QueryParams(request.content.decode()))
+            self.config_calls.append({"path": path, **body})
+            return httpx.Response(200, json={"data": None})
+
+        if method == "POST" and path.endswith("/status/start"):
+            vmid = int(path.split("/")[6])
+            self.pool_members[vmid]["status"] = "running"
+            return httpx.Response(200, json={"data": self._next_upid("start")})
+
+        if method == "POST" and path.endswith("/status/stop"):
+            vmid = int(path.split("/")[6])
+            self.pool_members[vmid]["status"] = "stopped"
+            return httpx.Response(200, json={"data": self._next_upid("stop")})
+
+        if method == "GET" and path.endswith("/agent/network-get-interfaces"):
+            vmid = int(path.split("/")[6])
+            octet = 10 + (vmid - 9000)
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "result": [
+                            {
+                                "name": "lo",
+                                "ip-addresses": [
+                                    {"ip-address": "127.0.0.1", "ip-address-type": "ipv4"}
+                                ],
+                            },
+                            {
+                                "name": "eth0",
+                                "ip-addresses": [
+                                    {"ip-address": f"10.100.50.{octet}", "ip-address-type": "ipv4"},
+                                    {"ip-address": "169.254.1.2", "ip-address-type": "ipv4"},
+                                ],
+                            },
+                        ]
+                    }
+                },
+            )
+
+        if method == "GET" and path.endswith("/snapshot"):
+            vmid = int(path.split("/")[6])
+            return httpx.Response(
+                200,
+                json={"data": [*self.snapshots.get(vmid, []), {"name": "current"}]},
+            )
+
+        if method == "POST" and path.endswith("/snapshot"):
+            vmid = int(path.split("/")[6])
+            body = dict(httpx.QueryParams(request.content.decode()))
+            self.snapshots.setdefault(vmid, []).append(
+                {"name": body["snapname"], "description": body.get("description", ""), "vmstate": 0}
+            )
+            return httpx.Response(200, json={"data": self._next_upid("snap")})
+
+        if method == "POST" and "/snapshot/" in path and path.endswith("/rollback"):
+            return httpx.Response(200, json={"data": self._next_upid("rollback")})
+
+        if method == "DELETE" and "/nodes/pve01/qemu/" in path:
+            vmid = int(path.rsplit("/", 1)[-1])
+            self.deleted_vmids.append(vmid)
+            self.pool_members.pop(vmid, None)
+            self.resources = [r for r in self.resources if r.get("vmid") != vmid]
+            return httpx.Response(200, json={"data": self._next_upid("destroy")})
+
+        return httpx.Response(404, json={"data": None})
+
+
+def _lab_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        llm_api_key="sk-ant-test",
+        ha_token="",
+        workspace_root=str(tmp_path),
+        pve_url="https://10.100.30.101:8006",
+        pve_lab_token_id="neo-lab@pve!lab",
+        pve_lab_token_secret="secret",
+        pve_lab_pool="neo-lab",
+        pve_lab_vmid_min=9000,
+        pve_lab_vmid_max=9999,
+    )
+
+
+@pytest.mark.asyncio
+async def test_pve_lab_safety_guards_block_production_and_require_confirmation(
+    tmp_path: Path,
+) -> None:
+    backend = _FakePVEBackend()
+    backend.pool_members[9001] = {
+        "type": "qemu",
+        "vmid": 9001,
+        "name": "neo-lab-box1",
+        "node": "pve01",
+        "status": "running",
+    }
+    cfg = _lab_settings(tmp_path)
+    protocols = ProtocolManager()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg, protocols, workshop=WorkspaceWorkshop(cfg), client=client, task_poll_interval=0.01
+        )
+
+        # Cannot touch production CT outside VMID range 9000..9999
+        with pytest.raises(PermissionError, match="outside isolated lab range"):
+            await orch.power_action(106, "stop")
+
+        # Cannot touch stray VMID even inside 9000..9999 if not a member of neo-lab pool
+        with pytest.raises(PermissionError, match="not a member of lab pool"):
+            await orch.destroy_guest(9050, confirmed=True)
+
+        # Cannot clone a live non-template production CT
+        with pytest.raises(PermissionError, match="not marked as a template"):
+            await orch.clone_template(106, "copy-prod")
+
+        # Destroying requires explicit confirmation or active clean_slate protocol
+        denied = await orch.destroy_guest(9001, confirmed=False)
+        assert denied["ok"] is False
+        assert denied["requires_confirmation"] is True
+        assert backend.deleted_vmids == []
+
+        # clean_slate protocol authorizes controlled teardown
+        protocols.activate("clean_slate", confirmed=True)
+        ok_del = await orch.destroy_guest(9001)
+        assert ok_del["ok"] is True
+        assert backend.deleted_vmids == [9001]
+
+
+@pytest.mark.asyncio
+async def test_pve_lab_provision_stack_inventory_snapshots_and_teardown(tmp_path: Path) -> None:
+    backend = _FakePVEBackend()
+    cfg = _lab_settings(tmp_path)
+    protocols = ProtocolManager()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg, protocols, workshop=WorkspaceWorkshop(cfg), client=client, task_poll_interval=0.01
+        )
+
+        overview = await orch.inspect_overview()
+        assert overview["templates"][0]["vmid"] == 900
+        assert overview["pool"] == "neo-lab"
+
+        stack = await orch.provision_stack(
+            lab_name="awx-smoke",
+            nodes=[
+                {
+                    "name": "web1",
+                    "source_vmid": 900,
+                    "cores": 2,
+                    "memory_mb": 2048,
+                    "ipconfig0": "ip=dhcp",
+                    "ciuser": "neo",
+                },
+                {"name": "db1", "source_vmid": 900, "cores": 2, "memory_mb": 2048},
+            ],
+        )
+        assert stack["ok"] is True
+        assert [c["vmid"] for c in stack["created"]] == [9000, 9001]
+        assert stack["created"][0]["name"] == "neo-lab-awx-smoke-web1"
+
+        inv_file = tmp_path / "ansible" / "labs" / "awx-smoke" / "hosts.yml"
+        assert inv_file.exists()
+        inv_text = inv_file.read_text(encoding="utf-8")
+        assert "10.100.50.10" in inv_text
+        assert "169.254.1.2" not in inv_text
+        assert "127.0.0.1" not in inv_text
+
+        snap = await orch.create_snapshot(9000, "before_patch", description="Baseline")
+        assert snap["snapshot"] == "before_patch"
+        snaps = await orch.list_snapshots(9000)
+        assert snaps["snapshots"][0]["name"] == "before_patch"
+        rb = await orch.rollback_snapshot(9000, "before_patch")
+        assert rb["rolled_back_to"] == "before_patch"
+
+        pool_wipe = await orch.destroy_pool(confirmed=True)
+        assert pool_wipe["ok"] is True
+        assert sorted(backend.deleted_vmids) == [9000, 9001]
+
+
+@pytest.mark.asyncio
+async def test_pve_lab_tools_and_fastapi_status_endpoints(tmp_path: Path, monkeypatch) -> None:
+    unconf_cfg = Settings(llm_api_key="sk-ant-test", ha_token="", workspace_root=str(tmp_path))
+    tools = ToolRegistry(unconf_cfg, InMemoryStore(), ProtocolManager())
+    names = {t.name for t in tools.definitions()}
+    assert {"pve_lab_inspect", "pve_lab_provision", "pve_lab_lifecycle"}.issubset(names)
+
+    app_unconf = create_app(unconf_cfg, enable_background=False)
+    with TestClient(app_unconf) as client:
+        assert client.get("/v1/status").json()["integrations"]["pve_lab_configured"] is False
+        lab_res = client.get("/v1/lab/status").json()
+        assert lab_res["configured"] is False
+        assert lab_res["ok"] is False
+
+    conf_cfg = _lab_settings(tmp_path)
+    app_conf = create_app(conf_cfg, enable_background=False)
+
+    async def fake_overview():
+        return {"ok": True, "pool": "neo-lab", "templates": [{"vmid": 900}], "lab_guests": []}
+
+    with TestClient(app_conf) as client:
+        monkeypatch.setattr(app_conf.state.container.pve_lab, "inspect_overview", fake_overview)
+        assert client.get("/v1/status").json()["integrations"]["pve_lab_configured"] is True
+        lab_live = client.get("/v1/lab/status").json()
+        assert lab_live["ok"] is True
+        assert json.loads(json.dumps(lab_live))["pool"] == "neo-lab"

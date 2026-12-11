@@ -826,96 +826,157 @@ class AWXClient:
             },
         }
 
+    async def _delete_resource(
+        self,
+        *,
+        endpoint: str,
+        action: str,
+        kind: str,
+        resource_id: int,
+        label: str,
+        preview_fields: dict[str, Any],
+        confirmed: bool,
+    ) -> dict[str, Any]:
+        self._require_write_enabled()
+        rid = int(resource_id)
+        detail = await self._get(f"{endpoint}/{rid}/")
+        if not confirmed:
+            target = {"id": rid, "name": detail.get("name", "")}
+            for out_key, src_key in preview_fields.items():
+                if isinstance(src_key, tuple):
+                    sf_key, nested_key = src_key
+                    target[out_key] = (
+                        (detail.get("summary_fields") or {}).get(sf_key) or {}
+                    ).get(nested_key, "")
+                else:
+                    target[out_key] = detail.get(src_key, "")
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": action,
+                "target": target,
+                "message": (
+                    f"Deleting {label} requires explicit confirmation (confirmed=true)."
+                ),
+            }
+        await self._delete(f"{endpoint}/{rid}/")
+        return {
+            "ok": True,
+            "deleted": {
+                "kind": kind,
+                "id": rid,
+                "name": detail.get("name", ""),
+            },
+        }
+
     async def delete_inventory(
         self, inventory_id: int, *, confirmed: bool = False
     ) -> dict[str, Any]:
         """Delete an AWX inventory (and its inventory hosts) after explicit confirmation."""
-        self._require_write_enabled()
-        iid = int(inventory_id)
-        detail = await self._get(f"/inventories/{iid}/")
-        if not confirmed:
-            return {
-                "ok": False,
-                "requires_confirmation": True,
-                "action": "delete_inventory",
-                "target": {
-                    "id": iid,
-                    "name": detail.get("name", ""),
-                    "total_hosts": detail.get("total_hosts", 0),
-                },
-                "message": (
-                    "Deleting an AWX inventory requires explicit confirmation (confirmed=true)."
-                ),
-            }
-        await self._delete(f"/inventories/{iid}/")
-        return {
-            "ok": True,
-            "deleted": {
-                "kind": "inventory",
-                "id": iid,
-                "name": detail.get("name", ""),
+        return await self._delete_resource(
+            endpoint="/inventories",
+            action="delete_inventory",
+            kind="inventory",
+            resource_id=inventory_id,
+            label="an AWX inventory",
+            preview_fields={"total_hosts": "total_hosts"},
+            confirmed=confirmed,
+        )
+
+    async def delete_host(
+        self, host_id: int, *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        """Remove a single host from an AWX inventory after explicit confirmation."""
+        return await self._delete_resource(
+            endpoint="/hosts",
+            action="delete_host",
+            kind="host",
+            resource_id=host_id,
+            label="an AWX host",
+            preview_fields={
+                "inventory_id": "inventory",
+                "inventory_name": ("inventory", "name"),
+                "enabled": "enabled",
             },
-        }
+            confirmed=confirmed,
+        )
 
     async def delete_job_template(
         self, template_id: int, *, confirmed: bool = False
     ) -> dict[str, Any]:
         """Delete an AWX Job Template after explicit confirmation."""
-        self._require_write_enabled()
-        tid = int(template_id)
-        detail = await self._get(f"/job_templates/{tid}/")
-        if not confirmed:
-            return {
-                "ok": False,
-                "requires_confirmation": True,
-                "action": "delete_template",
-                "target": {
-                    "id": tid,
-                    "name": detail.get("name", ""),
-                    "playbook": detail.get("playbook", ""),
-                },
-                "message": (
-                    "Deleting an AWX Job Template requires explicit confirmation (confirmed=true)."
-                ),
-            }
-        await self._delete(f"/job_templates/{tid}/")
-        return {
-            "ok": True,
-            "deleted": {
-                "kind": "job_template",
-                "id": tid,
-                "name": detail.get("name", ""),
-            },
-        }
+        return await self._delete_resource(
+            endpoint="/job_templates",
+            action="delete_template",
+            kind="job_template",
+            resource_id=template_id,
+            label="an AWX Job Template",
+            preview_fields={"playbook": "playbook"},
+            confirmed=confirmed,
+        )
 
     async def delete_project(
         self, project_id: int, *, confirmed: bool = False
     ) -> dict[str, Any]:
         """Delete an AWX SCM Project after explicit confirmation."""
+        return await self._delete_resource(
+            endpoint="/projects",
+            action="delete_project",
+            kind="project",
+            resource_id=project_id,
+            label="an AWX Project",
+            preview_fields={"scm_url": "scm_url"},
+            confirmed=confirmed,
+        )
+
+    async def cancel_job(
+        self, job_id: int, *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        """Cancel a queued, pending, or running AWX job after explicit confirmation."""
         self._require_write_enabled()
-        pid = int(project_id)
-        detail = await self._get(f"/projects/{pid}/")
+        jid = int(job_id)
+        detail = await self._get(f"/jobs/{jid}/")
+        status = str(detail.get("status") or "").lower()
+        if status in _AWX_TERMINAL_STATUSES:
+            return {
+                "ok": False,
+                "job_id": jid,
+                "name": detail.get("name", ""),
+                "status": status,
+                "message": f"AWX job {jid} is already in terminal state {status!r}.",
+            }
+        can_info = await self._get(f"/jobs/{jid}/cancel/")
+        if not can_info.get("can_cancel", True):
+            return {
+                "ok": False,
+                "job_id": jid,
+                "name": detail.get("name", ""),
+                "status": status,
+                "can_cancel": False,
+                "message": f"AWX reports job {jid} cannot be canceled right now.",
+            }
         if not confirmed:
             return {
                 "ok": False,
                 "requires_confirmation": True,
-                "action": "delete_project",
+                "action": "cancel_job",
                 "target": {
-                    "id": pid,
+                    "id": jid,
                     "name": detail.get("name", ""),
-                    "scm_url": detail.get("scm_url", ""),
+                    "status": status,
+                    "playbook": detail.get("playbook", ""),
                 },
                 "message": (
-                    "Deleting an AWX Project requires explicit confirmation (confirmed=true)."
+                    "Canceling a running AWX job requires explicit confirmation (confirmed=true)."
                 ),
             }
-        await self._delete(f"/projects/{pid}/")
+        await self._post(f"/jobs/{jid}/cancel/", json_body={})
         return {
             "ok": True,
-            "deleted": {
-                "kind": "project",
-                "id": pid,
+            "canceled": {
+                "job_id": jid,
                 "name": detail.get("name", ""),
+                "previous_status": status,
             },
         }
 

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import random
 import re
 import time as time_mod
 import uuid
@@ -178,20 +179,159 @@ class BackgroundJobRequest(BaseModel):
     notify_on_complete: bool = True
 
 
-def _voice_ack_phrase(tool_name: str | None = None) -> str:
-    """Return a concise JARVIS voice acknowledgement for active tool/wait domains."""
+_ACK_POOLS: dict[str, list[str]] = {
+    "pve_build": [
+        "En marcha con el laboratorio, señor.",
+        "Preparando el entorno en Proxmox.",
+        "Desplegando el recurso en el laboratorio, señor.",
+        "Me pongo con esa máquina en Proxmox.",
+    ],
+    "pve_lifecycle": [
+        "Ajustando el laboratorio, señor.",
+        "Aplicando el cambio en Proxmox.",
+        "Ejecutando la operación en el laboratorio.",
+    ],
+    "pve_inspect": [
+        "Revisando los nodos de Proxmox, señor.",
+        "Consultando el estado del laboratorio.",
+    ],
+    "awx_sync": [
+        "Sincronizando el proyecto en AWX, señor.",
+        "Actualizando los playbooks en AWX.",
+        "Conectando con AWX para sincronizar.",
+    ],
+    "awx_run": [
+        "Lanzando la ejecución en AWX, señor.",
+        "Ejecutando en AWX y siguiendo el resultado.",
+        "Conectando con AWX ahora mismo, señor.",
+    ],
+    "awx_general": [
+        "Consultando AWX ahora mismo, señor.",
+        "Conectando con AWX.",
+        "Revisando ese recurso en AWX, señor.",
+    ],
+    "web": [
+        "Contrastando la información, señor.",
+        "Buscando esos datos ahora mismo.",
+        "Lo consulto un momento, señor.",
+    ],
+    "sandbox": [
+        "Ejecutando la comprobación, señor.",
+        "Probándolo en el entorno aislado.",
+        "Verificándolo ahora mismo.",
+    ],
+    "git_remote": [
+        "Sincronizando el repositorio remoto, señor.",
+        "Conectando con el repositorio Git.",
+    ],
+    "background": [
+        "Lo dejo en marcha en segundo plano, señor.",
+        "Lanzándolo en segundo plano ahora.",
+    ],
+    "home": [
+        "Comprobando la casa un momento, señor.",
+        "Revisando el estado doméstico ahora.",
+    ],
+    "wait": [
+        "Dame un segundo, señor.",
+        "Un instante, lo estoy revisando.",
+        "Analizándolo ahora mismo, señor.",
+        "Déjeme comprobar ese detalle un momento.",
+    ],
+}
+
+
+def _pick_non_repeating(options: list[str], *, exclude: str = "") -> str:
+    choices = [opt for opt in options if opt != exclude] or list(options)
+    return random.choice(choices)
+
+
+def _should_emit_early_tool_ack(
+    tool_name: str, args: dict[str, Any] | None = None
+) -> bool:
+    """Only emit immediate voice ack when a tool genuinely incurs multi-second external latency."""
+    payload = args or {}
+    action = str(payload.get("action") or "").strip().lower()
+    confirmed = bool(payload.get("confirmed"))
+
+    if tool_name == "pve_lab_provision":
+        return action in {
+            "download_vztmpl",
+            "create_lxc",
+            "clone",
+            "stack",
+            "export_inventory",
+        }
+    if tool_name == "pve_lab_lifecycle":
+        if action in {"destroy", "destroy_pool"}:
+            return confirmed
+        return action in {"start", "shutdown", "stop", "reboot", "snapshot", "rollback"}
+    if tool_name == "awx_manage":
+        if action in {"sync_project", "wait_job"}:
+            return True
+        if action in {"launch_job", "create_project"}:
+            return confirmed
+        return False
+    if tool_name == "workspace_git":
+        if action in {"clone", "pull"}:
+            return True
+        return action == "push" and confirmed
+    return tool_name in {
+        "sandbox_run",
+        "spawn_background_job",
+        "web_search",
+        "fetch_url",
+    }
+
+
+def _voice_ack_phrase(
+    tool_name: str | None = None,
+    *,
+    action: str = "",
+    user_text: str = "",
+    exclude: str = "",
+) -> str:
+    """Return a natural, context-aware, non-repetitive JARVIS voice acknowledgement."""
     name = (tool_name or "").strip()
-    if name in {"pve_lab_provision", "pve_lab_lifecycle"}:
-        return "En marcha con el laboratorio, señor."
-    if name == "pve_lab_inspect":
-        return "Comprobando el laboratorio, señor."
-    if name.startswith("awx_"):
-        return "Conectando con AWX, señor."
-    if name in {"web_search", "fetch_url"}:
-        return "Buscando la información, señor."
-    if name in {"sandbox_run", "spawn_background_job", "workspace_git"}:
-        return "En ello, señor."
-    return "Recibido, señor. Un momento."
+    act = action.strip().lower()
+    lowered_text = user_text.lower()
+
+    if name == "pve_lab_provision":
+        pool = _ACK_POOLS["pve_build"]
+    elif name == "pve_lab_lifecycle":
+        pool = _ACK_POOLS["pve_lifecycle"]
+    elif name == "pve_lab_inspect":
+        pool = _ACK_POOLS["pve_inspect"]
+    elif name.startswith("awx_"):
+        if act == "sync_project":
+            pool = _ACK_POOLS["awx_sync"]
+        elif act in {"launch_job", "wait_job"}:
+            pool = _ACK_POOLS["awx_run"]
+        else:
+            pool = _ACK_POOLS["awx_general"]
+    elif name in {"web_search", "fetch_url"}:
+        pool = _ACK_POOLS["web"]
+    elif name == "workspace_git":
+        pool = (
+            _ACK_POOLS["git_remote"]
+            if act in {"clone", "pull", "push"}
+            else _ACK_POOLS["sandbox"]
+        )
+    elif name == "sandbox_run":
+        pool = _ACK_POOLS["sandbox"]
+    elif name == "spawn_background_job":
+        pool = _ACK_POOLS["background"]
+    elif name in {"control_lights", "get_lights_status", "party_control", "get_ha_entity"}:
+        pool = _ACK_POOLS["home"]
+    elif any(k in lowered_text for k in ("luz", "luces", "cocina", "salón", "casa")):
+        pool = _ACK_POOLS["home"]
+    elif any(k in lowered_text for k in ("awx", "ansible", "playbook")):
+        pool = _ACK_POOLS["awx_general"]
+    elif any(k in lowered_text for k in ("proxmox", "contenedor", "lxc", "máquina", "lab")):
+        pool = _ACK_POOLS["pve_build"]
+    else:
+        pool = _ACK_POOLS["wait"]
+    return _pick_non_repeating(pool, exclude=exclude)
 
 
 def _extract_last_user_text(messages: list[OpenAIChatMessage]) -> str:
@@ -237,6 +377,7 @@ class AppContainer:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._cast_lock = asyncio.Lock()
         self._cast_busy_until = 0.0
+        self._last_voice_ack: dict[str, str] = {}
         self.broadcaster = VoiceBroadcaster(settings, self.tts, self.clips, self.ha)
         self._rebuild_runtime_services()
 
@@ -518,6 +659,7 @@ def create_app(
                 "pve_lab_configured": cfg.pve_lab_configured,
                 "awx_configured": cfg.awx_configured,
                 "awx_write_enabled": cfg.awx_allow_write,
+                "git_playbooks_configured": cfg.git_playbooks_configured,
                 "background_jobs_active": container.jobs.active_count(),
                 "docker_socket_available": Path(cfg.docker_socket_path).exists(),
                 "sandbox_socket_available": Path(cfg.sandbox_socket_path).exists(),
@@ -586,24 +728,17 @@ def create_app(
             turn_done = False
             has_delta_text = False
             active_tool: str | None = None
+            active_tool_action = ""
             ack_task: asyncio.Task[None] | None = None
-            heavy_ack_tools = frozenset(
-                {
-                    "pve_lab_provision",
-                    "pve_lab_lifecycle",
-                    "awx_manage",
-                    "sandbox_run",
-                    "spawn_background_job",
-                    "web_search",
-                    "fetch_url",
-                }
-            )
 
             async def _emit_voice_ack(phrase: str) -> None:
                 nonlocal ack_sent
                 if not wants_voice or ack_sent or turn_done or turn_audio.started:
                     return
                 ack_sent = True
+                if len(container._last_voice_ack) > 200:
+                    container._last_voice_ack.clear()
+                container._last_voice_ack[req.session_id] = phrase
                 await queue.put({"type": "ack", "text": phrase})
                 clip_id, _, _ = container.broadcaster.prepare_clip(phrase)
                 if clip_id and wants_browser:
@@ -615,14 +750,21 @@ def create_app(
 
             async def _ack_watchdog() -> None:
                 try:
-                    await asyncio.sleep(1.1)
+                    await asyncio.sleep(3.2)
                     if (
                         not turn_done
                         and not ack_sent
                         and not turn_audio.started
                         and not has_delta_text
                     ):
-                        await _emit_voice_ack(_voice_ack_phrase(active_tool))
+                        prev = container._last_voice_ack.get(req.session_id, "")
+                        phrase = _voice_ack_phrase(
+                            active_tool,
+                            action=active_tool_action,
+                            user_text=req.message,
+                            exclude=prev,
+                        )
+                        await _emit_voice_ack(phrase)
                 except asyncio.CancelledError:
                     return
 
@@ -640,9 +782,10 @@ def create_app(
                     if wants_speaker:
                         speaker_cast = container.dispatch_clip_cast(turn_audio.turn_id)
 
-            async def _on_tool(tool_name: str) -> None:
-                nonlocal sentence_buf, active_tool
+            async def _on_tool(tool_name: str, tool_args: dict[str, Any] | None = None) -> None:
+                nonlocal sentence_buf, active_tool, active_tool_action
                 active_tool = tool_name
+                active_tool_action = str((tool_args or {}).get("action") or "")
                 if sentence_buf.strip() and wants_voice:
                     await _push_voice_segment(sentence_buf.strip())
                 sentence_buf = ""
@@ -651,9 +794,16 @@ def create_app(
                     wants_voice
                     and not ack_sent
                     and not turn_audio.started
-                    and tool_name in heavy_ack_tools
+                    and _should_emit_early_tool_ack(tool_name, tool_args)
                 ):
-                    await _emit_voice_ack(_voice_ack_phrase(tool_name))
+                    prev = container._last_voice_ack.get(req.session_id, "")
+                    phrase = _voice_ack_phrase(
+                        tool_name,
+                        action=active_tool_action,
+                        user_text=req.message,
+                        exclude=prev,
+                    )
+                    await _emit_voice_ack(phrase)
 
             async def _on_delta(delta: str) -> None:
                 nonlocal sentence_buf, has_delta_text

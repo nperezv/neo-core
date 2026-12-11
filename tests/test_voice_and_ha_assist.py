@@ -592,3 +592,84 @@ async def test_cast_serialized_prevents_ack_cutoffs() -> None:
     await asyncio.gather(*list(container._bg_tasks))
     assert len(timestamps) == 2
     assert (timestamps[1][1] - timestamps[0][1]) >= 0.12
+
+
+def test_voice_ack_is_selective_and_non_repetitive(monkeypatch) -> None:
+    from neo_core.llm.router import ToolCall
+    from neo_core.main import _should_emit_early_tool_ack, _voice_ack_phrase
+
+    first = _voice_ack_phrase(None, user_text="hola")
+    assert "Recibido" not in first
+    second = _voice_ack_phrase(None, user_text="hola", exclude=first)
+    assert second != first
+
+    assert (
+        _should_emit_early_tool_ack(
+            "awx_manage", {"action": "launch_job", "confirmed": False}
+        )
+        is False
+    )
+    assert (
+        _should_emit_early_tool_ack(
+            "awx_manage", {"action": "launch_job", "confirmed": True}
+        )
+        is True
+    )
+    assert _should_emit_early_tool_ack("open_project", {"name": "Atlas"}) is False
+
+    cfg = Settings(
+        llm_api_key="sk-ant-test",
+        ha_token="",
+        tts_enabled=True,
+        awx_url="http://awx.local",
+        awx_token="tok",
+    )
+    app = create_app(cfg, synthesizer=DummySynthesizer(), enable_background=False)
+    step = 0
+
+    async def fake_stream(messages, **kwargs):
+        nonlocal step
+        step += 1
+        if step == 1:
+            return LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        id="call_open",
+                        name="open_project",
+                        arguments={"name": "Atlas"},
+                    )
+                ],
+                model="claude-haiku-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            )
+        cb = kwargs.get("on_text_delta")
+        final = "Proyecto Atlas abierto, señor. ¿Qué objetivo tiene?"
+        if cb:
+            await cb(final)
+        return LLMResponse(
+            text=final,
+            tool_calls=[],
+            model="claude-haiku-5-5",
+            provider="anthropic",
+            usage=TokenUsage(),
+        )
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(client.app.state.container.router, "complete_stream", fake_stream)
+        with client.stream(
+            "POST",
+            "/v1/chat/stream",
+            json={"message": "Vamos a empezar un nuevo proyecto", "speak_mode": "browser"},
+        ) as resp:
+            assert resp.status_code == 200
+            events = [
+                json.loads(line[6:])
+                for line in resp.iter_lines()
+                if line.startswith("data: ")
+            ]
+
+    types = [ev["type"] for ev in events]
+    assert "ack" not in types
+    assert types[-1] == "done"

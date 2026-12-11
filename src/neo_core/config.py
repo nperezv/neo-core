@@ -187,6 +187,11 @@ class Settings(BaseSettings):
     sandbox_timeout_seconds: int = Field(default=30, ge=5, le=120)
     sandbox_allow_local_fallback: bool = False
 
+    # Git Playbook Remote Sync (Mark II: optional remote + token for workspace_git push/pull)
+    git_playbooks_repo_url: str = ""
+    git_username: str = "x-access-token"
+    git_token: str = ""
+
     # AWX / Ansible Copilot (Mark II: Read inspection + confirmed template/job automation)
     awx_url: str = ""
     awx_token: str = ""
@@ -297,6 +302,11 @@ class Settings(BaseSettings):
     def effective_pve_lab_verify_ssl(self) -> bool:
         """Return Lab TLS verification override or fall back to NEO_PVE_VERIFY_SSL."""
         return self.pve_verify_ssl if self.pve_lab_verify_ssl is None else self.pve_lab_verify_ssl
+
+    @property
+    def git_playbooks_configured(self) -> bool:
+        """Return True when a default Git remote URL for playbooks is configured."""
+        return bool(self.git_playbooks_repo_url.strip())
 
     @property
     def pve_lab_configured(self) -> bool:

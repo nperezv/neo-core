@@ -648,3 +648,95 @@ async def test_awx_delete_teardown_actions_require_confirmation(tmp_path: Path) 
             "/api/v2/job_templates/8/",
             "/api/v2/projects/18/",
         ]
+
+
+@pytest.mark.asyncio
+async def test_awx_delete_host_and_cancel_job(tmp_path: Path) -> None:
+    calls: list[tuple[str, str]] = []
+    job_state = {"status": "running", "can_cancel": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        m = request.method
+        p = request.url.path
+        calls.append((m, p))
+        if m == "GET" and p == "/api/v2/hosts/12/":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 12,
+                    "name": "neo-lab-node1",
+                    "inventory": 3,
+                    "enabled": True,
+                    "summary_fields": {"inventory": {"name": "atlas-lab"}},
+                },
+            )
+        if m == "DELETE" and p == "/api/v2/hosts/12/":
+            return httpx.Response(204)
+        if m == "GET" and p == "/api/v2/jobs/55/":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 55,
+                    "name": "Deploy nginx",
+                    "status": job_state["status"],
+                    "playbook": "nginx.yml",
+                },
+            )
+        if m == "GET" and p == "/api/v2/jobs/55/cancel/":
+            return httpx.Response(200, json={"can_cancel": job_state["can_cancel"]})
+        if m == "POST" and p == "/api/v2/jobs/55/cancel/":
+            return httpx.Response(202)
+        return httpx.Response(404)
+
+    cfg = Settings(
+        awx_url="http://10.100.30.104",
+        awx_token="tok",
+        awx_allow_write=True,
+        workspace_root=str(tmp_path),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as c:
+        awx = AWXClient(cfg, client=c, poll_interval=0.01)
+        tools = ToolRegistry(cfg, InMemoryStore(), ProtocolManager(), awx=awx)
+
+        gate_host, err = await tools.execute(
+            "awx_manage",
+            {"action": "delete_host", "host_id": 12, "confirmed": False},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(gate_host)["requires_confirmation"] is True
+
+        del_host, err = await tools.execute(
+            "awx_manage",
+            {"action": "delete_host", "host_id": 12, "confirmed": True},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(del_host)["deleted"]["kind"] == "host"
+
+        gate_job, err = await tools.execute(
+            "awx_manage",
+            {"action": "cancel_job", "job_id": 55, "confirmed": False},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(gate_job)["requires_confirmation"] is True
+
+        cancel_res, err = await tools.execute(
+            "awx_manage",
+            {"action": "cancel_job", "job_id": 55, "confirmed": True},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(cancel_res)["canceled"]["job_id"] == 55
+
+        job_state["status"] = "successful"
+        done_res, err = await tools.execute(
+            "awx_manage",
+            {"action": "cancel_job", "job_id": 55, "confirmed": True},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(done_res)["ok"] is False
+        assert ("DELETE", "/api/v2/hosts/12/") in calls
+        assert ("POST", "/api/v2/jobs/55/cancel/") in calls

@@ -112,13 +112,16 @@ class _FakePVEBackend:
                 return httpx.Response(200, json={"data": {"status": "running"}})
             return httpx.Response(200, json={"data": {"status": "stopped", "exitstatus": "OK"}})
 
-        if method == "POST" and path == "/api2/json/nodes/pve01/qemu/900/clone":
+        if method == "POST" and path.endswith("/clone"):
+            parts = path.strip("/").split("/")
+            kind = parts[4]
             body = dict(httpx.QueryParams(request.content.decode()))
             newid = int(body["newid"])
+            guest_name = body.get("name") or body.get("hostname", f"vm-{newid}")
             guest = {
-                "type": "qemu",
+                "type": kind,
                 "vmid": newid,
-                "name": body["name"],
+                "name": guest_name,
                 "node": "pve01",
                 "status": "stopped",
                 "template": 0,
@@ -563,3 +566,59 @@ async def test_resume_existing_lxc_inventory_after_dhcp(tmp_path: Path) -> None:
         )
         assert not err and json.loads(cleaned)["removed"] is True
         assert not path.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_lxc_template_clone_and_destroy_protection(tmp_path: Path) -> None:
+    backend = _FakePVEBackend()
+    backend.resources.append(
+        {
+            "type": "lxc",
+            "vmid": 8900,
+            "name": "debian12-ansible",
+            "node": "pve01",
+            "status": "stopped",
+            "template": 1,
+        }
+    )
+    cfg = Settings(
+        pve_lab_url="https://10.100.30.101:8006",
+        pve_lab_token_id="neo-lab@pve!lab",
+        pve_lab_token_secret="secret",
+        pve_lab_pool="neo-lab",
+        workspace_root=str(tmp_path),
+    )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg,
+            ProtocolManager(),
+            workshop=WorkspaceWorkshop(cfg),
+            client=client,
+            task_poll_interval=0.01,
+        )
+        cloned = await orch.clone_template(
+            8900,
+            "atlas-web",
+            bridge="vmbr0",
+            ip="dhcp",
+            wait_seconds=0,
+        )
+        assert cloned["ok"] is True
+        assert cloned["type"] == "lxc"
+        assert cloned["source_template_vmid"] == 8900
+
+        backend.pool_members[9999] = {
+            "vmid": 9999,
+            "type": "lxc",
+            "name": "protected-template",
+            "node": "pve01",
+            "status": "stopped",
+            "template": 1,
+        }
+        with pytest.raises(PermissionError, match="template"):
+            await orch.destroy_guest(9999, confirmed=True)
+
+        teardown = await orch.destroy_pool(confirmed=True)
+        assert teardown["destroyed"][0]["destroyed_vmid"] == cloned["vmid"]
+        assert any(s["vmid"] == 9999 for s in teardown["skipped"])

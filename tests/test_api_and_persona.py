@@ -38,6 +38,9 @@ def test_build_system_prompt_injects_live_context() -> None:
     assert "unsolicited corrections" in prompt
     assert "CANNOT bootstrap `openssh-server`" in prompt
     assert "CANNOT execute `/workspace` files" in prompt
+    assert "Natural J.A.R.V.I.S. Onboarding" in prompt
+    assert "workspace_delete" in prompt
+    assert "debian12-ansible" in prompt
 
 
 def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:

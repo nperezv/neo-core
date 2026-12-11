@@ -507,6 +507,24 @@ class ToolRegistry:
                 },
             ),
             ToolDefinition(
+                name="workspace_delete",
+                description=(
+                    "Safely delete an obsolete file or directory inside the current workspace or "
+                    "active project folder (e.g., old inventories, scripts, or playbooks). "
+                    "Blocks root '.', '.git', symlinks, and managed secrets; requires explicit "
+                    "confirmation (confirmed=true)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "recursive": {"type": "boolean"},
+                        "confirmed": {"type": "boolean"},
+                    },
+                    "required": ["path"],
+                },
+            ),
+            ToolDefinition(
                 name="workspace_search",
                 description="Search text or regular expressions across workspace files.",
                 input_schema={
@@ -525,7 +543,8 @@ class ToolRegistry:
                 name="workspace_git",
                 description=(
                     "Run safe git actions inside a workspace repo: status, diff, log, init, "
-                    "add, commit, branch, checkout, or shallow https/http clone."
+                    "add, commit, branch, checkout, shallow https/http clone, remote_status, "
+                    "set_remote, pull, or push (push requires confirmed=true)."
                 ),
                 input_schema={
                     "type": "object",
@@ -542,14 +561,20 @@ class ToolRegistry:
                                 "branch",
                                 "checkout",
                                 "clone",
+                                "remote_status",
+                                "set_remote",
+                                "pull",
+                                "push",
                             ],
                         },
                         "path": {"type": "string"},
                         "message": {"type": "string"},
                         "paths": {"type": "array", "items": {"type": "string"}},
                         "target": {"type": "string"},
+                        "remote": {"type": "string"},
                         "create_branch": {"type": "boolean"},
                         "url": {"type": "string"},
+                        "confirmed": {"type": "boolean"},
                     },
                     "required": ["action"],
                 },
@@ -612,12 +637,13 @@ class ToolRegistry:
                 name="awx_manage",
                 description=(
                     "Manage AWX resources: create/delete inventories (`create_inventory`, "
-                    "`delete_inventory`), add hosts, create/sync/delete SCM projects, create "
-                    "Machine credentials (including securely from neo_lab_ed25519), create/delete "
-                    "Job Templates (`create_template`, `delete_template`), and launch/wait Jobs. "
-                    "Creating credentials/projects/templates, launching jobs, and deleting any "
-                    "AWX resource require explicit user confirmation (confirmed=true) and "
-                    "NEO_AWX_ALLOW_WRITE=true."
+                    "`delete_inventory`), add or remove hosts (`add_host`, `delete_host`), "
+                    "create/sync/delete SCM projects, create Machine credentials (including "
+                    "securely from neo_lab_ed25519), create/delete Job Templates "
+                    "(`create_template`, `delete_template`), and launch, wait, or cancel Jobs "
+                    "(`launch_job`, `wait_job`, `cancel_job`). Creating credentials/projects/"
+                    "templates, launching/canceling jobs, and deleting any AWX resource require "
+                    "explicit user confirmation (confirmed=true) and NEO_AWX_ALLOW_WRITE=true."
                 ),
                 input_schema={
                     "type": "object",
@@ -627,12 +653,14 @@ class ToolRegistry:
                             "enum": [
                                 "create_inventory",
                                 "add_host",
+                                "delete_host",
                                 "create_project",
                                 "sync_project",
                                 "create_credential",
                                 "create_template",
                                 "launch_job",
                                 "wait_job",
+                                "cancel_job",
                                 "delete_inventory",
                                 "delete_template",
                                 "delete_project",
@@ -642,6 +670,7 @@ class ToolRegistry:
                         "description": {"type": "string"},
                         "organization_id": {"type": "integer", "minimum": 1},
                         "inventory_id": {"type": "integer", "minimum": 1},
+                        "host_id": {"type": "integer", "minimum": 1},
                         "hostname": {"type": "string"},
                         "variables": {"type": "string"},
                         "project_id": {"type": "integer", "minimum": 1},
@@ -1428,6 +1457,13 @@ class ToolRegistry:
                 replace_all=bool(args.get("replace_all", False)),
             )
 
+        if name == "workspace_delete":
+            return workshop.delete_path(
+                path=args["path"],
+                recursive=bool(args.get("recursive", False)),
+                confirmed=bool(args.get("confirmed", False)),
+            )
+
         if name == "workspace_search":
             return workshop.search(
                 pattern=args["pattern"],
@@ -1444,8 +1480,10 @@ class ToolRegistry:
                 message=args.get("message", ""),
                 paths=args.get("paths"),
                 target=args.get("target", ""),
+                remote=args.get("remote", "origin"),
                 create_branch=bool(args.get("create_branch", False)),
                 url=args.get("url", ""),
+                confirmed=bool(args.get("confirmed", False)),
             )
 
         if name == "sandbox_run":
@@ -1588,6 +1626,16 @@ class ToolRegistry:
                     inventory_id=int(args["inventory_id"]),
                     confirmed=bool(args.get("confirmed", False)),
                 )
+            if act == "delete_host":
+                return await self._awx.delete_host(
+                    host_id=int(args["host_id"]),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
+            if act == "cancel_job":
+                return await self._awx.cancel_job(
+                    job_id=int(args["job_id"]),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
             if act == "delete_template":
                 return await self._awx.delete_job_template(
                     template_id=int(args["template_id"]),
@@ -1715,6 +1763,10 @@ class ToolRegistry:
                     memory_mb=args.get("memory_mb"),
                     ipconfig0=args.get("ipconfig0", ""),
                     ciuser=args.get("ciuser", ""),
+                    bridge=args.get("bridge", ""),
+                    ip=args.get("ip", ""),
+                    gateway=args.get("gateway", ""),
+                    vlan_tag=args.get("vlan_tag"),
                     start=bool(args.get("start", True)),
                 )
             if act == "stack":

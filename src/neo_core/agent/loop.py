@@ -202,7 +202,7 @@ class NeoAgent:
         images: list[ImageAttachment] | None = None,
         requested_tier: str = "auto",
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
-        on_tool_start: Callable[[str], Awaitable[None]] | None = None,
+        on_tool_start: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
         exclude_tools: set[str] | None = None,
     ) -> AgentReply:
         """Process a user turn with isolated per-project context, streaming, and tools."""
@@ -227,7 +227,7 @@ class NeoAgent:
         images: list[ImageAttachment] | None,
         requested_tier: str,
         on_text_delta: Callable[[str], Awaitable[None]] | None,
-        on_tool_start: Callable[[str], Awaitable[None]] | None,
+        on_tool_start: Callable[[str, dict[str, Any]], Awaitable[None]] | None,
         exclude_tools: set[str] | None,
     ) -> AgentReply:
         img_list = images or []
@@ -316,7 +316,7 @@ class NeoAgent:
             for tc in resp.tool_calls:
                 tools_used.append(tc.name)
                 if on_tool_start is not None:
-                    await on_tool_start(tc.name)
+                    await on_tool_start(tc.name, tc.arguments)
                 output, is_err = await self._tools.execute(
                     tc.name,
                     tc.arguments,

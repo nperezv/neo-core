@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import fnmatch
 import hashlib
 import os
@@ -14,6 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
@@ -53,6 +55,24 @@ def _truncate_text(raw: str, max_chars: int = _MAX_OUTPUT_CHARS) -> tuple[str, b
     if len(raw) <= max_chars:
         return raw, False
     return raw[:max_chars] + "\n... [output truncated]", True
+
+
+def _sanitize_git_url(raw_url: str) -> str:
+    """Validate an HTTPS/HTTP Git URL and strip any embedded userinfo credentials."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("Git repository URL must be non-empty.")
+    if any(ch.isspace() for ch in cleaned) or cleaned.startswith("-"):
+        raise ValueError("Invalid repository URL.")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Git URL must use http:// or https:// with a valid host.")
+    host_port = parsed.hostname
+    if ":" in host_port and not host_port.startswith("["):
+        host_port = f"[{host_port}]"
+    if parsed.port is not None:
+        host_port = f"{host_port}:{parsed.port}"
+    return urlunsplit((parsed.scheme, host_port, parsed.path, parsed.query, ""))
 
 
 class WorkspaceWorkshop:
@@ -415,6 +435,58 @@ class WorkspaceWorkshop:
             "replacements": count if replace_all else 1,
         }
 
+    def delete_path(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Delete a file or directory inside current workspace after explicit confirmation."""
+        cleaned = (path or "").strip()
+        if not cleaned:
+            raise ValueError("A relative file or directory path is required.")
+        raw_candidate = self._ensure_root() / cleaned
+        if raw_candidate.is_symlink():
+            raise ValueError("Refusing to delete symlink paths.")
+
+        target = self._resolve_path(cleaned, allow_root=False, must_exist=True)
+        rel = target.relative_to(self._root)
+        if rel.parts and rel.parts[0] == ".git":
+            raise ValueError("Deleting files inside .git is forbidden; use workspace_git.")
+
+        is_dir = target.is_dir()
+        if is_dir and any(target.iterdir()) and not recursive:
+            raise ValueError(
+                f"Directory {rel.as_posix()!r} is not empty; pass recursive=true to delete it."
+            )
+
+        kind = "directory" if is_dir else "file"
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "workspace_delete",
+                "target": {
+                    "path": rel.as_posix(),
+                    "kind": kind,
+                    "recursive": bool(recursive),
+                },
+                "message": (
+                    f"Deleting {rel.as_posix()} ({kind}) requires explicit confirmation "
+                    "(confirmed=true)."
+                ),
+            }
+
+        if is_dir:
+            if recursive:
+                shutil.rmtree(target)
+            else:
+                target.rmdir()
+        else:
+            target.unlink()
+        return {"ok": True, "deleted": {"path": rel.as_posix(), "kind": kind}}
+
     def search(
         self,
         pattern: str,
@@ -483,18 +555,38 @@ class WorkspaceWorkshop:
             "truncated": truncated,
         }
 
+    def _git_subprocess_env(self, *, use_auth: bool = False) -> dict[str, str]:
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        token = self._settings.git_token.strip()
+        if use_auth and token:
+            username = self._settings.git_username.strip() or "x-access-token"
+            encoded = base64.b64encode(f"{username}:{token}".encode()).decode("ascii")
+            env["GIT_CONFIG_COUNT"] = "1"
+            env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
+            env["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {encoded}"
+        return env
+
+    def _redact_git_text(self, text: str) -> str:
+        token = self._settings.git_token.strip()
+        if token and token in text:
+            return text.replace(token, "[REDACTED]")
+        return text
+
     async def _run_git(
         self,
         args: list[str],
         *,
         cwd: Path,
         timeout: int = 30,
+        use_auth: bool = False,
     ) -> tuple[int, str, str]:
         if not shutil.which("git"):
             raise RuntimeError("git binary is not installed in the neo-core container.")
         cmd = ["git", "-C", str(cwd), "-c", "safe.directory=*", *args]
         proc = await asyncio.create_subprocess_exec(
             *cmd,
+            env=self._git_subprocess_env(use_auth=use_auth),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -506,8 +598,8 @@ class WorkspaceWorkshop:
             raise TimeoutError(f"git command timed out after {timeout}s.") from exc
         return (
             proc.returncode or 0,
-            raw_out.decode("utf-8", errors="replace"),
-            raw_err.decode("utf-8", errors="replace"),
+            self._redact_git_text(raw_out.decode("utf-8", errors="replace")),
+            self._redact_git_text(raw_err.decode("utf-8", errors="replace")),
         )
 
     async def git(
@@ -518,17 +610,16 @@ class WorkspaceWorkshop:
         message: str = "",
         paths: list[str] | None = None,
         target: str = "",
+        remote: str = "origin",
         create_branch: bool = False,
         url: str = "",
+        confirmed: bool = False,
     ) -> dict[str, Any]:
         """Execute a curated, non-shell git operation strictly inside workspace."""
         act = action.strip().lower()
         if act == "clone":
-            clone_url = url.strip()
-            if not (clone_url.startswith("https://") or clone_url.startswith("http://")):
-                raise ValueError("git clone only allows https:// or http:// repository URLs.")
-            if any(ch.isspace() for ch in clone_url) or clone_url.startswith("-"):
-                raise ValueError("Invalid repository URL.")
+            raw_url = url.strip() or self._settings.git_playbooks_repo_url.strip()
+            clone_url = _sanitize_git_url(raw_url)
             dest = self._resolve_path(path, allow_root=False)
             if dest.exists():
                 raise FileExistsError(f"Clone target already exists: {path!r}")
@@ -541,6 +632,7 @@ class WorkspaceWorkshop:
                 "--",
                 clone_url,
                 str(dest),
+                env=self._git_subprocess_env(use_auth=True),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -552,8 +644,12 @@ class WorkspaceWorkshop:
                 raise TimeoutError("git clone timed out after 60s.") from exc
             if proc.returncode == 0:
                 self._apply_ownership(dest, recursive=True)
-            out_txt, _ = _truncate_text(raw_out.decode("utf-8", errors="replace"))
-            err_txt, _ = _truncate_text(raw_err.decode("utf-8", errors="replace"))
+            out_txt, _ = _truncate_text(
+                self._redact_git_text(raw_out.decode("utf-8", errors="replace"))
+            )
+            err_txt, _ = _truncate_text(
+                self._redact_git_text(raw_err.decode("utf-8", errors="replace"))
+            )
             return {
                 "ok": proc.returncode == 0,
                 "action": "clone",
@@ -564,6 +660,9 @@ class WorkspaceWorkshop:
             }
 
         repo_dir = self._resolve_path(path, must_exist=True, must_be_dir=True)
+        rel_cwd = repo_dir.relative_to(self._root).as_posix() or "."
+        use_auth = False
+        timeout = 30
         git_args: list[str]
         if act == "status":
             git_args = ["status", "--short", "--branch"]
@@ -608,13 +707,93 @@ class WorkspaceWorkshop:
         elif act == "checkout":
             ref = _ensure_safe_ref(target, "checkout target")
             git_args = ["checkout", "-b", ref] if create_branch else ["checkout", ref]
+        elif act == "remote_status":
+            rc, out, err = await self._run_git(["remote", "-v"], cwd=repo_dir)
+            clean_lines = []
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and (
+                    parts[1].startswith("http://") or parts[1].startswith("https://")
+                ):
+                    with contextlib.suppress(ValueError):
+                        parts[1] = _sanitize_git_url(parts[1])
+                clean_lines.append(" ".join(parts))
+            default_repo = ""
+            if self._settings.git_playbooks_repo_url.strip():
+                with contextlib.suppress(ValueError):
+                    default_repo = _sanitize_git_url(self._settings.git_playbooks_repo_url)
+            return {
+                "ok": rc == 0,
+                "action": "remote_status",
+                "exit_code": rc,
+                "cwd": rel_cwd,
+                "stdout": "\n".join(clean_lines),
+                "stderr": err,
+                "configured_playbooks_repo": default_repo,
+                "auth_token_configured": bool(self._settings.git_token.strip()),
+            }
+        elif act == "set_remote":
+            remote_name = _ensure_safe_ref(remote or "origin", "remote name")
+            raw_url = url.strip() or self._settings.git_playbooks_repo_url.strip()
+            clean_url = _sanitize_git_url(raw_url)
+            check_rc, _, _ = await self._run_git(["remote", "get-url", remote_name], cwd=repo_dir)
+            verb = "set-url" if check_rc == 0 else "add"
+            git_args = ["remote", verb, remote_name, clean_url]
+        elif act == "pull":
+            remote_name = _ensure_safe_ref(remote or "origin", "remote name")
+            use_auth = True
+            timeout = 60
+            git_args = ["pull", "--ff-only", remote_name]
+            if target.strip():
+                git_args.append(_ensure_safe_ref(target, "branch name"))
+        elif act == "push":
+            remote_name = _ensure_safe_ref(remote or "origin", "remote name")
+            rc_url, out_url, err_url = await self._run_git(
+                ["remote", "get-url", remote_name], cwd=repo_dir
+            )
+            if rc_url != 0:
+                raise RuntimeError(
+                    f"Git remote {remote_name!r} is not configured in {rel_cwd}: "
+                    f"{err_url.strip() or 'run set_remote first.'}"
+                )
+            safe_remote_url = out_url.strip()
+            with contextlib.suppress(ValueError):
+                safe_remote_url = _sanitize_git_url(safe_remote_url)
+            if target.strip():
+                branch_name = _ensure_safe_ref(target, "branch name")
+            else:
+                rc_br, out_br, _ = await self._run_git(
+                    ["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir
+                )
+                branch_name = out_br.strip() if rc_br == 0 and out_br.strip() else "main"
+            if not confirmed:
+                return {
+                    "ok": False,
+                    "requires_confirmation": True,
+                    "action": "push",
+                    "plan": {
+                        "cwd": rel_cwd,
+                        "remote": remote_name,
+                        "remote_url": safe_remote_url,
+                        "branch": branch_name,
+                    },
+                    "message": (
+                        f"Pushing branch {branch_name!r} to {remote_name!r} requires explicit "
+                        "confirmation (confirmed=true)."
+                    ),
+                }
+            use_auth = True
+            timeout = 60
+            git_args = ["push", "-u", remote_name, branch_name]
         else:
             raise ValueError(
-                f"Unsupported git action {action!r}; allowed: "
-                "status, diff, log, init, add, commit, branch, checkout, clone."
+                f"Unsupported git action {action!r}; allowed: status, diff, log, init, add, "
+                "commit, branch, checkout, clone, remote_status, set_remote, pull, push."
             )
 
-        rc, out, err = await self._run_git(git_args, cwd=repo_dir)
+        rc, out, err = await self._run_git(
+            git_args, cwd=repo_dir, timeout=timeout, use_auth=use_auth
+        )
         if rc == 0 and act in {"init", "checkout"}:
             self._apply_ownership(repo_dir, recursive=(act == "init"))
         out_txt, out_trunc = _truncate_text(out)
@@ -623,7 +802,7 @@ class WorkspaceWorkshop:
             "ok": rc == 0,
             "action": act,
             "exit_code": rc,
-            "cwd": repo_dir.relative_to(self._root).as_posix() or ".",
+            "cwd": rel_cwd,
             "stdout": out_txt,
             "stderr": err_txt,
             "truncated": out_trunc or err_trunc,

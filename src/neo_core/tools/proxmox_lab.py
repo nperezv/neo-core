@@ -181,6 +181,32 @@ class ProxmoxLabOrchestrator:
         status = str(member.get("status") or "unknown")
         return kind, node, name, status
 
+    @staticmethod
+    def _build_lxc_net0(
+        *,
+        bridge: str,
+        ip: str = "dhcp",
+        gateway: str = "",
+        vlan_tag: int | None = None,
+    ) -> str:
+        clean_bridge = bridge.strip()
+        if not _STORAGE_RE.fullmatch(clean_bridge):
+            raise ValueError(f"Invalid network bridge name: {bridge!r}")
+        clean_ip = ip.strip() or "dhcp"
+        if clean_ip.lower() != "dhcp":
+            ipaddress.ip_interface(clean_ip)
+        if gateway.strip():
+            ipaddress.ip_address(gateway.strip())
+        net_parts = ["name=eth0", f"bridge={clean_bridge}", f"ip={clean_ip}"]
+        if gateway.strip():
+            net_parts.append(f"gw={gateway.strip()}")
+        if vlan_tag is not None:
+            tag_val = int(vlan_tag)
+            if tag_val < 1 or tag_val > 4094:
+                raise ValueError("vlan_tag must be between 1 and 4094.")
+            net_parts.append(f"tag={tag_val}")
+        return ",".join(net_parts)
+
     async def wait_task(self, node: str, upid: str, *, timeout_seconds: float = 90.0) -> str:
         """Poll a Proxmox UPID task until stopped and assert exitstatus == OK."""
         if not upid:
@@ -513,6 +539,10 @@ class ProxmoxLabOrchestrator:
         memory_mb: int | None = None,
         ipconfig0: str = "",
         ciuser: str = "",
+        bridge: str = "",
+        ip: str = "",
+        gateway: str = "",
+        vlan_tag: int | None = None,
         start: bool = True,
         wait_seconds: float = 20.0,
     ) -> dict[str, Any]:
@@ -567,6 +597,15 @@ class ProxmoxLabOrchestrator:
             cfg_updates["ipconfig0"] = ipconfig0.strip()
         if kind == "qemu" and ciuser.strip():
             cfg_updates["ciuser"] = ciuser.strip()
+        if kind == "lxc" and (
+            bridge.strip() or ip.strip() or gateway.strip() or vlan_tag is not None
+        ):
+            cfg_updates["net0"] = self._build_lxc_net0(
+                bridge=bridge.strip() or "vmbr0",
+                ip=ip.strip() or "dhcp",
+                gateway=gateway,
+                vlan_tag=vlan_tag,
+            )
 
         if cfg_updates:
             await self._request(
@@ -591,6 +630,9 @@ class ProxmoxLabOrchestrator:
             "name": guest_name,
             "node": dest_node,
             "pool": self._settings.pve_lab_pool,
+            "source_template_vmid": int(source_vmid),
+            "source_template_name": str(src_entry.get("name") or ""),
+            "access_verified": False,
             "started": start,
             "status": runtime["status"],
             "ipv4": runtime["ipv4"],
@@ -669,6 +711,11 @@ class ProxmoxLabOrchestrator:
         if gate is not None:
             return gate
         kind, node, name, status = await self._require_confined_guest(vmid)
+        members = await self._get_pool_members()
+        if (members.get(int(vmid)) or {}).get("template"):
+            raise PermissionError(
+                f"VMID {vmid} is marked as a Proxmox template; refusing teardown."
+            )
         node_q = quote(node, safe="")
         if status == "unknown":
             current = await self._request(
@@ -699,7 +746,12 @@ class ProxmoxLabOrchestrator:
         destroyed: list[dict[str, Any]] = []
         skipped: list[dict[str, Any]] = []
 
-        for vmid in sorted(members):
+        for vmid, member in sorted(members.items()):
+            if member.get("template"):
+                skipped.append(
+                    {"vmid": vmid, "reason": "Protected Proxmox template"}
+                )
+                continue
             if vmid < lo or vmid > hi:
                 skipped.append(
                     {"vmid": vmid, "reason": f"Outside allowed VMID range {lo}..{hi}"}
@@ -846,29 +898,18 @@ class ProxmoxLabOrchestrator:
         clean_rootfs_storage = rootfs_storage.strip()
         if not _STORAGE_RE.fullmatch(clean_rootfs_storage):
             raise ValueError(f"Invalid rootfs_storage: {rootfs_storage!r}")
-        clean_bridge = bridge.strip()
-        if not _STORAGE_RE.fullmatch(clean_bridge):
-            raise ValueError(f"Invalid network bridge name: {bridge!r}")
 
-        clean_ip = ip.strip() or "dhcp"
-        if clean_ip.lower() != "dhcp":
-            ipaddress.ip_interface(clean_ip)
-        if gateway.strip():
-            ipaddress.ip_address(gateway.strip())
+        net0 = self._build_lxc_net0(
+            bridge=bridge,
+            ip=ip,
+            gateway=gateway,
+            vlan_tag=vlan_tag,
+        )
 
         resources = await self._request("GET", "/cluster/resources") or []
         chosen_id = self._choose_lab_vmid(resources, newid=newid)
         target_node = self._pick_online_node(resources, explicit=node)
         hostname = _sanitize_guest_name(name, self._settings.pve_lab_pool)
-
-        net_parts = ["name=eth0", f"bridge={clean_bridge}", f"ip={clean_ip}"]
-        if gateway.strip():
-            net_parts.append(f"gw={gateway.strip()}")
-        if vlan_tag is not None:
-            tag_val = int(vlan_tag)
-            if tag_val < 1 or tag_val > 4094:
-                raise ValueError("vlan_tag must be between 1 and 4094.")
-            net_parts.append(f"tag={tag_val}")
 
         bounded_disk = max(1, min(int(disk_gb), 200))
         payload: dict[str, Any] = {
@@ -880,7 +921,7 @@ class ProxmoxLabOrchestrator:
             "memory": str(max(128, min(int(memory_mb), 65536))),
             "swap": str(max(0, min(int(swap_mb), 16384))),
             "rootfs": f"{clean_rootfs_storage}:{bounded_disk}",
-            "net0": ",".join(net_parts),
+            "net0": net0,
             "unprivileged": "1" if unprivileged else "0",
             "start": "1" if start else "0",
         }

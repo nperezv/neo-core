@@ -25,16 +25,16 @@
 **Objetivo de uso por voz.** «Neo, abre el proyecto Atlas, prepara un Debian de pruebas y comprueba que puedes administrarlo». NEO mantiene cada proyecto con su contexto aislado (historial, memoria y carpeta propia en `/workspace/projects/<slug>/`), conserva la voz neural y el altavoz en todo momento, y opera con Claude + Proxmox + AWX sin atajos forzados.
 
 ### Proyectos aislados por voz y contexto
-- [x] Abrir, nombrar, cerrar, archivar y retomar proyectos (`open_project`, `resume_project`, `close_project`, `list_projects`) desde Claude o el selector rápido del HUD.
-- [x] Aislamiento estricto por proyecto en historial de conversación, memorias (`save_memory` / `search_memories`) y archivos (`/workspace/projects/<slug>/`), manteniendo siempre activos Claude, la voz (`EdgeTTS` + altavoz Cast) y todas las herramientas (`pve_lab_*`, `awx_*`, `sandbox_run`).
+- [x] Abrir, nombrar, cerrar, eliminar y retomar proyectos (`open_project`, `resume_project`, `close_project`, `delete_project`, `list_projects`) desde Claude o el selector rápido del HUD, con flujo conversacional natural estilo J.A.R.V.I.S. (sin exigir rutas ni jerga técnica de workspace).
+- [x] Aislamiento estricto por proyecto en historial de conversación, memorias (`save_memory` / `search_memories`) y archivos propios (`/workspace/projects/<slug>/`), manteniendo siempre activos Claude, la voz (`EdgeTTS` + altavoz Cast) y todas las herramientas (`pve_lab_*`, `awx_*`, `sandbox_run`, `workspace_delete`, `workspace_git`).
 - [x] El modelo local (`Ollama` / `qwen3.5:9b`) queda reservado únicamente cuando el usuario solicita de forma explícita el protocolo `private_server` o la marcha `local`.
 
 ### Validación de Mark II en el entorno real
-1. [x] **Inspección de AWX:** AWX 24.6.1 operativo (`ok: true`, `write_enabled: true`). Consultas de organizaciones, inventarios, credenciales, proyectos, templates y `ansible_host` en hosts verificadas.
-2. [x] **Proxmox, sandbox e inventario:** `LXC 9000` (`neo-lab-test-debian`, `10.100.30.150`) y `LXC 9001` (`neo-lab-atlas-debian12`, `10.100.30.151`) creados en `neo-lab` e inventario validado en sandbox.
-3. [x] **Credencial Lab SSH + Job AWX:** Credencial `neo-lab-ed25519` (ID 3) e inventario `atlas-lab` (ID 3) creados desde NEO; Job `#16` (`atlas-ssh-check`, ID 8) completado con `ok=2, unreachable=0, failed=0`.
-4. [x] **Confirmación hablada inmediata estilo J.A.R.V.I.S.:** Respuesta de voz temprana («En marcha con el laboratorio / Conectando con AWX, señor») cuando una orden dispara herramientas o requiere tiempo, encadenada en cola con la respuesta final.
-5. [ ] **Retirada controlada del laboratorio:** Validar teardown seguro de recursos temporales con confirmación explícita.
+1. [x] **Inspección y control fino en AWX:** AWX 24.6.1 operativo (`ok: true`, `write_enabled: true`). Inventarios, credenciales, proyectos, templates, hosts (`delete_host`), cancelación de jobs (`cancel_job`) y logs verificados.
+2. [x] **Proxmox, sandbox e inventario:** `LXC 9000` (`neo-lab-test-debian`, `10.100.30.150`) y `LXC 9001` (`neo-lab-atlas-debian12`, `10.100.30.151`) creados en `neo-lab` e inventario validado en sandbox; script base `deploy/proxmox/create-debian12-ansible-template.sh` listo para clonar contenedores preconfigurados (`openssh-server` + `python3` + `neo_lab_ed25519`).
+3. [x] **Credencial Lab SSH + Ciclo Playbook → Git → AWX:** Credencial `neo-lab-ed25519` (ID 3) e inventario `atlas-lab` (ID 3) creados desde NEO; Job `#16` (`atlas-ssh-check`, ID 8) completado con `ok=2, unreachable=0, failed=0`; soporte de `remote_status` / `set_remote` / `pull` / `push` con confirmación explícita en `workspace_git`.
+4. [x] **Confirmación hablada selectiva estilo J.A.R.V.I.S.:** Respuestas de voz tempranas dinámicas y no repetitivas emitidas únicamente ante operaciones realmente lentas o esperas prolongadas, sin interrumpir respuestas inmediatas.
+5. [ ] **Retirada controlada del laboratorio:** Validar teardown seguro de recursos temporales con confirmación explícita (`pve_lab_lifecycle`, `awx_manage`, `workspace_delete`, `delete_project`).
 
 ---
 

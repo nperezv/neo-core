@@ -198,3 +198,77 @@ async def test_registry_and_api_expose_workshop_and_engineer_routing(tmp_path: P
         assert body["ok"] is True
         assert body["mode"] == "local_fallback"
         assert any(e["path"] == "notes.txt" for e in body["entries"])
+
+
+@pytest.mark.asyncio
+async def test_workspace_delete_and_git_remote_sync(tmp_path: Path, monkeypatch) -> None:
+    cfg = Settings(
+        workspace_root=str(tmp_path),
+        git_playbooks_repo_url="https://user:secretpass@github.com/nperezv/neo-playbooks.git",
+        git_username="neo-bot",
+        git_token="ghp_super_secret_token",
+    )
+    store = InMemoryStore()
+    tools = ToolRegistry(cfg, store, ProtocolManager())
+    ws = WorkspaceWorkshop(cfg)
+
+    ws.write_file("ansible/labs/test-debian/hosts.yml", "all: {}\n")
+    gate_out, err = await tools.execute(
+        "workspace_delete",
+        {"path": "ansible/labs/test-debian/hosts.yml"},
+        session_id="s1",
+        model_used="test",
+    )
+    assert not err and json.loads(gate_out)["requires_confirmation"] is True
+    assert (tmp_path / "ansible/labs/test-debian/hosts.yml").exists()
+
+    del_out, err = await tools.execute(
+        "workspace_delete",
+        {"path": "ansible/labs/test-debian/hosts.yml", "confirmed": True},
+        session_id="s1",
+        model_used="test",
+    )
+    assert not err and json.loads(del_out)["deleted"]["kind"] == "file"
+    assert not (tmp_path / "ansible/labs/test-debian/hosts.yml").exists()
+
+    with pytest.raises(ValueError, match="not empty"):
+        ws.write_file("tmp_dir/item.txt", "x\n")
+        ws.delete_path("tmp_dir", recursive=False, confirmed=True)
+    ws.delete_path("tmp_dir", recursive=True, confirmed=True)
+    assert not (tmp_path / "tmp_dir").exists()
+
+    ws.write_file("playbooks/site.yml", "---\n")
+    await ws.git("init", path="playbooks")
+    await ws.git("add", path="playbooks")
+    await ws.git("commit", path="playbooks", message="Add site playbook")
+
+    set_res = await ws.git("set_remote", path="playbooks")
+    assert set_res["ok"] is True
+    rem_res = await ws.git("remote_status", path="playbooks")
+    assert "secretpass" not in rem_res["stdout"]
+    assert "ghp_super_secret_token" not in rem_res["configured_playbooks_repo"]
+    assert "https://github.com/nperezv/neo-playbooks.git" in rem_res["stdout"]
+    assert rem_res["auth_token_configured"] is True
+
+    push_gate = await ws.git("push", path="playbooks", confirmed=False)
+    assert push_gate["requires_confirmation"] is True
+    assert push_gate["plan"]["remote"] == "origin"
+
+    calls: list[tuple[list[str], bool]] = []
+
+    async def fake_run_git(args, *, cwd, timeout=30, use_auth=False):
+        calls.append((args, use_auth))
+        if args[:2] == ["remote", "get-url"]:
+            return 0, "https://github.com/nperezv/neo-playbooks.git\n", ""
+        if args[:2] == ["rev-parse", "--abbrev-ref"]:
+            return 0, "main\n", ""
+        return 0, f"token={cfg.git_token} pushed", ""
+
+    monkeypatch.setattr(ws, "_run_git", fake_run_git)
+    push_ok = await ws.git("push", path="playbooks", confirmed=True)
+    assert push_ok["ok"] is True
+    assert any(args[:2] == ["push", "-u"] and auth for args, auth in calls)
+    env = ws._git_subprocess_env(use_auth=True)
+    assert env["GIT_CONFIG_KEY_0"] == "http.extraHeader"
+    assert "Authorization: Basic " in env["GIT_CONFIG_VALUE_0"]
+    assert "[REDACTED]" in ws._redact_git_text("err ghp_super_secret_token")

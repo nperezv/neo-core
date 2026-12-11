@@ -36,6 +36,8 @@ def test_build_system_prompt_injects_live_context() -> None:
     assert "NEVER recite the time, lighting states" in prompt
     assert "silent background reference only" in prompt
     assert "unsolicited corrections" in prompt
+    assert "CANNOT bootstrap `openssh-server`" in prompt
+    assert "CANNOT execute `/workspace` files" in prompt
 
 
 def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:

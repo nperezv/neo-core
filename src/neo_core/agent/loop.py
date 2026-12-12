@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.conversation import Conversation, Intent
 from neo_core.core.incident_digest import summarize_events
 from neo_core.core.projects import project_history_session
 from neo_core.core.protocols import ProtocolManager
@@ -32,7 +34,10 @@ from neo_core.prompts.jarvis_persona import (
     build_static_system_prompt,
 )
 from neo_core.tools.home_assistant import HomeAssistantClient
-from neo_core.tools.registry import ToolRegistry
+from neo_core.tools.registry import ToolRegistry, TurnReadings
+from neo_core.voice.dialogue import VoiceTurn
+
+logger = logging.getLogger(__name__)
 
 _ENGINEERING_HINTS: tuple[str, ...] = (
     "playbook",
@@ -159,8 +164,19 @@ class NeoAgent:
 
         return ModelTier.FAST, False
 
-    async def _gather_live_context(self) -> LiveContext:
-        now = datetime.now(self._tz)
+    def _now(self) -> datetime:
+        return datetime.now(self._tz)
+
+    def voice_turn(self, message: str, mode: str) -> VoiceTurn:
+        return VoiceTurn(
+            mode,
+            Intent.read(message),
+            self._now(),
+            self._settings.user_title,
+            first_name=self._settings.user_name.strip().partition(" ")[0],
+        )
+
+    async def _gather_live_context(self, now: datetime) -> tuple[LiveContext, list[dict]]:
         quiet = self._protocols.effective_quiet_hours(
             now.time(),
             self._settings.quiet_hours_start,
@@ -201,7 +217,7 @@ class NeoAgent:
             pending_incident_groups=summarize_events(queued_events)["distinct"],
             pending_agenda_items=len(pending_agenda),
             quiet_hours_active=quiet,
-        )
+        ), pending_agenda
 
     def _format_history_message(self, row: dict[str, Any]) -> str:
         """Stamp historical user turns with their local time so state shifts read coherently."""
@@ -231,6 +247,7 @@ class NeoAgent:
         on_text_delta: Callable[[str], Awaitable[None]] | None = None,
         on_tool_start: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
         exclude_tools: set[str] | None = None,
+        voice: VoiceTurn | None = None,
     ) -> AgentReply:
         """Process a user turn with isolated per-project context, streaming, and tools."""
         async with self._locks.setdefault(session_id, asyncio.Lock()):
@@ -243,6 +260,8 @@ class NeoAgent:
                 on_text_delta=on_text_delta,
                 on_tool_start=on_tool_start,
                 exclude_tools=exclude_tools,
+                voice=voice
+                or self.voice_turn(user_text, "assist" if channel == "ha_assist" else "none"),
             )
 
     async def _run_turn(
@@ -256,13 +275,34 @@ class NeoAgent:
         on_text_delta: Callable[[str], Awaitable[None]] | None,
         on_tool_start: Callable[[str, dict[str, Any]], Awaitable[None]] | None,
         exclude_tools: set[str] | None,
+        voice: VoiceTurn,
     ) -> AgentReply:
         img_list = images or []
         tier, private_mode = self.select_tier(
             user_text, requested_tier=requested_tier, has_images=bool(img_list)
         )
         static_prompt = build_static_system_prompt(self._settings)
-        live_ctx = await self._gather_live_context()
+        now = voice.now
+        live_ctx, agenda = await self._gather_live_context(now)
+        interactive = channel != "background" and not private_mode
+        previous = {}
+        if interactive:
+            try:
+                previous = await self._store.conversation_activity(channel, session_id)
+            except Exception:
+                # A missing optional table must not block chat or trigger repeated advice.
+                logger.warning("Conversation activity unavailable")
+                interactive = False
+        conversation = Conversation.plan(
+            self._settings,
+            now,
+            voice.intent,
+            previous,
+            agenda,
+            live_ctx.active_protocol,
+            enabled=interactive,
+        )
+        readings = TurnReadings(now, user_text)
 
         start_project = (await self._store.project_session(session_id)).get("project")
         if start_project:
@@ -284,7 +324,10 @@ class NeoAgent:
                 "Pending one-time lighting and briefing suggestion. On acceptance use "
                 "manage_routine apply_suggestion confirmed=true. Do not save it yet."
             )
-        live_block = build_live_context_block(self._settings, live_ctx)
+        live_ctx.extra_notes.append(conversation.guidance())
+        if voice.guidance():
+            live_ctx.extra_notes.append(voice.guidance())
+        live_block = build_live_context_block(self._settings, live_ctx, now=now)
 
         history_rows = await self._store.get_recent_messages(read_history_key, limit=14)
         messages: list[ChatMessage] = [
@@ -300,7 +343,9 @@ class NeoAgent:
             )
         )
 
-        excluded = exclude_tools or set()
+        excluded = set(exclude_tools or ())
+        if not voice.allow_announcement:
+            excluded.add("speak_on_speaker")
         tool_defs = [tool for tool in self._tools.definitions() if tool.name not in excluded]
         tools_used: list[str] = []
         total_in = 0
@@ -312,9 +357,15 @@ class NeoAgent:
         final_text = ""
         verified = RoutineReply(self._settings)
         # Do not let speculative numbers reach the speech synthesizer before tool results.
-        hold_speech = bool(_ROUTINE_TURN_RE.search(user_text)) or bool(
-            recent and len(user_text.split()) <= 16
+        hold_speech = bool(
+            _ROUTINE_TURN_RE.search(user_text)
+            or (recent and len(user_text.split()) <= 16)
+            or conversation.cue
+            or voice.intent.greeting
+            or voice.intent.speaker_request
+            or voice.intent.briefing
         )
+        action_failed = False
         streamed_text = False
 
         async def _forward_delta(delta: str) -> None:
@@ -361,17 +412,40 @@ class NeoAgent:
             )
             results: list[ToolResult] = []
             for tc in resp.tool_calls:
-                tools_used.append(tc.name)
-                if on_tool_start is not None:
-                    await on_tool_start(tc.name, tc.arguments)
-                output, is_err = await self._tools.execute(
-                    tc.name,
-                    tc.arguments,
-                    session_id=session_id,
-                    model_used=model_used,
+                if tc.name in excluded or (tc.name == "speak_on_speaker" and voice.attempted):
+                    output = json.dumps(
+                        {
+                            "ok": False,
+                            "error": (
+                                "No additional cast allowed. Give the spoken answer directly. "
+                                "Do not repeat the tool or report delivery."
+                                if tc.name == "speak_on_speaker"
+                                else "Tool excluded for this turn."
+                            ),
+                        }
+                    )
+                    is_err = True
+                else:
+                    tools_used.append(tc.name)
+                    if on_tool_start is not None:
+                        await on_tool_start(tc.name, tc.arguments)
+                    if tc.name == "speak_on_speaker":
+                        voice.attempted = True
+                    output, is_err = await self._tools.execute(
+                        tc.name,
+                        tc.arguments,
+                        session_id=session_id,
+                        model_used=model_used,
+                        readings=readings,
+                    )
+                    if tc.name == "speak_on_speaker":
+                        voice.announced = not is_err and bool(_safe_tool_payload(output).get("ok"))
+                result = _safe_tool_payload(output)
+                action_failed |= (
+                    is_err or result.get("ok") is False or bool(result.get("requires_confirmation"))
                 )
                 if tc.name in _ROUTINE_REPLY_TOOLS:
-                    verified.record(tc.name, tc.arguments, _safe_tool_payload(output), is_err)
+                    verified.record(tc.name, tc.arguments, result, is_err)
                     hold_speech = True
                 results.append(
                     ToolResult(
@@ -383,17 +457,28 @@ class NeoAgent:
                 )
             messages.append(ChatMessage(role="tool_results", tool_results=results))
         else:
+            action_failed = True
             final_text = (
                 "Señor, alcancé el límite máximo de iteraciones de herramientas en este turno. "
                 "Revise los últimos pasos ejecutados y dígame cómo desea continuar."
             )
 
+        end_project = (await self._store.project_session(session_id)).get("project")
         final_text = verified.render(final_text, tools_used)
+        final_text = conversation.finish(
+            final_text,
+            tools_used,
+            switched=bool(
+                start_project and end_project and start_project["slug"] != end_project["slug"]
+            ),
+            allow_cue=not (action_failed or verified.saved or voice.attempted)
+            and self._protocols.active_protocol == "standard",
+        )
+        final_text = voice.reconcile(final_text)
         if on_text_delta and hold_speech and final_text:
             prefix = "\n" if streamed_text and not final_text.startswith("\n") else ""
             await on_text_delta(prefix + final_text)
 
-        end_project = (await self._store.project_session(session_id)).get("project")
         if end_project:
             write_history_key = project_history_session(end_project)
         elif start_project:
@@ -405,6 +490,14 @@ class NeoAgent:
         await self._store.append_message(
             write_history_key, "assistant", final_text, channel=channel
         )
+
+        if interactive:
+            try:
+                await self._store.save_conversation_activity(
+                    channel, session_id, conversation.activity
+                )
+            except Exception:
+                logger.warning("Could not save conversation activity")
 
         return AgentReply(
             text=final_text,

@@ -65,6 +65,10 @@ class NeoStore(Protocol):
     async def get_recent_messages(
         self, session_id: str, limit: int = 16
     ) -> list[dict[str, Any]]: ...
+    async def conversation_activity(self, channel: str, session_id: str) -> dict: ...
+    async def save_conversation_activity(
+        self, channel: str, session_id: str, activity: dict
+    ) -> None: ...
 
     # Projects
     async def upsert_project(
@@ -191,6 +195,7 @@ class InMemoryStore:
         self._tz = ZoneInfo(timezone)
         self._seq: dict[str, int] = {}
         self.chat_history: list[dict[str, Any]] = []
+        self._activity: dict[tuple[str, str], dict] = {}
         self.projects: dict[str, dict[str, Any]] = {}
         self.project_sessions: dict[str, dict[str, Any]] = {}
         self.memories: list[dict[str, Any]] = []
@@ -232,6 +237,14 @@ class InMemoryStore:
     async def get_recent_messages(self, session_id: str, limit: int = 16) -> list[dict[str, Any]]:
         filtered = [m for m in self.chat_history if m["session_id"] == session_id]
         return filtered[-limit:]
+
+    async def conversation_activity(self, channel: str, session_id: str) -> dict:
+        return dict(self._activity.get((channel, session_id), {}))
+
+    async def save_conversation_activity(
+        self, channel: str, session_id: str, activity: dict
+    ) -> None:
+        self._activity[channel, session_id] = dict(activity)
 
     async def upsert_project(
         self,
@@ -706,6 +719,27 @@ class PostgresStore:
             )
             rows = await cur.fetchall()
         return [_normalize_row(r) for r in reversed(rows)]
+
+    async def conversation_activity(self, channel: str, session_id: str) -> dict:
+        async with self._require_pool().connection() as conn:
+            cur = await conn.execute(
+                "SELECT activity FROM neo_v3.conversation_activity "
+                "WHERE channel=%s AND session_id=%s AND updated_at > now() - interval '2 days'",
+                (channel, session_id),
+            )
+            row = await cur.fetchone()
+        return row["activity"] if row else {}
+
+    async def save_conversation_activity(
+        self, channel: str, session_id: str, activity: dict
+    ) -> None:
+        async with self._require_pool().connection() as conn:
+            await conn.execute(
+                "INSERT INTO neo_v3.conversation_activity (channel, session_id, activity) "
+                "VALUES (%s,%s,%s::jsonb) ON CONFLICT (channel, session_id) DO UPDATE "
+                "SET activity=EXCLUDED.activity, updated_at=now()",
+                (channel, session_id, json.dumps(activity)),
+            )
 
     async def upsert_project(
         self,

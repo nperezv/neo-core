@@ -554,12 +554,16 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
                 if line.startswith("data: ")
             ]
 
+        audio_events = [ev for ev in events if ev["type"] == "audio"]
+        assert len(audio_events) == 1
+        spoken = client.get(audio_events[0]["url"]).content.decode()
+
     types = [ev["type"] for ev in events]
     assert "tool" in types and "ack" in types and types[-1] == "done"
     ack_ev = next(ev for ev in events if ev["type"] == "ack")
     assert "AWX" in ack_ev["text"]
-    audio_events = [ev for ev in events if ev["type"] == "audio"]
-    assert len(audio_events) == 2
+    assert spoken.count("AWX") == 1
+    assert spoken.index("AWX") < spoken.index("Proyecto sincronizado")
     assert types.index("ack") < types.index("done")
     assert types.index("audio") < events.index(next(e for e in events if e["type"] == "done"))
 

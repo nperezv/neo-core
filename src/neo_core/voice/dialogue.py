@@ -1,0 +1,193 @@
+"""Coordinate the spoken channel, opening and final answer for one user turn."""
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from neo_core.core.conversation import Intent, daypart, words
+
+ACK_DELAY_SECONDS = 3.2
+
+
+def _should_emit_early_tool_ack(tool_name: str, args: dict[str, Any] | None = None) -> bool:
+    """Only emit immediate voice ack when a tool genuinely incurs multi-second external latency."""
+    payload = args or {}
+    action = str(payload.get("action") or "").strip().lower()
+    confirmed = bool(payload.get("confirmed"))
+
+    if tool_name == "pve_lab_provision":
+        return action in {
+            "download_vztmpl",
+            "download_cloud_image",
+            "create_lxc",
+            "create_vm",
+            "clone",
+            "stack",
+            "export_inventory",
+        }
+    if tool_name == "pve_lab_lifecycle":
+        if action in {"destroy", "destroy_pool", "convert_template"}:
+            return confirmed
+        return action in {"start", "shutdown", "stop", "reboot", "snapshot", "rollback"}
+    if tool_name == "awx_manage":
+        if action in {"sync_project", "wait_job"}:
+            return True
+        if action in {"launch_job", "create_project"}:
+            return confirmed
+        return False
+    if tool_name == "workspace_git":
+        if action in {"clone", "pull"}:
+            return True
+        return action == "push" and confirmed
+    return tool_name in {
+        "sandbox_run",
+        "spawn_background_job",
+        "web_search",
+        "fetch_url",
+    }
+
+
+def _voice_ack_phrase(
+    tool_name: str | None = None,
+    *,
+    action: str = "",
+    user_text: str = "",
+    exclude: str = "",
+    title: str = "señor",
+) -> str:
+    """Describe the real operation, never infer an action from a keyword in a user question."""
+    name = tool_name or ""
+    if name == "awx_manage" and action == "wait_job":
+        options = ("Espero el resultado de AWX.", "Veamos cómo va la ejecución.")
+    elif name == "awx_manage" and action == "sync_project":
+        options = (
+            "Voy a sincronizar el proyecto en AWX.",
+            "Vamos a actualizar el proyecto en AWX.",
+        )
+    elif name == "pve_lab_provision" and action == "export_inventory":
+        options = ("Preparo el inventario del laboratorio.", "Voy a exportar el inventario.")
+    elif name.startswith("awx_"):
+        options = ("Consulto AWX.", "Un momento, voy a revisar AWX.")
+    elif name.startswith("pve_lab_"):
+        options = ("Voy a revisar el laboratorio.", "Consulto Proxmox.")
+    elif name in {"web_search", "fetch_url"}:
+        options = ("Voy a contrastar las fuentes.", "Déjeme consultar esa información.")
+    elif name in {"get_lights_status", "get_ha_entity", "check_system_health"}:
+        options = ("Voy a comprobar cómo está ahora.", "Déjeme comprobar el estado actual.")
+    elif name == "workspace_git":
+        options = ("Consulto el repositorio.", "Un momento, estoy con el repositorio.")
+    elif name == "sandbox_run":
+        options = ("Voy a comprobarlo en el entorno de pruebas.", "Veamos qué dicen las pruebas.")
+    elif name == "spawn_background_job":
+        options = ("Voy a preparar la tarea.", "Me ocupo de prepararlo.")
+    elif name == "get_morning_digest":
+        options = ("Le preparo el resumen.", "Voy a ponerle al día.")
+    elif name == "get_weather":
+        options = ("Consulto la previsión.", "Veamos qué tiempo nos espera.")
+    elif not name and Intent.read(user_text).greeting == "hola":
+        options = (f"Hola, {title}.", "Le escucho.")
+    else:
+        return ""
+    return next(option for option in options if option != exclude)
+
+
+@dataclass(slots=True)
+class VoiceTurn:
+    """A channel has exactly one owner. A model tool cannot double-cast the HUD reply."""
+
+    mode: str
+    intent: Intent
+    now: datetime
+    title: str
+    first_name: str = ""
+    opening: str = ""
+    announced: bool = False
+    attempted: bool = False
+
+    @property
+    def speaker(self) -> bool:
+        return self.mode in {"speaker", "both"}
+
+    @property
+    def browser(self) -> bool:
+        return self.mode in {"browser", "both"}
+
+    @property
+    def automatic(self) -> bool:
+        return self.speaker or self.mode == "assist"
+
+    @property
+    def allow_announcement(self) -> bool:
+        return not self.automatic and (not self.browser or self.intent.speaker_request)
+
+    def guidance(self) -> str:
+        if self.automatic:
+            return (
+                "The voice channel delivers your answer itself. Reply with the actual spoken "
+                "words. Never call speak_on_speaker or narrate dispatch, receipt or playback."
+            )
+        if self.intent.speaker_request:
+            return (
+                "Use speak_on_speaker only for an explicit request to speak aloud now. "
+                "Collect all the facts first. Send the actual answer once, in one announcement. "
+                "Report any failure honestly and never claim the user heard it."
+            )
+        if self.browser:
+            return "Your words will be read in the browser. Write for the ear."
+        return ""
+
+    def acknowledgement(
+        self, tool: str | None, action: str, previous: str, *, delayed: bool
+    ) -> str:
+        intent = self.intent
+        if (
+            intent.social_only
+            or self.attempted
+            or intent.speaker_request
+            or intent.dismiss
+            or intent.urgent
+        ):
+            return ""
+        if intent.greeting:
+            if not delayed or intent.greeting not in {
+                "buenos dias",
+                "buenas tardes",
+                "buenas noches",
+                "hola",
+            }:
+                return ""
+            salutation = {
+                "morning": "Buenos días",
+                "afternoon": "Buenas tardes",
+                "night": "Buenas noches",
+            }[daypart(self.now)]
+            # Leave incongruous greetings and playful replies to the conversational model.
+            if intent.greeting not in {"hola", words(salutation)}:
+                return ""
+            self.opening = f"{salutation}, {self.title}." if self.title else f"{salutation}."
+            if self.opening == previous:
+                self.opening = ""
+            return self.opening
+        if not tool:
+            return ""
+        return _voice_ack_phrase(tool, action=action, exclude=previous, title=self.title)
+
+    def reconcile(self, text: str) -> str:
+        if not self.opening:
+            return text
+        names = "|".join(
+            re.escape(s) for s in (self.first_name, self.title, "señor", "señora") if s
+        )
+        body = re.sub(
+            r"^\s*[¡!¿?]*\s*(?:hola|buenos días|buenas (?:tardes|noches))"
+            rf"(?:,?\s+(?:{names}))?(?:[,.!¡:]+\s*|\s*$)",
+            "",
+            text,
+            count=1,
+            flags=re.I,
+        ).strip()
+        return f"{self.opening} {body}".strip()
+
+    def unspoken(self, text: str) -> str:
+        return text.removeprefix(self.opening).lstrip() if self.opening else text

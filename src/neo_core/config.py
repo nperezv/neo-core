@@ -150,6 +150,11 @@ class Settings(BaseSettings):
     quiet_hours_start: time = time(23, 30)
     quiet_hours_end: time = time(7, 30)
 
+    # Conversational cues only. These never schedule an alarm or change a protocol.
+    rest_suggestions: bool = True
+    rest_after: time = time(23, 30)
+    break_after_minutes: int = Field(default=90, ge=30, le=480)
+
     # Telegram
     telegram_bot_token: str = ""
     telegram_allowed_user_ids: str = ""

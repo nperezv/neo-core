@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -18,6 +19,7 @@ from neo_core.tools.watchdog import (
     check_docker_containers,
     check_home_assistant_health,
     check_proxmox_cluster,
+    collect_host_metrics,
 )
 
 
@@ -99,8 +101,21 @@ async def test_proxmox_cluster_audits_nodes_guests_and_storage() -> None:
     assert "pve:storage:pmadinf:local-lvm" in keys
 
 
+def test_disk_warning_threshold_is_independent_of_runner(monkeypatch):
+    cfg = Settings(_env_file=None, watchdog_disk_warn_pct=85)
+    for pct in (84, 85, 96):
+        usage = SimpleNamespace(used=pct, total=100, free=100 - pct)
+        monkeypatch.setattr("neo_core.tools.watchdog.shutil.disk_usage", lambda _, u=usage: u)
+        _, issues = collect_host_metrics(cfg)
+        assert any(i.key == "host:disk_root" for i in issues) == (pct >= 85)
+
+
 @pytest.mark.asyncio
-async def test_watchdog_deduplicates_alerts_respects_quiet_hours_and_records_recovery() -> None:
+async def test_watchdog_deduplicates_alerts_respects_quiet_hours_and_records_recovery(
+    monkeypatch,
+) -> None:
+    # This scenario counts the speaker's transitions independently of the test host.
+    monkeypatch.setattr("neo_core.tools.watchdog.collect_host_metrics", lambda _: ({}, []))
     tz = ZoneInfo("Europe/Madrid")
     states = [
         {"entity_id": "light.kitchen_light_1", "state": "on", "attributes": {"brightness": 180}},

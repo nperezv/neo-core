@@ -147,6 +147,13 @@ async def scenario(store):
     assert await store.alarm_preferences(("owner", "")) == {"weekend": {"brightness_pct": 65}}
     await store.set_alarm_preferences(("owner", ""), "weekend", None)
     assert await store.alarm_preferences(("owner", "")) == {}
+    activity = {"switched": True, "work": 3, "areas": ["automation"], "night": DAY}
+    await store.save_conversation_activity("web", "session", activity)
+    assert await store.conversation_activity("web", "session") == activity
+    assert await store.conversation_activity("telegram", "session") == {}
+    assert await store.conversation_activity("web", "other") == {}
+    await store.save_conversation_activity("web", "session", {**activity, "work": 5})
+    assert (await store.conversation_activity("web", "session"))["work"] == 5
     await scheduler._router.close()
 
 

@@ -46,6 +46,13 @@
 - [x] Pruebas locales con PostgreSQL y servicios simulados.
 - [ ] Validación física en casa con voz, altavoz, luces, Telegram y entidades reales de calendario y tráfico.
 
+### [Conversación y voz](CONVERSACION.md)
+
+- [x] Coordinar saludo, respuesta y reproducción en navegador, Cast y Home Assistant Assist.
+- [x] Adaptar el resumen a la hora local y distinguir los avisos nocturnos del estado actual.
+- [x] Tener en cuenta las sesiones de trabajo, las citas cercanas y las peticiones de seguir sin interrupciones.
+- [ ] Escuchar el resultado con Claude, la voz configurada y el altavoz de casa.
+
 ---
 
 ## Fase 3 — Mark III: Comunicación Segura (Correos y Mensajes)

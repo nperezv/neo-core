@@ -138,6 +138,15 @@ CREATE TABLE IF NOT EXISTS neo_v3.chat_history (
 CREATE INDEX IF NOT EXISTS neo_chat_history_session_idx
     ON neo_v3.chat_history (session_id, id DESC);
 
+-- A rolling conversation window, separate from project transcripts. No raw messages.
+CREATE TABLE IF NOT EXISTS neo_v3.conversation_activity (
+    channel TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    activity JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (channel, session_id)
+);
+
 -- 8. Active Protocol Runtime State
 CREATE TABLE IF NOT EXISTS neo_v3.protocol_state (
     id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),

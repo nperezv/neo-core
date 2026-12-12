@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 import time as time_mod
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict
-from datetime import datetime
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.conversation import words
 from neo_core.core.day_plan import day_plan
 from neo_core.core.incident_digest import spoken_incidents, summarize_events
 from neo_core.core.projects import normalize_project_slug, project_history_session
@@ -27,7 +29,7 @@ from neo_core.tools.awx import AWXClient, audit_ansible_playbook, scaffold_awx_b
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.proxmox_lab import ProxmoxLabOrchestrator
 from neo_core.tools.watchdog import InfraWatchdog
-from neo_core.tools.weather import fetch_weather
+from neo_core.tools.weather import WMO_CODES, fetch_weather
 from neo_core.tools.web import fetch_url, web_search
 from neo_core.tools.workspace import WorkspaceWorkshop
 from neo_core.voice.tts import VoiceBroadcaster
@@ -39,6 +41,85 @@ if TYPE_CHECKING:
 def _parse_iso_dt(raw: str, tz: ZoneInfo) -> datetime:
     dt = datetime.fromisoformat(raw.strip())
     return dt if dt.tzinfo else dt.replace(tzinfo=tz)
+
+
+@dataclass(slots=True)
+class TurnReadings:
+    """One local clock and weather snapshot per request, including multi-tool turns."""
+
+    now: datetime
+    question: str
+    weather: dict | None = None
+
+    async def forecast(self, cfg: Settings) -> dict:
+        if self.weather is None:
+            try:
+                self.weather = await fetch_weather(cfg)
+            except Exception:
+                self.weather = {"error": "unavailable"}
+        return self.weather
+
+    def briefing_weather(self, weather: dict) -> dict:
+        if weather.get("error"):
+            return weather
+        question = words(self.question)
+        without_daypart = re.sub(r"\b(?:esta|la|cada|de) manana\b", "", question)
+        tomorrow = bool(re.search(r"\bmanana\b", without_daypart))
+        late_preview = self.now.hour >= 20 and not re.search(
+            r"\b(hoy|esta noche|ahora)\b", question
+        )
+        target = self.now.date() + timedelta(days=int(tomorrow or late_preview))
+        daily = weather.get("forecast_days") or {}
+        dates = daily.get("time") or []
+        forecast = {}
+        if target.isoformat() in dates:
+            index = dates.index(target.isoformat())
+            for key, label in [
+                ("temperature_2m_min", "minimum_c"),
+                ("temperature_2m_max", "maximum_c"),
+                ("precipitation_probability_max", "rain_probability_pct"),
+                ("weather_code", "condition"),
+            ]:
+                values = daily.get(key) or []
+                if index < len(values):
+                    value = values[index]
+                    forecast[label] = WMO_CODES.get(value) if key == "weather_code" else value
+        elif target == self.now.date():
+            forecast = weather.get("today", {})
+        return {
+            "city": weather.get("city"),
+            "observed_date": self.now.date().isoformat(),
+            "current": weather.get("current", {}),
+            "forecast_date": target.isoformat(),
+            "forecast": forecast or {"error": "unavailable"},
+        }
+
+    def upcoming(self, rows: list[dict]) -> list[dict]:
+        items = []
+        for row in rows:
+            if (row.get("actions") or {}).get("paused"):
+                continue
+            due = None
+            if row.get("due_at"):
+                try:
+                    due = datetime.fromisoformat(str(row["due_at"]))
+                except ValueError:
+                    continue
+                due = (
+                    due.astimezone(self.now.tzinfo)
+                    if due.tzinfo
+                    else due.replace(tzinfo=self.now.tzinfo)
+                )
+                if due < self.now:
+                    continue
+            items.append(
+                {
+                    "kind": row["kind"],
+                    "title": row["title"],
+                    "due_at": due.isoformat(timespec="minutes") if due else None,
+                }
+            )
+        return sorted(items, key=lambda a: a["due_at"] or "z")[:15]
 
 
 class ToolRegistry:
@@ -261,8 +342,9 @@ class ToolRegistry:
             ToolDefinition(
                 name="get_morning_digest",
                 description=(
-                    "Compile the current morning digest: overnight queued events, weather "
-                    "forecast with practical tips, and pending agenda items."
+                    "Get queued overnight reports, current weather, a dated daily forecast "
+                    "and upcoming internal agenda items together. No need to fetch weather again "
+                    "unless the user wants more detail. This is a read-only summary."
                 ),
                 input_schema={"type": "object", "properties": {}},
             ),
@@ -992,13 +1074,14 @@ class ToolRegistry:
         *,
         session_id: str,
         model_used: str,
+        readings: TurnReadings | None = None,
     ) -> tuple[str, bool]:
         """Run the named tool and return (json_output, is_error)."""
         started = time_mod.perf_counter()
         ok = True
         try:
             project = (await self._store.project_session(session_id)).get("project")
-            result = await self._dispatch(name, arguments, session_id, project)
+            result = await self._dispatch(name, arguments, session_id, project, readings=readings)
             await self._track_project_resource(project, name, arguments, result)
             payload = json.dumps(result, ensure_ascii=False)
         except Exception as exc:
@@ -1123,7 +1206,13 @@ class ToolRegistry:
         return self._ha
 
     async def _dispatch(
-        self, name: str, args: dict[str, Any], session_id: str, project: dict[str, Any] | None
+        self,
+        name: str,
+        args: dict[str, Any],
+        session_id: str,
+        project: dict[str, Any] | None,
+        *,
+        readings: TurnReadings | None = None,
     ) -> dict[str, Any]:
         if name == "control_lights":
             ha = self._require_ha()
@@ -1156,7 +1245,9 @@ class ToolRegistry:
             return {"ok": True, "entity": await ha.get_raw_entity(args["entity_id"])}
 
         if name == "get_weather":
-            return {"ok": True, "weather": await fetch_weather(self._settings)}
+            readings = readings or TurnReadings(datetime.now(self._tz), "")
+            weather = await readings.forecast(self._settings)
+            return {"ok": "error" not in weather, "weather": weather}
 
         if name == "get_day_plan":
             return await day_plan(self._settings, self._ha, args)
@@ -1237,18 +1328,16 @@ class ToolRegistry:
 
         if name == "get_morning_digest":
             events = await self._store.get_queued_events(limit=200)
-            agenda = await self._store.list_agenda_items(status="pending", limit=15)
+            readings = readings or TurnReadings(datetime.now(self._tz), "")
+            agenda = await self._store.list_agenda_items(status="pending", limit=50)
             digest = summarize_events(events)
-            try:
-                weather: dict[str, Any] = await fetch_weather(self._settings)
-            except Exception as exc:
-                weather = {"error": str(exc)}
+            weather = await readings.forecast(self._settings)
             return {
                 "ok": True,
                 "night_events": digest,
                 "spoken_incidents": spoken_incidents(digest, self._settings.light_targets),
-                "pending_agenda": agenda,
-                "weather": weather,
+                "pending_agenda": readings.upcoming(agenda),
+                "weather": readings.briefing_weather(weather),
             }
 
         if name == "open_project":

@@ -7,25 +7,25 @@ import httpx
 from neo_core.config import Settings
 
 WMO_CODES: dict[int, str] = {
-    0: "clear sky",
-    1: "mainly clear",
-    2: "partly cloudy",
-    3: "overcast",
-    45: "fog",
-    48: "depositing rime fog",
-    51: "light drizzle",
-    53: "moderate drizzle",
-    55: "dense drizzle",
-    61: "slight rain",
-    63: "moderate rain",
-    65: "heavy rain",
-    71: "slight snow",
-    73: "moderate snow",
-    75: "heavy snow",
-    80: "slight rain showers",
-    81: "moderate rain showers",
-    82: "violent rain showers",
-    95: "thunderstorm",
+    0: "despejado",
+    1: "mayormente despejado",
+    2: "parcialmente nuboso",
+    3: "cubierto",
+    45: "niebla",
+    48: "niebla con escarcha",
+    51: "llovizna ligera",
+    53: "llovizna moderada",
+    55: "llovizna intensa",
+    61: "lluvia ligera",
+    63: "lluvia moderada",
+    65: "lluvia intensa",
+    71: "nevada ligera",
+    73: "nevada moderada",
+    75: "nevada intensa",
+    80: "chubascos ligeros",
+    81: "chubascos moderados",
+    82: "chubascos intensos",
+    95: "tormenta",
 }
 
 
@@ -38,8 +38,7 @@ async def fetch_weather(
         "latitude": settings.weather_lat,
         "longitude": settings.weather_lon,
         "current": (
-            "temperature_2m,apparent_temperature,relative_humidity_2m,"
-            "weather_code,wind_speed_10m"
+            "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m"
         ),
         "daily": (
             "weather_code,temperature_2m_max,temperature_2m_min,"
@@ -60,7 +59,7 @@ async def fetch_weather(
 
     current = data.get("current") or {}
     daily = data.get("daily") or {}
-    code = int(current.get("weather_code") or 0)
+    code = current.get("weather_code")
     temp = current.get("temperature_2m")
     feels = current.get("apparent_temperature")
     wind = current.get("wind_speed_10m")
@@ -72,13 +71,17 @@ async def fetch_weather(
 
     advice: list[str] = []
     if today_rain >= 40 or code in {51, 53, 55, 61, 63, 65, 80, 81, 82, 95}:
-        advice.append(f"Bring an umbrella (precipitation probability {today_rain}%).")
+        advice.append(
+            f"Le recomiendo llevar paraguas. Hay un {today_rain} % de probabilidad de lluvia."
+            if today_rain
+            else "Le recomiendo llevar paraguas."
+        )
     if isinstance(t_min, int | float) and t_min <= 8:
-        advice.append(f"Cold low of {t_min} °C: wear a warm coat.")
+        advice.append("Le vendrá bien un abrigo.")
     elif isinstance(t_max, int | float) and t_max >= 28:
-        advice.append(f"Warm high of {t_max} °C: wear light clothing and stay hydrated.")
+        advice.append("Le recomiendo ropa ligera y llevar agua.")
     if isinstance(wind, int | float) and wind >= 35:
-        advice.append(f"Notable wind gusts ({wind} km/h).")
+        advice.append(f"Hay viento de {wind} kilómetros por hora.")
 
     return {
         "city": settings.weather_city,
@@ -87,7 +90,7 @@ async def fetch_weather(
             "apparent_c": feels,
             "humidity_pct": current.get("relative_humidity_2m"),
             "wind_kmh": wind,
-            "condition": WMO_CODES.get(code, f"weather code {code}"),
+            "condition": WMO_CODES.get(code, "sin información del cielo"),
         },
         "today": {
             "temp_min_c": t_min,
@@ -97,5 +100,5 @@ async def fetch_weather(
             "sunset": (daily.get("sunset") or [None])[0],
         },
         "forecast_days": daily,
-        "advice": advice or ["Stable weather; no special precautions expected."],
+        "advice": advice,
     }

@@ -38,7 +38,17 @@
 
 ---
 
-## Fase 3 — Mark III: Comunicación Segura (Correos y Mensajes)
+## Fase 3 — Mark III · Asistente personal y comunicación segura
+
+### [Rutinas inteligentes](RUTINAS.md)
+
+- [x] Recordatorios con acciones, alarmas únicas y semanales, cambios por conversación y unión explícita de duplicados.
+- [x] Transición de luces, resumen configurable, voz en cola y entrega independiente por Telegram.
+- [x] Calendarios y estimaciones de salida con entidades opcionales de Home Assistant.
+- [x] Pruebas locales con PostgreSQL y servicios simulados.
+- [ ] Validación física en casa con voz, altavoz, luces, Telegram y entidades reales de calendario y tráfico.
+
+### Correos y mensajes
 - [ ] Lector de bandeja entrante (Gmail API o IMAP) con clasificación de urgencia y resumen en el briefing matinal.
 - [ ] Flujo blindado en código de 2 pasos: `create_draft` -> lectura/muestra obligatoria al usuario -> `approve_and_send` tras confirmación explícita.
 - [ ] Integración opcional con mensajería externa bajo la misma regla de lectura previa.

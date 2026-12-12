@@ -504,6 +504,7 @@ class AppContainer:
             workshop=self.workshop,
             awx=self.awx,
             pve_lab=self.pve_lab,
+            speak=self.speak_serialized,
         )
         self.agent = NeoAgent(
             self.settings, self.store, self.router, self.protocols, self.tools, self.ha
@@ -517,6 +518,11 @@ class AppContainer:
             on_notify=self._fanout_notification,
             watchdog=self.watchdog,
         )
+        self.tools.recent_deliveries = lambda: [
+            {"id": n.id, "title": n.title, "created_at": n.created_at, "delivery": n.delivery}
+            for n in self.scheduler.recent_notifications
+            if n.kind in {"reminder", "wake", "morning_briefing", "travel"}
+        ][:15]
         self.jobs = BackgroundJobManager(
             self.settings,
             self.agent,
@@ -524,22 +530,60 @@ class AppContainer:
         )
         self.tools.set_job_manager(self.jobs)
 
-    async def _fanout_notification(self, notif: ProactiveNotification) -> None:
-        await self.telegram.broadcast_notification(notif)
-        if not self.settings.ha_media_player or not self.settings.tts_enabled:
-            return
-        now = datetime.now(ZoneInfo(self.settings.timezone))
-        quiet = self.protocols.effective_quiet_hours(
-            now.time(),
-            self.settings.quiet_hours_start,
-            self.settings.quiet_hours_end,
+    async def speak_serialized(self, text: str, **kwargs: str) -> dict[str, object]:
+        return await self._cast_serialized(
+            lambda: self.broadcaster.speak_on_house_speaker(text, **kwargs),
+            reserve_seconds=max(
+                self._estimate_cast_seconds(text),
+                min(len(clean_text_for_speech(text)) * 0.075, 150),
+            ),
         )
-        if quiet and notif.kind != "morning_briefing":
-            return
-        try:
-            await self.broadcaster.speak_on_house_speaker(notif.body)
-        except Exception as exc:
-            logger.warning("Failed speaking proactive notification on HA speaker: %s", exc)
+
+    async def _fanout_notification(self, notif: ProactiveNotification) -> None:
+        async def telegram() -> None:
+            if not notif.telegram:
+                notif.delivery["telegram"] = "disabled"
+                return
+            try:
+                notif.delivery["telegram"] = await self.telegram.broadcast_notification(notif)
+            except Exception as exc:
+                logger.warning("Telegram notification failed: %s", type(exc).__name__)
+                notif.delivery["telegram"] = "failed"
+
+        async def speaker() -> None:
+            target, reason = self._check_speaker_ready()
+            if not notif.speaker or reason or not target or not self.ha:
+                notif.delivery["speaker"] = "disabled" if not notif.speaker else "unavailable"
+                return
+            now = datetime.now(ZoneInfo(self.settings.timezone))
+            if notif.kind != "morning_briefing" and self.protocols.effective_quiet_hours(
+                now.time(), self.settings.quiet_hours_start, self.settings.quiet_hours_end
+            ):
+                notif.delivery["speaker"] = "quiet"
+                return
+            try:
+                result = await self.speak_serialized(notif.body)
+                if not result.get("ok"):
+                    notif.delivery["speaker"] = "failed"
+                    return
+                notif.delivery["speaker"] = "accepted"
+                for delay in (0.25, 0.75, 1.5):
+                    await asyncio.sleep(delay)
+                    state = await self.ha.get_raw_entity(target)
+                    media = state.get("attributes", {}).get("media_content_id")
+                    if (
+                        state.get("state") == "playing"
+                        and media
+                        and media == result.get("audio_url")
+                    ):
+                        notif.delivery["speaker"] = "playing"
+                        break
+            except Exception as exc:
+                notif.delivery.setdefault("speaker", "failed")
+                logger.warning("Speaker notification failed: %s", type(exc).__name__)
+
+        # Telegram is independent of Cast availability, errors and quiet hours.
+        await asyncio.gather(telegram(), speaker())
 
     async def startup(self, *, enable_background: bool = True) -> None:
         """Connect persistence backend and start scheduler/channels."""
@@ -920,7 +964,7 @@ def create_app(
     @app.post("/v1/voice/speak")
     async def speak_aloud(req: SpeakRequest) -> dict[str, object]:
         try:
-            result = await container.broadcaster.speak_on_house_speaker(
+            result = await container.speak_serialized(
                 req.text,
                 media_player=req.media_player,
                 voice=req.voice,
@@ -1189,7 +1233,7 @@ def create_app(
 
     @app.post("/v1/briefing/trigger")
     async def trigger_briefing() -> dict[str, object]:
-        text = await container.scheduler.build_morning_briefing()
+        text = await container.scheduler.build_morning_briefing(preview=True)
         return {
             "title": f"NEO | Buenos días, {cfg.user_title}",
             "body": text,

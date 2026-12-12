@@ -58,7 +58,8 @@ class TelegramChannel:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("Telegram polling error: %s", exc)
+                # HTTP exceptions contain the bot token in the URL.
+                logger.warning("Telegram polling error: %s", type(exc).__name__)
                 await asyncio.sleep(5)
 
     async def _handle_update(self, upd: dict[str, Any]) -> None:
@@ -104,7 +105,8 @@ class TelegramChannel:
             )
             await self.send_text(int(chat_id), reply.text)
         except Exception as exc:
-            await self.send_text(int(chat_id), f"Error procesando la petición: {exc}")
+            logger.warning("Telegram request failed: %s", type(exc).__name__)
+            await self.send_text(int(chat_id), "No he podido completar la petición.")
 
     async def _download_photo(self, file_id: str) -> ImageAttachment | None:
         try:
@@ -125,18 +127,25 @@ class TelegramChannel:
         """Send a message to Telegram, splitting safely above 4000 characters."""
         chunks = [text[i : i + 3900] for i in range(0, max(len(text), 1), 3900)]
         for chunk in chunks:
-            await self._client.post(
+            response = await self._client.post(
                 f"{self._base_url}/sendMessage",
                 json={"chat_id": chat_id, "text": chunk},
             )
+            response.raise_for_status()
+            if not response.json().get("ok"):
+                raise RuntimeError("Telegram rejected the message")
 
-    async def broadcast_notification(self, notif: ProactiveNotification) -> None:
+    async def broadcast_notification(self, notif: ProactiveNotification) -> str:
         """Deliver proactive reminders and morning briefings to authorized Telegram chats."""
-        if not self._settings.telegram_configured:
-            return
+        ids = self._settings.allowed_telegram_ids
+        if not self._settings.telegram_configured or not ids:
+            return "unavailable"
+        accepted = 0
         message = f"[{notif.title}]\n\n{notif.body}"
-        for user_id in self._settings.allowed_telegram_ids:
+        for user_id in ids:
             try:
                 await self.send_text(user_id, message)
+                accepted += 1
             except Exception as exc:
-                logger.warning("Failed sending Telegram notification to %s: %s", user_id, exc)
+                logger.warning("Telegram notification failed: %s", type(exc).__name__)
+        return "accepted" if accepted == len(ids) else ("partial" if accepted else "failed")

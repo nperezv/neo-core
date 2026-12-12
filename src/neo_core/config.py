@@ -161,6 +161,11 @@ class Settings(BaseSettings):
     tts_pitch: str = "+0Hz"
     public_base_url: str = "http://10.100.30.106:8080"
     ha_media_player: str = ""
+    ha_calendars: list[str] = Field(default_factory=list)
+    travel_routes: dict[str, str] = Field(default_factory=dict)
+    routine_light_target: str = "living_room"
+    routine_brightness: int = Field(default=40, ge=1, le=100)
+    routine_transition_seconds: int = Field(default=5, ge=0, le=60)
     assist_api_token: str = ""
 
     # Web Research (Mark II)

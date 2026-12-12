@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS neo_v3.agenda (
     CHECK (kind = 'task' OR due_at IS NOT NULL)
 );
 
+-- Existing reminders keep their original delivery behaviour until explicitly edited.
+ALTER TABLE neo_v3.agenda ADD COLUMN IF NOT EXISTS actions JSONB NOT NULL DEFAULT '{}';
+
 CREATE INDEX IF NOT EXISTS neo_agenda_pending_idx
     ON neo_v3.agenda (due_at, id)
     WHERE status = 'pending';

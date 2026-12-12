@@ -32,7 +32,11 @@ async def test_agent_select_tier_auto_escalates_for_engineering() -> None:
 
 
 @pytest.mark.asyncio
-async def test_tools_night_events_wake_schedule_and_morning_briefing() -> None:
+async def test_tools_night_events_wake_schedule_and_morning_briefing(monkeypatch) -> None:
+    async def offline_weather(_settings):
+        return {"error": "offline test"}
+
+    monkeypatch.setattr("neo_core.core.scheduler.fetch_weather", offline_weather)
     tz = ZoneInfo("Europe/Madrid")
     cfg = Settings(llm_api_key="", weather_city="Madrid")
     store = InMemoryStore()

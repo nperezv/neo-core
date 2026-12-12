@@ -241,7 +241,7 @@
     </div>
 
     <div class="card">
-      <h2>Despertador y Cola Nocturna</h2>
+      <h2>Alarmas y rutinas</h2>
       <div id="wake-list" style="font-size:0.8rem;color:var(--muted);">Sin alarmas</div>
       <button style="margin-top:8px;width:100%;" onclick="triggerBriefing()">Simular Briefing Matinal</button>
     </div>
@@ -553,6 +553,21 @@
       recognition.start();
     }
 
+    function routineSummary(actions = {}) {
+      const info = [];
+      const lights = actions.lights;
+      if (actions.paused) info.push("En pausa");
+      if (lights?.enabled) {
+        const zone = ({all: "Todas las luces", living_room: "Salón", kitchen: "Cocina",
+                       entrance: "Entrada"})[lights.target] || lights.target;
+        info.push(`${zone} · ${lights.brightness_pct}%${lights.adaptive ? " adaptable" : ""}`);
+      }
+      if (actions.music?.enabled) info.push("Música");
+      if (actions.morning_briefing) info.push("Resumen matinal");
+      if (actions.route) info.push("Tráfico · " + actions.route);
+      return info.length ? `<br><small>${escapeHtml(info.join(" · "))}</small>` : "";
+    }
+
     async function refreshAll() {
       const status = await fetch("/v1/status").then(r => r.json());
       document.getElementById("protocol-pill").textContent = status.active_protocol;
@@ -613,14 +628,23 @@
 
       const wake = await fetch("/v1/wake-schedules").then(r => r.json());
       const wWrap = document.getElementById("wake-list");
-      wWrap.innerHTML = wake.schedules.length
-        ? wake.schedules.map(w => `<div class="list-item"><span>${w.label}</span><span>${w.wake_time.slice(0,5)}</span></div>`).join("")
-        : "Sin despertadores aún";
+      const active = wake.schedules.filter(w => w.enabled || w.actions?.paused);
+      wWrap.innerHTML = active.length ? active.map(w => {
+        const repeat = w.one_shot_date || w.days_of_week.map(
+          n => ["", "L", "M", "X", "J", "V", "S", "D"][n]).join(" ");
+        return `<div class="list-item"><span>${escapeHtml(w.label)}<br><small>${escapeHtml(repeat)}</small>${routineSummary(w.actions)}</span><span>${escapeHtml(w.wake_time.slice(0,5))}</span></div>`;
+      }).join("") : "Sin alarmas activas";
 
       const agenda = await fetch("/v1/agenda").then(r => r.json());
       const aWrap = document.getElementById("agenda-list");
       aWrap.innerHTML = agenda.items.length
-        ? agenda.items.slice(0, 6).map(a => `<div class="list-item"><span>${escapeHtml(a.title)}</span><span>${escapeHtml(a.kind)}</span></div>`).join("")
+        ? agenda.items.slice(0, 6).map(a => {
+            const due = a.due_at ? new Date(a.due_at).toLocaleString("es-ES", {
+              timeZone: status.timezone, day: "2-digit", month: "2-digit",
+              hour: "2-digit", minute: "2-digit"
+            }) : a.kind;
+            return `<div class="list-item"><span>${escapeHtml(a.title)}${routineSummary(a.actions)}</span><span>${escapeHtml(due)}</span></div>`;
+          }).join("")
         : "Sin tareas pendientes";
 
       try {

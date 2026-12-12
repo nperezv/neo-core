@@ -2,6 +2,8 @@
 
 import json
 import logging
+from collections.abc import Callable
+from copy import deepcopy
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, Protocol
@@ -11,6 +13,17 @@ from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 logger = logging.getLogger(__name__)
+
+Routine = dict[str, Any]
+# A mutation evaluates against locked, editable records. The primary result comes first.
+RoutineEdit = Callable[[list[Routine]], list[Routine]]
+
+
+def _wake_row(row: Routine) -> Routine:
+    record = _normalize_row(row)
+    if record.get("one_shot_date"):
+        record["days_of_week"] = []
+    return record
 
 
 def _iso(val: Any) -> Any:
@@ -118,6 +131,9 @@ class NeoStore(Protocol):
     ) -> list[dict[str, Any]]: ...
     async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None: ...
     async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]: ...
+    async def edit_routines(self, edit: RoutineEdit) -> list[Routine]: ...
+    async def claim_wake(self, row: Routine, now: datetime) -> bool: ...
+    async def travel_reminders(self, start: datetime, end: datetime) -> list[Routine]: ...
 
     # Wake schedules
     async def create_wake_schedule(
@@ -453,6 +469,8 @@ class InMemoryStore:
     async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]:
         claimed: list[dict[str, Any]] = []
         for item in self.agenda:
+            if item.get("actions", {}).get("paused"):
+                continue
             if item["kind"] != "reminder" or item["status"] != "pending":
                 continue
             due_raw = item.get("due_at")
@@ -464,6 +482,42 @@ class InMemoryStore:
                 item["closed_at"] = now.isoformat()
                 claimed.append(dict(item))
         return claimed
+
+    async def travel_reminders(self, start: datetime, end: datetime) -> list[Routine]:
+        return [
+            deepcopy(r)
+            for r in self.agenda
+            if r["kind"] == "reminder"
+            and r["status"] == "pending"
+            and r.get("actions", {}).get("route")
+            and not r["actions"].get("paused")
+            and start < datetime.fromisoformat(r["due_at"]) <= end
+        ]
+
+    async def edit_routines(self, edit: RoutineEdit) -> list[Routine]:
+        # No await points between snapshot and commit, matching the SQL transaction.
+        reminders = [r for r in self.agenda if r["kind"] == "reminder" and r["status"] == "pending"]
+        alarms = [
+            _wake_row(r) for r in self.wake_schedules if r["enabled"] or r["actions"].get("paused")
+        ]
+        changed = edit(deepcopy(reminders + alarms))
+        for r in changed:
+            agenda = "kind" in r
+            records = self.agenda if agenda else self.wake_schedules
+            if "id" not in r:
+                r["id"] = self._next_id("agenda" if agenda else "wake")
+                r["created_at"] = self._now().isoformat()
+                records.append(deepcopy(r))
+            else:
+                next(x for x in records if x["id"] == r["id"]).update(deepcopy(r))
+        return deepcopy(changed)
+
+    async def claim_wake(self, row: Routine, now: datetime) -> bool:
+        for current in self.wake_schedules:
+            if current["enabled"] and _wake_row(current) == row:
+                await self.mark_wake_triggered(current["id"], now)
+                return True
+        return False
 
     async def create_wake_schedule(
         self,
@@ -478,7 +532,9 @@ class InMemoryStore:
             "id": self._next_id("wake"),
             "label": label,
             "wake_time": wake_time.strftime("%H:%M:%S"),
-            "days_of_week": days_of_week if days_of_week is not None else [1, 2, 3, 4, 5],
+            "days_of_week": []
+            if one_shot_date
+            else (days_of_week if days_of_week is not None else [1, 2, 3, 4, 5]),
             "one_shot_date": one_shot_date.isoformat() if one_shot_date else None,
             "enabled": True,
             "actions": actions or default_wake_actions(),
@@ -490,8 +546,8 @@ class InMemoryStore:
 
     async def list_wake_schedules(self, enabled_only: bool = True) -> list[dict[str, Any]]:
         if enabled_only:
-            return [w for w in self.wake_schedules if w["enabled"]]
-        return list(self.wake_schedules)
+            return [_wake_row(w) for w in self.wake_schedules if w["enabled"]]
+        return [_wake_row(w) for w in self.wake_schedules]
 
     async def mark_wake_triggered(self, schedule_id: int, triggered_at: datetime) -> None:
         for w in self.wake_schedules:
@@ -871,9 +927,7 @@ class PostgresStore:
             scope_sql = ""
             scope_params: list[Any] = []
             if project_slug is not None:
-                scope_sql = (
-                    "project_id IN (SELECT id FROM neo_v3.projects WHERE slug = %s)"
-                )
+                scope_sql = "project_id IN (SELECT id FROM neo_v3.projects WHERE slug = %s)"
                 scope_params.append(project_slug)
 
             if memory_id is not None:
@@ -924,8 +978,7 @@ class PostgresStore:
                 return cur.rowcount or 0
             if cleaned:
                 cur = await conn.execute(
-                    "DELETE FROM neo_v3.chat_history "
-                    "WHERE session_id = %s AND content ILIKE %s",
+                    "DELETE FROM neo_v3.chat_history WHERE session_id = %s AND content ILIKE %s",
                     (session_id, f"%{cleaned}%"),
                 )
                 return cur.rowcount or 0
@@ -967,13 +1020,13 @@ class PostgresStore:
         async with pool.connection() as conn:
             if status == "all":
                 cur = await conn.execute(
-                    "SELECT id, kind, title, due_at, details, status, created_at "
+                    "SELECT id, kind, title, due_at, details, status, created_at, actions "
                     "FROM neo_v3.agenda ORDER BY due_at ASC NULLS LAST, id DESC LIMIT %s",
                     (limit,),
                 )
             else:
                 cur = await conn.execute(
-                    "SELECT id, kind, title, due_at, details, status, created_at "
+                    "SELECT id, kind, title, due_at, details, status, created_at, actions "
                     "FROM neo_v3.agenda WHERE status = %s "
                     "ORDER BY due_at ASC NULLS LAST, id DESC LIMIT %s",
                     (status, limit),
@@ -1003,12 +1056,13 @@ class PostgresStore:
                 WITH due AS (
                     SELECT id FROM neo_v3.agenda
                     WHERE kind = 'reminder' AND status = 'pending' AND due_at <= %s
+                      AND NOT actions @> '{"paused": true}'
                     ORDER BY due_at, id FOR UPDATE SKIP LOCKED
                 )
                 UPDATE neo_v3.agenda a
                 SET status = 'notified', closed_at = %s
                 FROM due WHERE a.id = due.id
-                RETURNING a.id, a.title, a.details, a.due_at, a.status
+                RETURNING a.id, a.title, a.details, a.due_at, a.status, a.actions
                 """,
                 (now, now),
             )
@@ -1025,7 +1079,9 @@ class PostgresStore:
         actions: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         pool = self._require_pool()
-        days = days_of_week if days_of_week is not None else [1, 2, 3, 4, 5]
+        days = (
+            [] if one_shot_date else (days_of_week if days_of_week is not None else [1, 2, 3, 4, 5])
+        )
         action_json = json.dumps(actions or default_wake_actions())
         async with pool.connection() as conn:
             cur = await conn.execute(
@@ -1056,7 +1112,119 @@ class PostgresStore:
                     "actions, last_triggered_at FROM neo_v3.wake_schedules ORDER BY wake_time"
                 )
             rows = await cur.fetchall()
-        return [_normalize_row(r) for r in rows]
+        return [_wake_row(r) for r in rows]
+
+    async def claim_wake(self, row: Routine, now: datetime) -> bool:
+        # Compare the selected revision before touching any device. Concurrent ticks,
+        # a pause or an edit in between the SELECT and UPDATE must not fire it.
+        async with self._require_pool().connection() as conn:
+            cur = await conn.execute(
+                """
+                UPDATE neo_v3.wake_schedules
+                SET last_triggered_at = %s, enabled = one_shot_date IS NULL
+                WHERE id = %s AND enabled AND wake_time = %s AND label = %s
+                  AND last_triggered_at IS NOT DISTINCT FROM %s
+                  AND one_shot_date IS NOT DISTINCT FROM %s
+                  AND (one_shot_date IS NOT NULL OR days_of_week = %s::smallint[])
+                  AND actions = %s::jsonb
+                """,
+                (
+                    now,
+                    row["id"],
+                    time.fromisoformat(row["wake_time"]),
+                    row["label"],
+                    datetime.fromisoformat(row["last_triggered_at"])
+                    if row["last_triggered_at"]
+                    else None,
+                    date.fromisoformat(row["one_shot_date"]) if row["one_shot_date"] else None,
+                    row["days_of_week"],
+                    json.dumps(row["actions"]),
+                ),
+            )
+            return cur.rowcount == 1
+
+    async def travel_reminders(self, start: datetime, end: datetime) -> list[Routine]:
+        async with self._require_pool().connection() as conn:
+            cur = await conn.execute(
+                """
+                SELECT id, title, due_at, actions FROM neo_v3.agenda
+                WHERE kind='reminder' AND status='pending' AND actions ? 'route'
+                  AND NOT actions @> '{"paused":true}' AND due_at > %s AND due_at <= %s
+                """,
+                (start, end),
+            )
+            return [_normalize_row(r) for r in await cur.fetchall()]
+
+    async def edit_routines(self, edit: RoutineEdit) -> list[Routine]:
+        async with self._require_pool().connection() as conn:
+            # Serialize even two simultaneous creates when no matching row exists yet.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('neo_v3.routines'))")
+            cur = await conn.execute(
+                "SELECT id, kind, title, details, due_at, status, actions, project_id, "
+                "(SELECT slug FROM neo_v3.projects p WHERE p.id=project_id) AS project_slug "
+                "FROM neo_v3.agenda WHERE kind='reminder' AND status='pending' FOR UPDATE"
+            )
+            rows = [_normalize_row(r) for r in await cur.fetchall()]
+            cur = await conn.execute(
+                "SELECT * FROM neo_v3.wake_schedules WHERE enabled OR "
+                "actions @> '{\"paused\":true}' FOR UPDATE"
+            )
+            rows.extend(_wake_row(r) for r in await cur.fetchall())
+            output = []
+            for r in edit(rows):
+                actions = json.dumps(r["actions"])
+                if "kind" in r:
+                    values = (
+                        r["title"],
+                        r["details"],
+                        datetime.fromisoformat(r["due_at"]),
+                        r["status"],
+                        actions,
+                    )
+                    if "id" in r:
+                        cur = await conn.execute(
+                            """UPDATE neo_v3.agenda SET title=%s, details=%s, due_at=%s,
+                               status=%s, actions=%s::jsonb,
+                               closed_at=CASE WHEN %s THEN now() ELSE NULL END
+                               WHERE id=%s RETURNING *""",
+                            (*values, r["status"] == "cancelled", r["id"]),
+                        )
+                    else:
+                        cur = await conn.execute(
+                            """INSERT INTO neo_v3.agenda
+                               (kind,title,details,due_at,status,actions,project_id)
+                               VALUES ('reminder',%s,%s,%s,%s,%s::jsonb,
+                                 COALESCE(%s::bigint,
+                                   (SELECT id FROM neo_v3.projects WHERE slug=%s)))
+                               RETURNING *""",
+                            (*values, r.get("project_id"), r.get("project_slug")),
+                        )
+                    output.append(_normalize_row(await cur.fetchone()))
+                else:
+                    values = (
+                        r["label"],
+                        time.fromisoformat(r["wake_time"]),
+                        r["days_of_week"],
+                        date.fromisoformat(r["one_shot_date"]) if r["one_shot_date"] else None,
+                        r["enabled"],
+                        actions,
+                    )
+                    if "id" in r:
+                        cur = await conn.execute(
+                            """UPDATE neo_v3.wake_schedules SET label=%s,wake_time=%s,
+                               days_of_week=%s,one_shot_date=%s,enabled=%s,actions=%s::jsonb
+                               WHERE id=%s RETURNING *""",
+                            (*values, r["id"]),
+                        )
+                    else:
+                        cur = await conn.execute(
+                            """INSERT INTO neo_v3.wake_schedules
+                               (label,wake_time,days_of_week,one_shot_date,enabled,actions)
+                               VALUES (%s,%s,%s,%s,%s,%s::jsonb) RETURNING *""",
+                            values,
+                        )
+                    output.append(_wake_row(await cur.fetchone()))
+            return output
 
     async def mark_wake_triggered(self, schedule_id: int, triggered_at: datetime) -> None:
         pool = self._require_pool()

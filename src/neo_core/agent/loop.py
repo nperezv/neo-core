@@ -251,6 +251,9 @@ class NeoAgent:
         else:
             read_history_key = session_id
 
+        recent = self._tools.routines.recent(session_id, start_project)
+        if recent:
+            live_ctx.extra_notes.append(f"Recent routine for follow-up edits: {recent}")
         live_block = build_live_context_block(self._settings, live_ctx)
 
         history_rows = await self._store.get_recent_messages(read_history_key, limit=14)

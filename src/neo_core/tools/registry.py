@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import time as time_mod
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict
-from datetime import date, datetime, time
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.day_plan import day_plan
 from neo_core.core.projects import normalize_project_slug, project_history_session
 from neo_core.core.protocols import (
     ConfirmationRequiredError,
@@ -17,6 +19,7 @@ from neo_core.core.protocols import (
     ProtocolManager,
     decide_event_delivery,
 )
+from neo_core.core.routines import Routines, routine_fields, routine_tool
 from neo_core.db.store import NeoStore
 from neo_core.llm.router import ToolDefinition
 from neo_core.tools.awx import AWXClient, audit_ansible_playbook, scaffold_awx_bundle
@@ -52,12 +55,14 @@ class ToolRegistry:
         awx: AWXClient | None = None,
         jobs: BackgroundJobManager | None = None,
         pve_lab: ProxmoxLabOrchestrator | None = None,
+        speak: Callable[..., Awaitable[dict]] | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._protocols = protocols
         self._ha = ha
         self._broadcaster = broadcaster
+        self._speak = speak
         self._watchdog = watchdog
         self._workshop = workshop or WorkspaceWorkshop(settings)
         self._awx = awx or AWXClient(settings)
@@ -66,6 +71,8 @@ class ToolRegistry:
             settings, protocols, workshop=self._workshop
         )
         self._tz = ZoneInfo(settings.timezone)
+        self.routines = Routines(settings, store)
+        self.recent_deliveries: Callable[[], list[dict]] = lambda: []
 
     def set_job_manager(self, jobs: BackgroundJobManager) -> None:
         """Bind the background job manager after NeoAgent initialization."""
@@ -142,11 +149,15 @@ class ToolRegistry:
             ),
             ToolDefinition(
                 name="create_agenda_item",
-                description="Create a task (optional date), event, or reminder in PostgreSQL.",
+                description=(
+                    "Create a new task, event, or one-time reminder with optional "
+                    "actions. For an existing reminder use manage_routine update."
+                ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "kind": {"type": "string", "enum": ["task", "event", "reminder"]},
+                        **routine_fields(self._settings),
                         "title": {"type": "string"},
                         "due_at_iso": {
                             "type": "string",
@@ -200,17 +211,26 @@ class ToolRegistry:
                             "items": {"type": "integer", "minimum": 1, "maximum": 7},
                         },
                         "one_shot_date": {"type": "string", "description": "Optional YYYY-MM-DD"},
-                        "lights_enabled": {"type": "boolean"},
-                        "light_target": {"type": "string"},
-                        "brightness_pct": {"type": "integer"},
-                        "music_enabled": {"type": "boolean"},
-                        "media_player": {"type": "string"},
-                        "media_source": {"type": "string"},
-                        "morning_briefing": {"type": "boolean"},
+                        **routine_fields(self._settings),
                     },
                     "required": ["wake_time_hhmm"],
                 },
             ),
+            ToolDefinition(
+                name="get_day_plan",
+                description="Read configured HA calendars and optionally estimate departure "
+                "from a configured live travel time route and ISO arrival time.",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "date": {"type": "string", "description": "Optional YYYY-MM-DD"},
+                        "route": {"type": "string"},
+                        "arrival_at": {"type": "string"},
+                        "buffer_minutes": {"type": "integer", "minimum": 0, "maximum": 180},
+                    },
+                },
+            ),
+            routine_tool(self._settings),
             ToolDefinition(
                 name="list_wake_schedules",
                 description="List all configured wake-up alarm schedules.",
@@ -887,11 +907,16 @@ class ToolRegistry:
                         "import_from": {"type": "string"},
                         "import_storage": {"type": "string"},
                         "as_template": {"type": "boolean"},
-                        "vmids": {"type": "array", "minItems": 1,
-                                  "items": {"type": "integer"},
-                                  "description": "Exact guests for export_inventory."},
-                        "whole_pool": {"type": "boolean",
-                                       "description": "Explicit pool-wide inventory snapshot."},
+                        "vmids": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {"type": "integer"},
+                            "description": "Exact guests for export_inventory.",
+                        },
+                        "whole_pool": {
+                            "type": "boolean",
+                            "description": "Explicit pool-wide inventory snapshot.",
+                        },
                         "source_vmid": {"type": "integer", "minimum": 100},
                         "newid": {"type": "integer", "minimum": 100},
                         "name": {"type": "string"},
@@ -1131,8 +1156,25 @@ class ToolRegistry:
         if name == "get_weather":
             return {"ok": True, "weather": await fetch_weather(self._settings)}
 
+        if name == "get_day_plan":
+            return await day_plan(self._settings, self._ha, args)
+
+        if name == "manage_routine" and args.get("action") == "deliveries":
+            return {
+                "ok": True,
+                "recent": self.recent_deliveries(),
+                "note": "Accepted is not proof of playback or reading. Since startup only.",
+            }
+
+        if name in {"manage_routine", "schedule_wake_up"} or (
+            name == "create_agenda_item" and args.get("kind") == "reminder"
+        ):
+            return await self.routines.dispatch(name, args, session_id, project)
+
         if name == "create_agenda_item":
             kind = args["kind"]
+            if args.keys() & routine_fields(self._settings).keys():
+                raise ValueError("Las acciones requieren un recordatorio.")
             due_raw = args.get("due_at_iso")
             if kind in {"event", "reminder"} and not due_raw:
                 raise ValueError(f"An item of kind {kind!r} requires a due_at_iso timestamp.")
@@ -1158,38 +1200,6 @@ class ToolRegistry:
             if not row:
                 return {"ok": False, "error": "Agenda item not found or already closed."}
             return {"ok": True, "item": row}
-
-        if name == "schedule_wake_up":
-            hh, mm = (int(p) for p in args["wake_time_hhmm"].strip().split(":"))
-            one_shot = (
-                date.fromisoformat(args["one_shot_date"])
-                if args.get("one_shot_date")
-                else None
-            )
-            actions = {
-                "lights": {
-                    "enabled": args.get("lights_enabled", True),
-                    "mode": "gradual",
-                    "target": args.get("light_target", "living_room"),
-                    "brightness_pct": args.get("brightness_pct", 40),
-                },
-                "music": {
-                    "enabled": args.get("music_enabled", False),
-                    "media_player": args.get("media_player", ""),
-                    "source": args.get("media_source", ""),
-                },
-                "morning_briefing": args.get("morning_briefing", True),
-                "include_night_events": True,
-                "include_weather_advice": True,
-            }
-            sched = await self._store.create_wake_schedule(
-                time(hour=hh, minute=mm),
-                label=args.get("label", "Primary Wake-up"),
-                days_of_week=args.get("days_of_week"),
-                one_shot_date=one_shot,
-                actions=actions,
-            )
-            return {"ok": True, "schedule": sched}
 
         if name == "list_wake_schedules":
             return {"ok": True, "schedules": await self._store.list_wake_schedules(False)}
@@ -1515,7 +1525,7 @@ class ToolRegistry:
         if name == "speak_on_speaker":
             if self._broadcaster is None:
                 return {"ok": False, "error": "Voice broadcaster is not configured."}
-            return await self._broadcaster.speak_on_house_speaker(
+            return await (self._speak or self._broadcaster.speak_on_house_speaker)(
                 args["text"], media_player=args.get("media_player", "")
             )
 

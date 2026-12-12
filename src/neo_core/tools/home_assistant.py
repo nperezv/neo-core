@@ -176,6 +176,7 @@ class HomeAssistantClient:
         brightness_pct: int | None = None,
         color: str | None = None,
         color_temp_kelvin: int | None = None,
+        transition_seconds: int = 0,
     ) -> LightActionReport:
         """Execute a light command and verify every affected entity atomically."""
         entity_ids = self.resolve_entities(target)
@@ -185,6 +186,8 @@ class HomeAssistantClient:
 
         payload: dict[str, Any] = {"entity_id": entity_ids}
         if turn_on:
+            if transition_seconds:
+                payload["transition"] = transition_seconds
             if brightness_pct is not None:
                 if not 1 <= brightness_pct <= 100:
                     raise ValueError("brightness_pct must be between 1 and 100.")
@@ -214,6 +217,8 @@ class HomeAssistantClient:
             return report
 
         pending_ids = list(entity_ids)
+        if transition_seconds and self._verify_delay_s:
+            await asyncio.sleep(transition_seconds)
         observed_by_id: dict[str, EntityState] = {}
 
         for attempt in range(self._verify_attempts):
@@ -262,14 +267,20 @@ class HomeAssistantClient:
         brightness_pct: int = 35,
         media_player_entity: str = "",
         media_source_id: str = "",
+        lights_enabled: bool = True,
+        transition_seconds: int = 0,
+        color: str = "warm",
     ) -> dict[str, Any]:
         """Execute configured Home Assistant wake-up lights and optional media playback."""
-        light_report = await self.set_lights(
-            light_target,
-            turn_on=True,
-            brightness_pct=brightness_pct,
-            color="warm",
-        )
+        light_report = LightActionReport(ok=True, target=light_target, requested_state="skip")
+        if lights_enabled:
+            light_report = await self.set_lights(
+                light_target,
+                turn_on=True,
+                brightness_pct=brightness_pct,
+                color=color,
+                transition_seconds=transition_seconds,
+            )
         media_triggered = False
         media_error: str | None = None
 
@@ -293,6 +304,8 @@ class HomeAssistantClient:
                 "ok": light_report.ok,
                 "target": light_report.target,
                 "verified_count": len(light_report.verified),
+                "unavailable": [e.entity_id for e in light_report.unavailable],
+                "mismatches": [e.entity_id for e in light_report.mismatches],
                 "errors": light_report.errors,
             },
             "media": {
@@ -301,6 +314,15 @@ class HomeAssistantClient:
                 "error": media_error,
             },
         }
+
+    async def calendar_events(self, entity_id: str, start: str, end: str) -> list[dict]:
+        if entity_id not in self._settings.ha_calendars or not entity_id.startswith("calendar."):
+            raise ValueError("Calendar not configured")
+        resp = await self._client.get(
+            f"/api/calendars/{quote(entity_id, safe='')}", params={"start": start, "end": end}
+        )
+        resp.raise_for_status()
+        return resp.json()
 
     async def get_raw_entity(self, entity_id: str) -> dict[str, Any]:
         """Return raw state JSON for any Home Assistant entity (sensors, presence, etc.)."""

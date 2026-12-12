@@ -22,6 +22,8 @@
 
 ## Fase 2 — Mark II: Ingeniero, Investigador y Ojos de Sysadmin
 
+**Fase actual.** El laboratorio de infraestructura está validado. Queda pendiente comprobar las rutinas en casa.
+
 **Objetivo de uso por voz.** «Neo, abre el proyecto Atlas, prepara un Debian de pruebas y comprueba que puedes administrarlo». NEO mantiene cada proyecto con su contexto aislado (historial, memoria y carpeta propia en `/workspace/projects/<slug>/`), conserva la voz neural y el altavoz en todo momento, y opera con Claude + Proxmox + AWX sin atajos forzados.
 
 ### Proyectos aislados por voz y contexto
@@ -29,16 +31,12 @@
 - [x] Aislamiento estricto por proyecto en historial de conversación, memorias (`save_memory` / `search_memories`) y archivos propios (`/workspace/projects/<slug>/`), manteniendo siempre activos Claude, la voz (`EdgeTTS` + altavoz Cast) y todas las herramientas (`pve_lab_*`, `awx_*`, `sandbox_run`, `workspace_delete`, `workspace_git`).
 - [x] El modelo local (`Ollama` / `qwen3.5:9b`) queda reservado únicamente cuando el usuario solicita de forma explícita el protocolo `private_server` o la marcha `local`.
 
-### Validación de Mark II en el entorno real
+### Validación del laboratorio y de la voz en el entorno real
 1. [x] **Inspección y control fino en AWX:** AWX 24.6.1 operativo (`ok: true`, `write_enabled: true`). Inventarios, credenciales, proyectos, templates, hosts (`delete_host`), cancelación de jobs (`cancel_job`) y logs verificados.
 2. [x] **Proxmox, sandbox e inventario:** `LXC 9000`/`9001` e inventario validado en sandbox; script `deploy/proxmox/create-ansible-template.sh` (`debian12` + `rocky9`, plantilla `8900 · debian12-ansible` creada); soporte de VMs QEMU **Cloud-Init multi-distro** por API (`cloud_images`, `download_cloud_image`, `create_vm`, `clone` con `sshkeys`, `convert_template`) y fallback de IPv4 por ARP/DHCP de **OPNsense**. VM Rocky 9 `9000` (`10.100.30.153`) creada y detectada sin intervención manual.
 3. [x] **Credencial Lab SSH + Ciclo Playbook → Git → AWX:** Credenciales `neo-lab-ed25519` y `neo-lab-rocky-ed25519` (ID 4), inventarios y Jobs AWX verificados (`#16` sobre Debian 12 y `#18` sobre Rocky 9 Cloud-Init con `ok=2, unreachable=0, failed=0`, Python 3.9); soporte de `remote_status` / `set_remote` / `pull` / `push` con confirmación explícita en `workspace_git`.
 4. [x] **Confirmación hablada selectiva estilo J.A.R.V.I.S.:** Respuestas de voz tempranas dinámicas y no repetitivas emitidas únicamente ante operaciones realmente lentas o esperas prolongadas, sin interrumpir respuestas inmediatas.
 5. [x] **Retirada controlada del laboratorio:** Teardown completo validado con confirmación explícita (`pve_lab_lifecycle` sobre VM 9000, `awx_manage` sobre `rocky-ssh-check` id 9 / `rocky-lab` id 4 / `atlas-ssh-check` id 8, `workspace_delete` sobre `ansible/labs/test-debian`, `delete_project` y `delete_memory`), conservando intactos `Demo Inventory`, `Demo Job Template`, `Demo Project` y credenciales SSH.
-
----
-
-## Fase 3 — Mark III · Asistente personal y comunicación segura
 
 ### [Rutinas inteligentes](RUTINAS.md)
 
@@ -48,7 +46,9 @@
 - [x] Pruebas locales con PostgreSQL y servicios simulados.
 - [ ] Validación física en casa con voz, altavoz, luces, Telegram y entidades reales de calendario y tráfico.
 
-### Correos y mensajes
+---
+
+## Fase 3 — Mark III: Comunicación Segura (Correos y Mensajes)
 - [ ] Lector de bandeja entrante (Gmail API o IMAP) con clasificación de urgencia y resumen en el briefing matinal.
 - [ ] Flujo blindado en código de 2 pasos: `create_draft` -> lectura/muestra obligatoria al usuario -> `approve_and_send` tras confirmación explícita.
 - [ ] Integración opcional con mensajería externa bajo la misma regla de lectura previa.

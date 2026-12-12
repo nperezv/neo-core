@@ -1,4 +1,4 @@
-"""Mark III routine regressions. All services are fakes except opt-in disposable PostgreSQL."""
+"""Mark II routine regressions. All services are fakes except opt-in disposable PostgreSQL."""
 
 import asyncio
 import json

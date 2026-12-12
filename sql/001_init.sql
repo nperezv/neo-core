@@ -83,6 +83,15 @@ CREATE TABLE IF NOT EXISTS neo_v3.wake_schedules (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Explicit, reusable alarm options. Never copy a reminder title, date or journey.
+CREATE TABLE IF NOT EXISTS neo_v3.alarm_preferences (
+    session_id TEXT NOT NULL,
+    project_slug TEXT NOT NULL,
+    period TEXT NOT NULL CHECK (period IN ('weekday','weekend')),
+    options JSONB NOT NULL,
+    PRIMARY KEY (session_id, project_slug, period)
+);
+
 -- 5. Event Queue and Quiet Hours Night Digest
 CREATE TABLE IF NOT EXISTS neo_v3.events_queue (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

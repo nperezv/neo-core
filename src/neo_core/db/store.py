@@ -132,6 +132,10 @@ class NeoStore(Protocol):
     async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None: ...
     async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]: ...
     async def edit_routines(self, edit: RoutineEdit) -> list[Routine]: ...
+    async def alarm_preferences(self, scope: tuple[str, str]) -> dict[str, dict]: ...
+    async def set_alarm_preferences(
+        self, scope: tuple[str, str], period: str, options: dict | None
+    ) -> None: ...
     async def claim_wake(self, row: Routine, now: datetime) -> bool: ...
     async def travel_reminders(self, start: datetime, end: datetime) -> list[Routine]: ...
 
@@ -164,8 +168,9 @@ class NeoStore(Protocol):
     async def create_draft(
         self, channel: str, recipient: str, subject: str, body: str
     ) -> dict[str, Any]: ...
-    async def list_drafts(self, status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
-        ...
+    async def list_drafts(
+        self, status: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]: ...
 
     # Audit
     async def record_tool_audit(
@@ -191,6 +196,7 @@ class InMemoryStore:
         self.memories: list[dict[str, Any]] = []
         self.agenda: list[dict[str, Any]] = []
         self.wake_schedules: list[dict[str, Any]] = []
+        self._alarm_preferences: dict[tuple[str, str], dict[str, dict]] = {}
         self.events_queue: list[dict[str, Any]] = []
         self.drafts: list[dict[str, Any]] = []
         self.tool_audit: list[dict[str, Any]] = []
@@ -223,9 +229,7 @@ class InMemoryStore:
             }
         )
 
-    async def get_recent_messages(
-        self, session_id: str, limit: int = 16
-    ) -> list[dict[str, Any]]:
+    async def get_recent_messages(self, session_id: str, limit: int = 16) -> list[dict[str, Any]]:
         filtered = [m for m in self.chat_history if m["session_id"] == session_id]
         return filtered[-limit:]
 
@@ -412,9 +416,7 @@ class InMemoryStore:
         cleaned = query.strip().lower()
         before = len(self.chat_history)
         if clear_all:
-            self.chat_history = [
-                m for m in self.chat_history if m.get("session_id") != session_id
-            ]
+            self.chat_history = [m for m in self.chat_history if m.get("session_id") != session_id]
         elif cleaned:
             self.chat_history = [
                 m
@@ -452,9 +454,7 @@ class InMemoryStore:
         self, status: str = "pending", limit: int = 20
     ) -> list[dict[str, Any]]:
         items = (
-            self.agenda
-            if status == "all"
-            else [a for a in self.agenda if a["status"] == status]
+            self.agenda if status == "all" else [a for a in self.agenda if a["status"] == status]
         )
         return items[:limit]
 
@@ -493,6 +493,18 @@ class InMemoryStore:
             and not r["actions"].get("paused")
             and start < datetime.fromisoformat(r["due_at"]) <= end
         ]
+
+    async def alarm_preferences(self, scope: tuple[str, str]) -> dict[str, dict]:
+        return deepcopy(self._alarm_preferences.get(scope, {}))
+
+    async def set_alarm_preferences(
+        self, scope: tuple[str, str], period: str, options: dict | None
+    ) -> None:
+        prefs = self._alarm_preferences.setdefault(scope, {})
+        if options is None:
+            prefs.pop(period, None)
+        else:
+            prefs[period] = deepcopy(options)
 
     async def edit_routines(self, edit: RoutineEdit) -> list[Routine]:
         # No await points between snapshot and commit, matching the SQL transaction.
@@ -683,9 +695,7 @@ class PostgresStore:
                 (session_id, role, content, channel),
             )
 
-    async def get_recent_messages(
-        self, session_id: str, limit: int = 16
-    ) -> list[dict[str, Any]]:
+    async def get_recent_messages(self, session_id: str, limit: int = 16) -> list[dict[str, Any]]:
         pool = self._require_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(
@@ -1154,6 +1164,34 @@ class PostgresStore:
                 (start, end),
             )
             return [_normalize_row(r) for r in await cur.fetchall()]
+
+    async def alarm_preferences(self, scope: tuple[str, str]) -> dict[str, dict]:
+        async with self._require_pool().connection() as conn:
+            cur = await conn.execute(
+                "SELECT period, options FROM neo_v3.alarm_preferences "
+                "WHERE session_id=%s AND project_slug=%s",
+                scope,
+            )
+            return {r["period"]: r["options"] for r in await cur.fetchall()}
+
+    async def set_alarm_preferences(
+        self, scope: tuple[str, str], period: str, options: dict | None
+    ) -> None:
+        async with self._require_pool().connection() as conn:
+            if options is None:
+                await conn.execute(
+                    "DELETE FROM neo_v3.alarm_preferences "
+                    "WHERE session_id=%s AND project_slug=%s AND period=%s",
+                    (*scope, period),
+                )
+            else:
+                await conn.execute(
+                    """INSERT INTO neo_v3.alarm_preferences
+                       (session_id, project_slug, period, options) VALUES (%s, %s, %s, %s::jsonb)
+                       ON CONFLICT (session_id, project_slug, period)
+                       DO UPDATE SET options = EXCLUDED.options""",
+                    (*scope, period, json.dumps(options)),
+                )
 
     async def edit_routines(self, edit: RoutineEdit) -> list[Routine]:
         async with self._require_pool().connection() as conn:

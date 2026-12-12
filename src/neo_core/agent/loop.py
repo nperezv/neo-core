@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -11,8 +13,10 @@ from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.incident_digest import summarize_events
 from neo_core.core.projects import project_history_session
 from neo_core.core.protocols import ProtocolManager
+from neo_core.core.routine_receipts import RoutineReply
 from neo_core.db.store import NeoStore
 from neo_core.llm.router import (
     ChatMessage,
@@ -78,6 +82,32 @@ class AgentReply:
     usage: TokenUsage = field(default_factory=TokenUsage)
     project_slug: str | None = None
     project_name: str | None = None
+
+
+_ROUTINE_TURN_RE = re.compile(
+    r"alarma|despi[eé]rt|despert|rec[uo]e?rd|recordatorio|av[ií]s|rutina|resumen|"
+    r"agenda|calendario|tr[aá]fico|trayecto|fin de semana|d[ií]as laborables|"
+    r"a las (?:\d|una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|once|doce)",
+    re.I,
+)
+_ROUTINE_REPLY_TOOLS = frozenset(
+    {
+        "create_agenda_item",
+        "manage_routine",
+        "schedule_wake_up",
+        "get_day_plan",
+        "list_wake_schedules",
+        "list_agenda_items",
+    }
+)
+
+
+def _safe_tool_payload(output: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(output)
+        return parsed if isinstance(parsed, dict) else {"ok": False, "raw": parsed}
+    except (TypeError, json.JSONDecodeError):
+        return {"ok": False, "error": output}
 
 
 class NeoAgent:
@@ -154,7 +184,7 @@ class NeoAgent:
             except Exception:
                 lights_summary = "error querying Home Assistant"
 
-        queued_events = await self._store.get_queued_events(limit=50)
+        queued_events = await self._store.get_queued_events(limit=200)
         pending_agenda = await self._store.list_agenda_items(status="pending", limit=50)
         presence = (
             "away"
@@ -168,6 +198,7 @@ class NeoAgent:
             presence=presence,
             lights_summary=lights_summary,
             pending_night_events=len(queued_events),
+            pending_incident_groups=summarize_events(queued_events)["distinct"],
             pending_agenda_items=len(pending_agenda),
             quiet_hours_active=quiet,
         )
@@ -181,11 +212,7 @@ class NeoAgent:
         if not raw_ts:
             return content
         try:
-            dt = (
-                raw_ts
-                if isinstance(raw_ts, datetime)
-                else datetime.fromisoformat(str(raw_ts))
-            )
+            dt = raw_ts if isinstance(raw_ts, datetime) else datetime.fromisoformat(str(raw_ts))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=self._tz)
             local_label = dt.astimezone(self._tz).strftime("%Y-%m-%d %H:%M")
@@ -244,9 +271,7 @@ class NeoAgent:
                 f"{start_project['name']} (slug: {slug}, workspace: projects/{slug})"
             )
             notes = await self._store.search_memories(project_slug=slug, limit=8)
-            live_ctx.extra_notes = [
-                f"[{n['kind']}] {n['title']}: {n['body'][:500]}" for n in notes
-            ]
+            live_ctx.extra_notes = [f"[{n['kind']}] {n['title']}: {n['body'][:500]}" for n in notes]
             read_history_key = project_history_session(start_project)
         else:
             read_history_key = session_id
@@ -254,6 +279,11 @@ class NeoAgent:
         recent = self._tools.routines.recent(session_id, start_project)
         if recent:
             live_ctx.extra_notes.append(f"Recent routine for follow-up edits: {recent}")
+        if self._tools.routines.has_offer(session_id, start_project):
+            live_ctx.extra_notes.append(
+                "Pending one-time lighting and briefing suggestion. On acceptance use "
+                "manage_routine apply_suggestion confirmed=true. Do not save it yet."
+            )
         live_block = build_live_context_block(self._settings, live_ctx)
 
         history_rows = await self._store.get_recent_messages(read_history_key, limit=14)
@@ -280,6 +310,20 @@ class NeoAgent:
         model_used = ""
         provider = ""
         final_text = ""
+        verified = RoutineReply(self._settings)
+        # Do not let speculative numbers reach the speech synthesizer before tool results.
+        hold_speech = bool(_ROUTINE_TURN_RE.search(user_text)) or bool(
+            recent and len(user_text.split()) <= 16
+        )
+        streamed_text = False
+
+        async def _forward_delta(delta: str) -> None:
+            nonlocal streamed_text
+            if hold_speech or on_text_delta is None:
+                return
+            if delta:
+                streamed_text = True
+            await on_text_delta(delta)
 
         for _ in range(self._settings.max_tool_iterations):
             if on_text_delta is not None:
@@ -290,7 +334,7 @@ class NeoAgent:
                     tier=tier,
                     private_mode=private_mode,
                     max_tokens=2048,
-                    on_text_delta=on_text_delta,
+                    on_text_delta=_forward_delta,
                 )
             else:
                 resp = await self._router.complete(
@@ -326,6 +370,9 @@ class NeoAgent:
                     session_id=session_id,
                     model_used=model_used,
                 )
+                if tc.name in _ROUTINE_REPLY_TOOLS:
+                    verified.record(tc.name, tc.arguments, _safe_tool_payload(output), is_err)
+                    hold_speech = True
                 results.append(
                     ToolResult(
                         tool_call_id=tc.id,
@@ -340,6 +387,11 @@ class NeoAgent:
                 "Señor, alcancé el límite máximo de iteraciones de herramientas en este turno. "
                 "Revise los últimos pasos ejecutados y dígame cómo desea continuar."
             )
+
+        final_text = verified.render(final_text, tools_used)
+        if on_text_delta and hold_speech and final_text:
+            prefix = "\n" if streamed_text and not final_text.startswith("\n") else ""
+            await on_text_delta(prefix + final_text)
 
         end_project = (await self._store.project_session(session_id)).get("project")
         if end_project:

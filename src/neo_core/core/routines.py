@@ -7,9 +7,19 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.routine_receipts import (
+    PERIODS,
+    confirmation,
+    period_for,
+    preferences_text,
+    reusable,
+)
 from neo_core.db.store import NeoStore, Routine
 from neo_core.llm.router import ToolDefinition
 from neo_core.tools.home_assistant import LIGHT_TARGET_ALIASES
+
+# Alarm preferences belong to the homeowner across web, Telegram, and projects.
+PREFS_SCOPE = ("owner", "")
 
 
 def routine_fields(settings: Settings) -> dict[str, Any]:
@@ -44,7 +54,10 @@ def routine_tool(settings: Settings) -> ToolDefinition:
             "Use update for follow-ups like 'add lights', 'only today', 'also brief me'. "
             "Omit ref for the recent routine in this conversation. List if ambiguous. "
             "Only send changed fields. Copy requires a new date/time. Merge explicitly "
-            "named same-time one-shot alarms into a reminder with the requested options."
+            "named same-time one-shot alarms into a reminder with the requested options. "
+            "Use apply_suggestion to accept the offered settings ONCE. Save or clear "
+            "weekday/weekend alarm defaults only after explicit user consent. "
+            "Use preferences to read current defaults."
         ),
         input_schema={
             "type": "object",
@@ -62,11 +75,16 @@ def routine_tool(settings: Settings) -> ToolDefinition:
                         "cancel",
                         "copy",
                         "merge",
+                        "apply_suggestion",
+                        "preferences",
+                        "save_defaults",
+                        "clear_defaults",
                     ],
                 },
                 "ref": {"type": "string", "description": "Internal reminder:N or alarm:N"},
                 "absorb": {"type": "array", "items": {"type": "string"}},
-                "confirmed": {"type": "boolean", "description": "Explicit consent to merge"},
+                "confirmed": {"type": "boolean", "description": "Explicit consent to this action"},
+                "period": {"type": "string", "enum": ["weekday", "weekend"]},
                 "label": {"type": "string"},
                 "details": {"type": "string"},
                 "date": {"type": "string", "description": "Local YYYY-MM-DD. Clears weekdays."},
@@ -214,6 +232,7 @@ class Routines:
         self.cfg, self.store = settings, store
         self.tz = ZoneInfo(settings.timezone)
         self.focus: dict[tuple[str, str], tuple[float, str]] = {}
+        self.offers: dict[tuple[str, str], dict] = {}
 
     def recent(self, session: str, project: dict | None = None) -> str | None:
         key = (session, (project or {}).get("slug", ""))
@@ -221,7 +240,55 @@ class Routines:
         if ref and monotonic() - stamp < 1800:
             return ref
         self.focus.pop(key, None)
+        self.offers.pop(key, None)
         return None
+
+    def has_offer(self, session: str, project: dict | None) -> bool:
+        return bool(
+            self.recent(session, project)
+            and (session, (project or {}).get("slug", "")) in self.offers
+        )
+
+    async def _preferences(self, args: dict, ref: str | None) -> dict:
+        action = args["action"]
+        if action == "preferences":
+            return {"ok": True, "preferences": await self.store.alarm_preferences(PREFS_SCOPE)}
+        if args.get("confirmed") is not True:
+            raise ValueError("Confirme el cambio de preferencias para futuras alarmas.")
+        if set(args) - {"action", "ref", "confirmed", "period"}:
+            raise ValueError("Primero ajuste la rutina y después guarde sus preferencias.")
+        period = args.get("period")
+        if action == "clear_defaults":
+            if period not in PERIODS:
+                raise ValueError("Indique qué preferencias quiere borrar.")
+            await self.store.set_alarm_preferences(PREFS_SCOPE, period, None)
+            return {
+                "ok": True,
+                "confirmation": f"He borrado las preferencias para {PERIODS[period]}.",
+            }
+        selected = {}
+
+        def find(rows: list[dict]) -> list[dict]:
+            selected.update(next((r for r in rows if reference(r) == ref), {}))
+            return []
+
+        await self.store.edit_routines(find)
+        if not selected or not selected.get("actions"):
+            raise ValueError("Seleccione la rutina que contiene los ajustes que desea guardar.")
+        day, _, days = slot(selected, self.tz)
+        period = period or period_for(day, days)
+        if period not in PERIODS:
+            raise ValueError("Indique si son ajustes de días laborables o de fin de semana.")
+        options = reusable(selected["actions"])
+        if "lights_enabled" not in options or "morning_briefing" not in options:
+            raise ValueError("Faltan los ajustes de luz o resumen.")
+        await self.store.set_alarm_preferences(PREFS_SCOPE, period, options)
+        return {
+            "ok": True,
+            "period": period,
+            "preferences": options,
+            "confirmation": f"Para {PERIODS[period]} he guardado {preferences_text(options)}.",
+        }
 
     async def dispatch(
         self, name: str, args: Routine, session: str, project: dict | None = None
@@ -236,6 +303,10 @@ class Routines:
                 raise ValueError(
                     "Opción de rutina desconocida. Consulte el esquema e inténtelo de nuevo."
                 )
+        recent = self.recent(session, project)
+        ref = args.get("ref") or recent
+        if action in {"save_defaults", "clear_defaults", "preferences"}:
+            return await self._preferences(args, ref)
         if action == "list":
             agenda = await self.store.list_agenda_items(status="pending", limit=200)
             wakes = await self.store.list_wake_schedules(False)
@@ -246,6 +317,8 @@ class Routines:
                 "routines": [describe(r, self.tz) for r in records],
                 "recent": self.recent(session, project),
                 "routes": sorted(self.cfg.travel_routes),
+                "calendar_configured": bool(self.cfg.ha_configured and self.cfg.ha_calendars),
+                "suggestion": self.offers.get(key, {}).get("options"),
             }
         if action not in {
             "reminder",
@@ -256,17 +329,21 @@ class Routines:
             "merge",
             "pause",
             "resume",
+            "apply_suggestion",
         }:
             raise ValueError("Acción de rutina desconocida.")
         if action in {"cancel", "pause", "resume"} and args.keys() - {"action", "ref", "confirmed"}:
             raise ValueError("Para cambiar opciones use update por separado.")
         if action == "update" and not args.keys() - {"action", "ref"}:
             raise ValueError("Falta el cambio que desea realizar.")
-        ref = args.get("ref") or self.recent(session, project)
+        defaults = await self.store.alarm_preferences(PREFS_SCOPE) if action == "alarm" else {}
+        suggested = None
+        period = None
         reused = False
 
         def change(rows: list[Routine]) -> list[Routine]:
-            nonlocal reused
+            nonlocal reused, suggested, period
+            overrides = args
             by_ref = {reference(r): r for r in rows}
             others = []
             if action == "reminder":
@@ -298,6 +375,34 @@ class Routines:
                 else:
                     raise ValueError("Indique una fecha concreta o los días de repetición.")
                 set_schedule(row, when, self.tz)
+                period = period_for(row["one_shot_date"], row["days_of_week"])
+                overrides = {**defaults.get(period, {}), **args}
+                if (
+                    period
+                    and period not in defaults
+                    and not args.keys() & routine_fields(self.cfg).keys()
+                ):
+                    source = by_ref.get(recent)
+                    if source is not None:
+                        s_day, _, s_days = slot(source, self.tz)
+                        if period_for(s_day, s_days) != period:
+                            source = None
+                    if source is None:
+                        candidates = [
+                            r
+                            for r in rows
+                            if "kind" not in r
+                            and period_for(r.get("one_shot_date"), r["days_of_week"]) == period
+                        ]
+                        source = max(candidates, key=lambda r: r.get("id", 0), default=None)
+                    if source is not None:
+                        candidate = reusable(source.get("actions", {}))
+                        if (
+                            candidate.get("lights_enabled")
+                            and "brightness_pct" in candidate
+                            and "morning_briefing" in candidate
+                        ):
+                            suggested = candidate
             else:
                 if ref not in by_ref:
                     raise ValueError(
@@ -305,6 +410,18 @@ class Routines:
                     )
                 row = deepcopy(by_ref[ref])
                 opts = row.setdefault("actions", {})
+                if action == "apply_suggestion":
+                    offer = self.offers.get(key, {})
+                    if (
+                        args.get("confirmed") is not True
+                        or ref != recent
+                        or not offer
+                        or set(args) - {"action", "ref", "confirmed"}
+                        or describe(row, self.tz) != offer["snapshot"]
+                    ):
+                        raise ValueError("Revise la alarma y confirme la propuesta vigente.")
+                    overrides = offer["options"]
+                    period = offer["period"]
                 if action in {"cancel", "pause", "resume"}:
                     opts["paused"] = action == "pause"
                     if "kind" in row:
@@ -364,7 +481,7 @@ class Routines:
                     row["details"] = args["details"]
             if not (row.get("title") or row.get("label", "")).strip():
                 raise ValueError("El título no puede estar vacío.")
-            apply_actions(row, args, self.cfg, self.tz)
+            apply_actions(row, overrides, self.cfg, self.tz)
             for other in rows:
                 if other in others or slot(other, self.tz) != slot(row, self.tz):
                     continue
@@ -404,6 +521,16 @@ class Routines:
 
         saved = await self.store.edit_routines(change)
         primary = saved[0]
+        routine = describe(primary, self.tz)
+        self.offers.pop(key, None)
+        if suggested and not reused and suggested != reusable(routine["actions"]):
+            self.offers[key] = {
+                "options": suggested,
+                "snapshot": deepcopy(routine),
+                "period": period,
+            }
+        else:
+            suggested = None
         if action == "cancel":
             self.focus.pop(key, None)
         else:
@@ -412,7 +539,10 @@ class Routines:
         return {
             "ok": True,
             record_key: primary,
-            "routine": describe(primary, self.tz),
+            "routine": routine,
+            "confirmation": confirmation(self.cfg, routine, action, reused, suggested, period),
+            "calendar_configured": bool(self.cfg.ha_configured and self.cfg.ha_calendars),
+            "suggestion": suggested,
             "reused": reused,
             "merged": [reference(r) for r in saved[1:]],
         }

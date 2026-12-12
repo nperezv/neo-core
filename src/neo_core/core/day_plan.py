@@ -88,12 +88,15 @@ async def day_plan(cfg: Settings, ha: HomeAssistantClient | None, args: dict) ->
         "ok": True,
         "calendar": await calendar_summary(cfg, ha, day),
         "routes": sorted(cfg.travel_routes),
+        "travel_status": "not_requested" if cfg.travel_routes else "not_configured",
     }
     if args.get("route"):
         if not args.get("arrival_at"):
             raise ValueError("Indique la hora de llegada para estimar la salida.")
         try:
             data["estimate"] = await travel_plan(cfg, ha, args, now)
+            data["travel_status"] = "estimated"
         except Exception:
             data["estimate_unavailable"] = True
+            data["travel_status"] = "unavailable"
     return data

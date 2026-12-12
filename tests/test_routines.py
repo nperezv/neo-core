@@ -142,6 +142,10 @@ async def scenario(store):
     assert await scheduler.check_wake_schedules(now=WHEN + timedelta(days=7, minutes=30)) == 1
     await api.dispatch(EDIT, {"action": "cancel"}, "s")
     assert not await store.list_wake_schedules()
+    await store.set_alarm_preferences(("owner", ""), "weekend", {"brightness_pct": 65})
+    assert await store.alarm_preferences(("owner", "")) == {"weekend": {"brightness_pct": 65}}
+    await store.set_alarm_preferences(("owner", ""), "weekend", None)
+    assert await store.alarm_preferences(("owner", "")) == {}
     await scheduler._router.close()
 
 

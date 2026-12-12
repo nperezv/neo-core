@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
 from neo_core.core.day_plan import day_plan
+from neo_core.core.incident_digest import summarize_events
 from neo_core.core.projects import normalize_project_slug, project_history_session
 from neo_core.core.protocols import (
     ConfirmationRequiredError,
@@ -1227,7 +1228,7 @@ class ToolRegistry:
             return {"ok": True, "event": row, "quiet_hours_active": quiet}
 
         if name == "get_morning_digest":
-            events = await self._store.get_queued_events()
+            events = await self._store.get_queued_events(limit=200)
             agenda = await self._store.list_agenda_items(status="pending", limit=15)
             try:
                 weather: dict[str, Any] = await fetch_weather(self._settings)
@@ -1235,7 +1236,7 @@ class ToolRegistry:
                 weather = {"error": str(exc)}
             return {
                 "ok": True,
-                "night_events": events,
+                "night_events": summarize_events(events),
                 "pending_agenda": agenda,
                 "weather": weather,
             }
@@ -1293,8 +1294,7 @@ class ToolRegistry:
                 "workspace_subdir": f"projects/{proj['slug']}",
                 "memories": memories,
                 "recent_messages": [
-                    {"role": r["role"], "content": str(r.get("content", ""))[:400]}
-                    for r in recent
+                    {"role": r["role"], "content": str(r.get("content", ""))[:400]} for r in recent
                 ],
                 "files": files,
             }
@@ -1428,9 +1428,7 @@ class ToolRegistry:
             scope_slug = explicit_slug or (None if all_projects else default_slug)
 
             if mem_id is None and not clean_query and not delete_all:
-                raise ValueError(
-                    "Provide memory_id, a non-empty topic query, or delete_all=true."
-                )
+                raise ValueError("Provide memory_id, a non-empty topic query, or delete_all=true.")
 
             if not confirmed:
                 preview: list[dict[str, Any]] = []
@@ -1894,9 +1892,7 @@ class ToolRegistry:
                     ostemplate=args["ostemplate"],
                     newid=args.get("newid"),
                     node=args.get("node", args.get("target_node", "")),
-                    rootfs_storage=args.get(
-                        "rootfs_storage", args.get("storage", "local-lvm")
-                    ),
+                    rootfs_storage=args.get("rootfs_storage", args.get("storage", "local-lvm")),
                     disk_gb=int(args.get("disk_gb", 8)),
                     cores=int(args.get("cores", 2)),
                     memory_mb=int(args.get("memory_mb", 1024)),
@@ -1940,7 +1936,8 @@ class ToolRegistry:
                 if (vmids is not None) == (args.get("whole_pool") is True):
                     raise ValueError("Specify vmids for this lab, or whole_pool=true.")
                 return await lab.export_ansible_inventory(
-                    lab_name=args.get("lab_name", "current"), vmids=vmids,
+                    lab_name=args.get("lab_name", "current"),
+                    vmids=vmids,
                 )
             if act == "delete_inventory":
                 return lab.delete_ansible_inventory(
@@ -1961,9 +1958,7 @@ class ToolRegistry:
                     vmstate=bool(args.get("vmstate", False)),
                 )
             if act == "rollback":
-                return await self._pve_lab.rollback_snapshot(
-                    int(args["vmid"]), args["snap_name"]
-                )
+                return await self._pve_lab.rollback_snapshot(int(args["vmid"]), args["snap_name"])
             if act == "convert_template":
                 return await self._pve_lab.convert_to_template(
                     int(args["vmid"]), confirmed=bool(args.get("confirmed", False))

@@ -114,6 +114,7 @@ async def test_tools_night_events_wake_schedule_and_morning_briefing(monkeypatch
     received: list[ProactiveNotification] = []
 
     async def capture(notif: ProactiveNotification) -> None:
+        notif.delivery["telegram"] = "accepted"
         received.append(notif)
 
     scheduler = NeoScheduler(cfg, store, router, on_notify=capture)

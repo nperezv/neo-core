@@ -472,8 +472,10 @@ class VoiceBroadcaster:
         voice: str = "",
         rate: str = "",
         pitch: str = "",
+        scheduled: bool = False,
+        allow_chime: bool = False,
     ) -> dict[str, object]:
-        """Synthesize audio in parallel with waking up HA Cast so playback starts faster."""
+        """Start live dialogue immediately. For alarms, verify the audio before casting."""
         target = (media_player or self._settings.ha_media_player).strip()
         if self._ha is None or not target:
             return {
@@ -487,7 +489,22 @@ class VoiceBroadcaster:
             return {"ok": False, "reason": "TTS is disabled or produced empty text."}
 
         full_url = self.public_clip_url(clip_id)
-        if task is not None:
+        chime = False
+        if scheduled:
+            # A failed progressive stream after play_media cannot safely be retried.
+            # Finish the file first so an outage never sends Cast an empty URL.
+            if task is not None:
+                try:
+                    async with asyncio.timeout(5):
+                        if not await asyncio.shield(task):
+                            raise ValueError("Empty TTS result")
+                except Exception:
+                    if not allow_chime:
+                        return {"ok": False, "reason": "speech_unavailable"}
+                    chime = True
+                    full_url = self._settings.public_base_url.rstrip("/") + "/v1/voice/alarm.wav"
+            await self._ha.play_audio_url(target, full_url)
+        elif task is not None:
             mp3_bytes, _ = await asyncio.gather(
                 asyncio.shield(task),
                 self._ha.play_audio_url(target, full_url),
@@ -502,6 +519,7 @@ class VoiceBroadcaster:
             "entity_id": target,
             "audio_url": full_url,
             "cached": cached,
+            "chime": chime,
             "voice": chosen_voice,
             "rate": chosen_rate,
             "pitch": chosen_pitch,

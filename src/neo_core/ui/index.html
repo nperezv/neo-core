@@ -267,6 +267,7 @@
       </div>
       <div class="meta">
         <span id="status-infra">Infra: --</span>
+        <span id="status-telegram" hidden></span>
         <span id="status-llm">LLM: --</span>
         <select id="project-select" onchange="selectHudProject(this.value)" style="background:var(--bg);color:var(--accent);border:1px solid var(--border);border-radius:8px;padding:3px 8px;font-size:0.78rem;" title="Contexto de proyecto activo (historial, memoria y carpeta propios)">
           <option value="">Proyecto: General</option>
@@ -311,7 +312,8 @@
     let sessionId = localStorage.getItem("neo_session_id") || "hud_main";
     localStorage.setItem("neo_session_id", sessionId);
     let pendingImage = null;
-    const seenNotifIds = new Set();
+    const notifMetadata = new Map();
+    let localTimeZone;
     let recognition = null;
     let listening = false;
 
@@ -382,6 +384,7 @@
       }
       box.appendChild(div);
       box.scrollTop = box.scrollHeight;
+      return div;
     }
 
     function createLiveBubble(cls, initialText = "") {
@@ -568,8 +571,40 @@
       return info.length ? `<br><small>${escapeHtml(info.join(" · "))}</small>` : "";
     }
 
+    function notificationMeta(n, timeZone) {
+      const time = new Date(n.created_at).toLocaleString("es-ES", {
+        timeZone, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
+      });
+      const d = n.delivery || {};
+      const details = [time];
+      const states = {
+        verified: "verificadas", accepted: "aceptado", playing: "reproducción iniciada",
+        partial: "parcial", pending: "en curso", failed: "fallo", unknown: "sin confirmar",
+        unreachable: "sin conexión", unavailable: "no disponible", quiet: "en silencio"
+      };
+      for (const [channel, label] of [
+        ["telegram", "Telegram"], ["speaker", d.audio === "chime" ? "Tono local" : "Altavoz"],
+        ["devices", "Dispositivos"], ["lights", "Luces"], ["music", "Música"]
+      ]) {
+        const state = d[channel];
+        if (!Object.hasOwn(states, state)) continue;
+        const result = channel === "lights" && state === "failed" ? "sin verificar" : states[state];
+        details.push(label + " · " + result);
+      }
+      return details.join("   |   ");
+    }
+
     async function refreshAll() {
       const status = await fetch("/v1/status").then(r => r.json());
+      localTimeZone = status.timezone;
+      const polling = status.integrations.telegram_connection;
+      const tg = document.getElementById("status-telegram");
+      tg.hidden = !polling?.lost_at || !!polling.recovered_at;
+      if (!tg.hidden) {
+        tg.textContent = "Sin conexión con Telegram desde " +
+          notificationMeta({created_at: polling.lost_at}, localTimeZone);
+        tg.style.color = "var(--err)";
+      }
       document.getElementById("protocol-pill").textContent = status.active_protocol;
       document.getElementById("status-time").textContent = status.local_time.slice(0, 16).replace("T", " ");
       document.getElementById("status-quiet").textContent = `Quiet Hours: ${status.quiet_hours_active ? "ON" : "OFF"}`;
@@ -659,9 +694,13 @@
 
       const notifs = await fetch("/v1/notifications").then(r => r.json());
       for (const n of notifs.notifications.reverse()) {
-        if (!seenNotifIds.has(n.id)) {
-          seenNotifIds.add(n.id);
-          appendMsg("notif", `${n.title}\n\n${n.body}`, n.created_at);
+        const meta = notificationMeta(n, localTimeZone);
+        const key = n.id + "|" + n.created_at;
+        if (notifMetadata.has(key)) {
+          notifMetadata.get(key).textContent = meta;
+        } else {
+          const bubble = appendMsg("notif", `${n.title}\n\n${n.body}`, meta);
+          notifMetadata.set(key, bubble.querySelector(".msg-meta"));
         }
       }
     }
@@ -686,7 +725,7 @@
 
     async function triggerBriefing() {
       const res = await fetch("/v1/briefing/trigger", { method: "POST" }).then(r => r.json());
-      appendMsg("notif", `${res.title}\n\n${res.body}`, res.created_at);
+      appendMsg("notif", `${res.title}\n\n${res.body}`, notificationMeta(res, localTimeZone));
       await refreshAll();
     }
 

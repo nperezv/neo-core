@@ -32,10 +32,11 @@ def _cfg(**kwargs) -> Settings:
     )
 
 
-async def test_incident_digest_groups_and_prioritizes_severity():
+async def test_incident_digest_groups_and_prioritizes_severity(monkeypatch):
+    monkeypatch.setattr("neo_core.tools.registry.fetch_weather", AsyncMock(return_value={}))
     empty = summarize_events([])
     assert empty == {"total": 0, "distinct": 0, "groups": []}
-    assert "Madrugada tranquila" in spoken_incidents(empty)
+    assert "nuevas incidencias pendientes" in spoken_incidents(empty)
 
     events = [
         {"source": "ha", "severity": "info", "title": "Sensor  reconnected"},
@@ -53,9 +54,9 @@ async def test_incident_digest_groups_and_prioritizes_severity():
     assert digest["groups"][1]["source"] == "ups"
 
     spoken = spoken_incidents(digest)
-    assert "6 avisos de 4 tipos" in spoken
-    assert "Crítico. proxmox, CPU high (2 veces)." in spoken
-    assert "tres grupos prioritarios" in spoken
+    assert spoken.startswith("Alerta crítica. CPU high.")
+    assert "Tengo más detalles" in spoken
+    assert "proxmox," not in spoken and "veces" not in spoken
 
     store = InMemoryStore()
     for item in events[:3]:
@@ -270,7 +271,9 @@ async def test_scheduler_immediate_wake_alert_without_duplicate_greeting(monkeyp
         "web",
     )
 
-    # Case 1: fast lights, slow briefing (> 0.15s) -> wake fires immediately, followup drops dup.
+    # Simulate a briefing slower than the wake budget without slowing down the suite.
+    monkeypatch.setattr("neo_core.core.scheduler._WAKE_JOIN_SECONDS", 0.15)
+    # Case 1: fast lights, slow briefing -> wake fires immediately, followup drops dup.
     ha_fast = AsyncMock()
     ha_fast.trigger_wake_routine.return_value = {"lights": {"ok": True}}
     monkeypatch.setattr(

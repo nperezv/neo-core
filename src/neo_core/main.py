@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -23,6 +24,7 @@ from neo_core import __version__
 from neo_core.agent.loop import NeoAgent
 from neo_core.channels.telegram import TelegramChannel
 from neo_core.config import Settings, get_settings
+from neo_core.core.delivery import retry_connect
 from neo_core.core.jobs import BackgroundJobManager
 from neo_core.core.protocols import ConfirmationRequiredError, ProtocolManager
 from neo_core.core.scheduler import NeoScheduler, ProactiveNotification
@@ -34,6 +36,7 @@ from neo_core.tools.proxmox_lab import ProxmoxLabOrchestrator
 from neo_core.tools.registry import ToolRegistry
 from neo_core.tools.watchdog import InfraWatchdog, ProbeIssue
 from neo_core.tools.workspace import WorkspaceWorkshop
+from neo_core.voice.chime import alarm_chime
 from neo_core.voice.tts import (
     AudioClipStore,
     EdgeTTSEngine,
@@ -50,8 +53,10 @@ _REPO_ROOT = _PACKAGE_ROOT.parent.parent
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 
 
-def _build_mp3_response(audio: bytes, range_header: str | None) -> Response:
-    """Serve MP3 audio with HTTP byte-range support for Chromecast and HTML5 audio."""
+def _build_mp3_response(
+    audio: bytes, range_header: str | None, media_type: str = "audio/mpeg"
+) -> Response:
+    """Serve cached audio with HTTP byte-range support for Chromecast and HTML5 audio."""
     base_headers = {
         "Accept-Ranges": "bytes",
         "Cache-Control": "public, max-age=3600",
@@ -78,10 +83,10 @@ def _build_mp3_response(audio: bytes, range_header: str | None) -> Response:
             return Response(
                 content=audio[start : end + 1],
                 status_code=206,
-                media_type="audio/mpeg",
+                media_type=media_type,
                 headers={**base_headers, "Content-Range": f"bytes {start}-{end}/{total}"},
             )
-    return Response(content=audio, media_type="audio/mpeg", headers=base_headers)
+    return Response(content=audio, media_type=media_type, headers=base_headers)
 
 
 def _resolve_schema_sql() -> Path | None:
@@ -379,6 +384,7 @@ class AppContainer:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._cast_lock = asyncio.Lock()
         self._cast_busy_until = 0.0
+        self._previous_cast: tuple[str, str] | None = None
         self._last_voice_ack: dict[str, str] = {}
         self.broadcaster = VoiceBroadcaster(settings, self.tts, self.clips, self.ha)
         self._rebuild_runtime_services()
@@ -390,6 +396,31 @@ class AppContainer:
             return 0.0
         return max(2.6, min(len(spoken) * 0.085 + 1.1, 12.0))
 
+    async def _wait_for_previous_clip(self) -> bool:
+        """Protect the end of our previous clip, even on a slow-starting Cast device."""
+        loop = asyncio.get_running_loop()
+        remaining = self._cast_busy_until - loop.time()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+        if not self._previous_cast or not self.ha or remaining < -30:
+            return True
+        target, url = self._previous_cast
+        still_playing = False
+        try:
+            async with asyncio.timeout(30):
+                while True:
+                    async with asyncio.timeout(2):
+                        state = await self.ha.get_raw_entity(target)
+                    if state.get("attributes", {}).get("media_content_id") != url:
+                        return True
+                    if state.get("state") not in {"playing", "buffering"}:
+                        return True
+                    still_playing = True
+                    await asyncio.sleep(0.5)
+        except Exception:
+            # With no telemetry use the reservation. Never interrupt a known active clip.
+            return not still_playing
+
     async def _cast_serialized(
         self,
         coro_fn: Callable[[], Awaitable[dict[str, object]]],
@@ -397,12 +428,17 @@ class AppContainer:
         reserve_seconds: float = 0.0,
     ) -> dict[str, object]:
         async with self._cast_lock:
-            now = asyncio.get_running_loop().time()
-            if self._cast_busy_until > now:
-                await asyncio.sleep(self._cast_busy_until - now)
+            if not await self._wait_for_previous_clip():
+                return {"ok": False, "reason": "speaker_busy"}
             res = await coro_fn()
-            if res.get("ok") and reserve_seconds > 0:
-                self._cast_busy_until = asyncio.get_running_loop().time() + reserve_seconds
+            if res.get("ok"):
+                self._previous_cast = None
+                if reserve_seconds > 0:
+                    if res.get("chime"):
+                        reserve_seconds = 5
+                    self._cast_busy_until = asyncio.get_running_loop().time() + reserve_seconds
+                    if res.get("audio_url") and res.get("entity_id"):
+                        self._previous_cast = str(res["entity_id"]), str(res["audio_url"])
             return res
 
     def _track_bg(self, coro: Awaitable[Any], *, name: str) -> None:
@@ -518,6 +554,7 @@ class AppContainer:
             on_notify=self._fanout_notification,
             watchdog=self.watchdog,
         )
+        self.tools.telegram_connection = self.telegram.connection_history
         self.tools.recent_deliveries = lambda: [
             {"id": n.id, "title": n.title, "created_at": n.created_at, "delivery": n.delivery}
             for n in self.scheduler.recent_notifications
@@ -530,12 +567,13 @@ class AppContainer:
         )
         self.tools.set_job_manager(self.jobs)
 
-    async def speak_serialized(self, text: str, **kwargs: str) -> dict[str, object]:
+    async def speak_serialized(self, text: str, **kwargs: Any) -> dict[str, object]:
         return await self._cast_serialized(
             lambda: self.broadcaster.speak_on_house_speaker(text, **kwargs),
             reserve_seconds=max(
                 self._estimate_cast_seconds(text),
                 min(len(clean_text_for_speech(text)) * 0.075, 150),
+                6 if kwargs.get("scheduled") else 0,
             ),
         )
 
@@ -545,6 +583,7 @@ class AppContainer:
                 notif.delivery["telegram"] = "disabled"
                 return
             try:
+                notif.delivery["telegram"] = "pending"
                 notif.delivery["telegram"] = await self.telegram.broadcast_notification(notif)
             except Exception as exc:
                 logger.warning("Telegram notification failed: %s", type(exc).__name__)
@@ -561,12 +600,40 @@ class AppContainer:
             ):
                 notif.delivery["speaker"] = "quiet"
                 return
+            scheduled = notif.kind in {"reminder", "wake", "morning_briefing", "travel"}
+            notif.delivery["speaker"] = "pending"
+
+            async def cast() -> dict[str, object]:
+                return await self.speak_serialized(
+                    notif.body,
+                    scheduled=scheduled,
+                    allow_chime=scheduled and not notif.id.endswith("_briefing"),
+                )
+
             try:
-                result = await self.speak_serialized(notif.body)
+                result = await retry_connect(cast) if scheduled else await cast()
                 if not result.get("ok"):
                     notif.delivery["speaker"] = "failed"
                     return
+                if result.get("chime"):
+                    notif.delivery["audio"] = "chime"
                 notif.delivery["speaker"] = "accepted"
+            except httpx.HTTPStatusError as exc:
+                notif.delivery["speaker"] = "failed"
+                notif.delivery["speaker_error"] = f"http_{exc.response.status_code}"
+                return
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                notif.delivery["speaker"] = "unreachable"
+                return
+            except httpx.TransportError:
+                notif.delivery["speaker"] = "unknown"
+                return
+            except Exception as exc:
+                notif.delivery["speaker"] = "failed"
+                logger.warning("Speaker notification failed: %s", type(exc).__name__)
+                return
+
+            try:
                 for delay in (0.25, 0.75, 1.5):
                     await asyncio.sleep(delay)
                     state = await self.ha.get_raw_entity(target)
@@ -579,8 +646,7 @@ class AppContainer:
                         notif.delivery["speaker"] = "playing"
                         break
             except Exception as exc:
-                notif.delivery.setdefault("speaker", "failed")
-                logger.warning("Speaker notification failed: %s", type(exc).__name__)
+                logger.warning("Cannot verify playback: %s", type(exc).__name__)
 
         # Telegram is independent of Cast availability, errors and quiet hours.
         await asyncio.gather(telegram(), speaker())
@@ -694,6 +760,7 @@ def create_app(
                 "llm_configured": cfg.llm_configured,
                 "home_assistant_configured": cfg.ha_configured,
                 "telegram_configured": cfg.telegram_configured,
+                "telegram_connection": container.telegram.connection_history(),
                 "tts_enabled": cfg.tts_enabled,
                 "tts_voice": cfg.tts_voice,
                 "tts_rate": cfg.tts_rate,
@@ -935,6 +1002,10 @@ def create_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.get("/v1/voice/alarm.wav")
+    async def get_alarm_chime(range_header: str | None = Header(None, alias="Range")) -> Response:
+        return _build_mp3_response(alarm_chime(), range_header, media_type="audio/wav")
 
     @app.get("/v1/voice/clips/{clip_id}.mp3")
     async def get_voice_clip(

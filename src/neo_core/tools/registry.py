@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
 from neo_core.core.day_plan import day_plan
-from neo_core.core.incident_digest import summarize_events
+from neo_core.core.incident_digest import spoken_incidents, summarize_events
 from neo_core.core.projects import normalize_project_slug, project_history_session
 from neo_core.core.protocols import (
     ConfirmationRequiredError,
@@ -74,6 +74,7 @@ class ToolRegistry:
         self._tz = ZoneInfo(settings.timezone)
         self.routines = Routines(settings, store)
         self.recent_deliveries: Callable[[], list[dict]] = lambda: []
+        self.telegram_connection: Callable[[], dict] = lambda: {}
 
     def set_job_manager(self, jobs: BackgroundJobManager) -> None:
         """Bind the background job manager after NeoAgent initialization."""
@@ -1164,7 +1165,14 @@ class ToolRegistry:
             return {
                 "ok": True,
                 "recent": self.recent_deliveries(),
-                "note": "Accepted is not proof of playback or reading. Since startup only.",
+                "telegram_polling": self.telegram_connection(),
+                "note": (
+                    "Since startup only. Report individual channels. A persistent HA card "
+                    "is separate from speaker playback. 'playing' means playback started. "
+                    "'accepted' does not prove playback or reading. 'unknown' is inconclusive. "
+                    "'chime' is a local sound only. Correlate timestamps before inferring "
+                    "a connection problem. The poller does not diagnose a NIC."
+                ),
             }
 
         if name in {"manage_routine", "schedule_wake_up"} or (
@@ -1230,13 +1238,15 @@ class ToolRegistry:
         if name == "get_morning_digest":
             events = await self._store.get_queued_events(limit=200)
             agenda = await self._store.list_agenda_items(status="pending", limit=15)
+            digest = summarize_events(events)
             try:
                 weather: dict[str, Any] = await fetch_weather(self._settings)
             except Exception as exc:
                 weather = {"error": str(exc)}
             return {
                 "ok": True,
-                "night_events": summarize_events(events),
+                "night_events": digest,
+                "spoken_incidents": spoken_incidents(digest, self._settings.light_targets),
                 "pending_agenda": agenda,
                 "weather": weather,
             }

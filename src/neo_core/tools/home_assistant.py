@@ -8,6 +8,7 @@ from urllib.parse import quote
 import httpx
 
 from neo_core.config import Settings
+from neo_core.core.delivery import retry_connect
 
 COLOR_NAME_MAP: frozenset[str] = frozenset(
     {"blue", "red", "green", "white", "purple", "pink", "yellow", "orange"}
@@ -177,6 +178,7 @@ class HomeAssistantClient:
         color: str | None = None,
         color_temp_kelvin: int | None = None,
         transition_seconds: int = 0,
+        retry_delays: tuple[int, ...] = (),
     ) -> LightActionReport:
         """Execute a light command and verify every affected entity atomically."""
         entity_ids = self.resolve_entities(target)
@@ -210,7 +212,10 @@ class HomeAssistantClient:
         report = LightActionReport(ok=False, target=target, requested_state=requested_state)
 
         try:
-            resp = await self._client.post(f"/api/services/light/{service}", json=payload)
+            resp = await retry_connect(
+                lambda: self._client.post(f"/api/services/light/{service}", json=payload),
+                delays=retry_delays,
+            )
             resp.raise_for_status()
         except httpx.HTTPError as exc:
             report.errors.append(f"Home Assistant write failed: {exc}")
@@ -280,6 +285,7 @@ class HomeAssistantClient:
                 brightness_pct=brightness_pct,
                 color=color,
                 transition_seconds=transition_seconds,
+                retry_delays=(1, 3, 6),
             )
         media_triggered = False
         media_error: str | None = None

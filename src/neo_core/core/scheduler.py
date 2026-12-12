@@ -53,9 +53,37 @@ def _strip_followup_greeting(text: str) -> str:
     return stripped
 
 
+_WAKE_JOIN_SECONDS = 2.5
+
+
+def _reminder_text(row: dict, title: str, brief: bool, current: datetime) -> str:
+    subject = row["title"].strip().rstrip(".")
+    greeting = (
+        f"Buenos días, {title}. " if brief and current.hour < 12 else f"{title.capitalize()}, "
+    )
+    if subject.lower().startswith("salir "):
+        text = f"Es hora de salir {subject[6:]}."
+    else:
+        text = f"Tiene un recordatorio. {subject}."
+    if greeting.endswith(", "):
+        text = text[0].lower() + text[1:]
+    detail = (row.get("details") or "").strip()
+    return f"{greeting}{text} {detail}".rstrip()
+
+
+def _briefing_sent(notification: ProactiveNotification) -> bool:
+    delivery = notification.delivery
+    # A persistent HA card or a fallback chime does not convey the briefing.
+    if delivery.get("telegram") in {"accepted", "partial"}:
+        return True
+    return delivery.get("speaker") == "playing" and delivery.get("audio") != "chime"
+
+
 def _device_warnings(status: dict[str, str]) -> list[str]:
     warnings: list[str] = []
-    if status.get("lights") in {"failed", "unavailable"}:
+    if status.get("lights") == "partial":
+        warnings.append("Algunas luces han respondido. No he podido comprobar las demás.")
+    elif status.get("lights") in {"failed", "unavailable"}:
         warnings.append("No he podido verificar todas las luces.")
     if status.get("music") in {"failed", "unavailable"}:
         warnings.append("No he podido iniciar la música.")
@@ -304,7 +332,11 @@ class NeoScheduler:
                 media_source_id=music.get("source", "") if music.get("enabled") else "",
             )
             if enabled:
-                statuses["lights"] = "verified" if result["lights"]["ok"] else "failed"
+                report = result["lights"]
+                if report["ok"]:
+                    statuses["lights"] = "verified"
+                else:
+                    statuses["lights"] = "partial" if report.get("verified_count") else "failed"
             if music.get("enabled"):
                 statuses["music"] = "accepted" if result["media"]["triggered"] else "failed"
         except Exception as exc:
@@ -317,12 +349,16 @@ class NeoScheduler:
         actions = row.get("actions") or {}
         brief = actions.get("morning_briefing", not reminder)
 
+        event_ids: list[int] = []
+
         async def briefing_text() -> str:
             if not brief:
                 return ""
             try:
                 async with asyncio.timeout(25):
-                    return await self.build_morning_briefing(now=current, options=actions)
+                    return await self.build_morning_briefing(
+                        now=current, options=actions, pending_ids=event_ids
+                    )
             except Exception as exc:
                 logger.warning("Briefing unavailable: %s", type(exc).__name__)
                 return "No he podido preparar el resumen matinal."
@@ -349,56 +385,72 @@ class NeoScheduler:
                 telegram=actions.get("telegram", True),
             )
 
-        # Only coalesce a summary that is already available. A slow model, the weather
-        # service or the end of a light transition must never gate the initial alert.
+        # A departure reminder is time critical. Allow a short window to assemble
+        # a wake-up as one recording. Neither path waits for the light transition.
         async with asyncio.TaskGroup() as tasks:
             devices = tasks.create_task(self._devices(actions, current, reminder))
             summary = tasks.create_task(briefing_text())
-            await asyncio.wait({summary}, timeout=0.15)
+            await asyncio.wait({summary}, timeout=0.15 if reminder else _WAKE_JOIN_SECONDS)
             ready = summary.done()
             parts = []
             if reminder:
-                parts.append(
-                    f"{self._settings.user_title.capitalize()}, le recuerdo: {row['title']}"
-                )
-                if row.get("details"):
-                    parts.append(row["details"])
+                parts.append(_reminder_text(row, self._settings.user_title, brief, current))
             if ready and summary.result():
-                parts.append(summary.result())
+                text = summary.result()
+                parts.append(_strip_followup_greeting(text) if reminder else text)
             elif not reminder and brief:
                 parts.append(f"Buenos días, {self._settings.user_title}. Son las {current:%H:%M}.")
-            devices_checked = False
-            if devices.done() or not parts:
+            devices_checked = devices.done() or not parts
+            if devices_checked:
                 parts.extend(_device_warnings(await devices))
-                devices_checked = True
-            notif = notice("\n".join(parts) or row.get("label", "Alarma"))
+            notif = notice("\n".join(filter(None, parts)) or row.get("label", "Alarma"))
             if devices_checked:
                 notif.delivery.update(devices.result())
             else:
                 notif.delivery["devices"] = "pending"
-            if parts:
-                await self._emit(notif)
-                followup_lines: list[str] = []
-                if not ready and (text := await summary):
-                    if cleaned := _strip_followup_greeting(text):
-                        followup_lines.append(cleaned)
-                if not devices_checked:
-                    status = await devices
-                    devices_checked = True
-                    notif.delivery.pop("devices", None)
-                    notif.delivery.update(status)
-                    followup_lines.extend(_device_warnings(status))
-                if followup_lines:
-                    await self._emit(notice("\n".join(followup_lines), followup=True))
-            else:
+            if not parts:
                 self.recent_notifications.insert(0, notif)
                 del self.recent_notifications[50:]
-        notif.delivery.pop("devices", None)
-        notif.delivery.update(devices.result())
+                return notif
+
+            await self._emit(notif)
+            report = notif if ready else None
+            if not ready:
+                extra = _strip_followup_greeting(await summary)
+                if extra:
+                    if not devices_checked and devices.done():
+                        extra = "\n".join([extra, *_device_warnings(devices.result())])
+                        devices_checked = True
+                    report = notice(extra, followup=True)
+                    await self._emit(report)
+            if event_ids and report and _briefing_sent(report):
+                await self._store.mark_events_delivered(event_ids, current)
+            status = await devices
+            notif.delivery.pop("devices", None)
+            notif.delivery.update(status)
+            if not devices_checked and (warnings := _device_warnings(status)):
+                # A late light check must not interrupt the briefing on the same player.
+                await self._emit(
+                    ProactiveNotification(
+                        id=base_id + "_devices",
+                        kind=kind,
+                        title="NEO | Estado de la rutina",
+                        body=" ".join(warnings),
+                        created_at=current.isoformat(),
+                        speaker=False,
+                        telegram=notif.telegram,
+                        delivery=status.copy(),
+                    )
+                )
         return notif
 
     async def build_morning_briefing(
-        self, *, now: datetime | None = None, options: dict | None = None, preview: bool = False
+        self,
+        *,
+        now: datetime | None = None,
+        options: dict | None = None,
+        preview: bool = False,
+        pending_ids: list[int] | None = None,
     ) -> str:
         """Compile only opted-in data with a deterministic fallback."""
         current = (now or datetime.now(self._tz)).astimezone(self._tz)
@@ -409,7 +461,12 @@ class NeoScheduler:
             events = await self._store.get_queued_events(limit=200)
         pending = await self._store.list_agenda_items(status="pending", limit=50)
         data["pending_agenda"] = [
-            {k: r.get(k) for k in ("kind", "title", "due_at", "details")}
+            {
+                "kind": r.get("kind"),
+                "title": r["title"],
+                "details": r.get("details"),
+                "due_at": local_dt(r["due_at"], self._tz).isoformat() if r.get("due_at") else None,
+            }
             for r in pending
             if not r.get("actions", {}).get("paused")
             and (not r.get("due_at") or local_dt(r["due_at"], self._tz).date() == current.date())
@@ -432,7 +489,14 @@ class NeoScheduler:
                                 text=(
                                     "Compose a short spoken morning briefing in natural, calm "
                                     f"{self._settings.user_language} with JARVIS tone. "
-                                    "Use 55 words or fewer. Incidents are handled separately. "
+                                    f"Open exactly with 'Buenos días, {self._settings.user_title}. "
+                                    f"Son las {current:%H:%M}.' "
+                                    "Give one useful recommendation, then the next commitment. "
+                                    "Round temperatures to whole degrees in spoken Spanish. "
+                                    "Use 55 words or fewer. No headings, IDs, logs or markdown. "
+                                    "Incidents are handled separately. "
+                                    "If there is no internal appointment, say only that there "
+                                    "are no further entries in NEO. "
                                     "Use only supplied agenda, weather and calendar fields. "
                                     "Never infer traffic, travel margins or an external calendar "
                                     "from the internal agenda. "
@@ -446,15 +510,35 @@ class NeoScheduler:
                         tier=ModelTier.FAST,
                         max_tokens=180,
                     )
-                    text = resp.text.strip()
+                    candidate = resp.text.strip()
+                    if (
+                        candidate.startswith(
+                            f"Buenos días, {self._settings.user_title}. Son las {current:%H:%M}."
+                        )
+                        and len(candidate.split()) <= 75
+                    ):
+                        text = candidate
             except Exception:
                 pass
         result = text or _format_fallback_briefing(self._settings.user_title, data)
         if opts.get("include_night_events", True):
-            result += "\n" + spoken_incidents(summarize_events(events))
+            result += "\n" + spoken_incidents(
+                summarize_events(events), self._settings.light_targets
+            )
         if events and not preview:
-            await self._store.mark_events_delivered([int(e["id"]) for e in events], current)
+            ids = [int(e["id"]) for e in events]
+            if pending_ids is not None:
+                pending_ids.extend(ids)
+            else:
+                await self._store.mark_events_delivered(ids, current)
         return result
+
+
+def _degrees(value: float) -> str:
+    rounded = round(value)
+    if abs(rounded) == 1:
+        return "un grado" if rounded > 0 else "un grado bajo cero"
+    return f"{rounded} grados"
 
 
 def _format_fallback_briefing(user_title: str, data: dict[str, Any]) -> str:
@@ -463,25 +547,35 @@ def _format_fallback_briefing(user_title: str, data: dict[str, Any]) -> str:
 
     lines = [f"Buenos días, {user_title}. Son las {data['date'][11:16]}."]
     calendar = data.get("calendar", {})
-    for event in calendar.get("events", []):
-        lines.append(f"{event['start'][11:16]} · {event['title']}")
-    if calendar.get("unavailable"):
-        lines.append("Algún calendario no está disponible.")
-
-    if "current" in weather:
-        cur = weather["current"]
-        today = weather["today"]
-        lines.append(
-            f"\nClima en {weather['city']}: {cur['temperature_c']} °C ({cur['condition']}), "
-            f"mín {today['temp_min_c']} °C / máx {today['temp_max_c']} °C."
-        )
-        lines.extend(weather.get("advice", []))
+    temperature = weather.get("current", {}).get("temperature_c")
+    if isinstance(temperature, int | float):
+        city = weather.get("city")
+        where = f"En {city} estamos" if city else "Estamos"
+        condition = weather["current"].get("condition")
+        sky = {
+            "despejado": "El cielo está despejado.",
+            "cubierto": "El cielo está cubierto.",
+            "niebla": "Hay niebla.",
+            "lluvia": "Está lloviendo.",
+        }.get(condition, "")
+        lines.append(f"{where} a {_degrees(temperature)}.")
+        if sky:
+            lines.append(sky)
+        maximum = weather.get("today", {}).get("temp_max_c")
+        if isinstance(maximum, int | float):
+            lines.append(f"Hoy se espera una máxima de {_degrees(maximum)}.")
+        lines.extend(weather.get("advice", [])[:2])
     elif "weather" in data:
-        lines.append("No he podido consultar el tiempo.")
-
+        lines.append("De momento no tengo el parte del tiempo.")
+    if events := calendar.get("events"):
+        lines.append("En su calendario de hoy figura lo siguiente.")
+        lines.extend(f"{e['start'][11:16]} · {e['title']}" for e in events[:3])
+    if calendar.get("unavailable"):
+        lines.append("No he podido consultar todos sus calendarios.")
     if agenda:
-        lines.append("En su agenda figura lo siguiente.")
-        lines.extend(a["title"] for a in agenda[:8])
+        for item in agenda[:3]:
+            when = f" a las {item['due_at'][11:16]}" if item.get("due_at") else ""
+            lines.append(f"Tiene pendiente{when} {item['title'].strip().rstrip('.')}.")
     elif not calendar.get("events") and not calendar.get("unavailable"):
-        lines.append("\nAgenda despejada por ahora.")
-    return "\n".join(lines)
+        lines.append("No tiene más compromisos anotados en NEO para hoy.")
+    return " ".join(lines)

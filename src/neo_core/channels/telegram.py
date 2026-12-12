@@ -4,12 +4,15 @@ import asyncio
 import base64
 import contextlib
 import logging
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
 from neo_core.agent.loop import NeoAgent
 from neo_core.config import Settings
+from neo_core.core.delivery import retry_connect
 from neo_core.core.scheduler import ProactiveNotification
 from neo_core.llm.router import ImageAttachment
 
@@ -27,6 +30,23 @@ class TelegramChannel:
         self._client = httpx.AsyncClient(timeout=40.0)
         self._task: asyncio.Task[None] | None = None
         self._offset = 0
+        self._tz = ZoneInfo(settings.timezone)
+        self._lost_at: str | None = None
+        self._recovered_at: str | None = None
+
+    def connection_history(self) -> dict[str, str | None]:
+        """Last connection failure seen by the existing poller, not a NIC diagnosis."""
+        return {"lost_at": self._lost_at, "recovered_at": self._recovered_at}
+
+    def _record_connection(self, connected: bool) -> None:
+        if connected:
+            if self._lost_at and not self._recovered_at:
+                self._recovered_at = datetime.now(self._tz).isoformat(timespec="seconds")
+                logger.info("Telegram connection restored")
+        elif not self._lost_at or self._recovered_at:
+            self._lost_at = datetime.now(self._tz).isoformat(timespec="seconds")
+            self._recovered_at = None
+            logger.warning("Cannot connect to Telegram")
 
     def start(self) -> None:
         """Start background polling loop when bot token is configured."""
@@ -51,12 +71,16 @@ class TelegramChannel:
                     params={"offset": self._offset, "timeout": 25},
                 )
                 resp.raise_for_status()
+                self._record_connection(True)
                 updates = resp.json().get("result") or []
                 for upd in updates:
                     self._offset = max(self._offset, int(upd["update_id"]) + 1)
                     await self._handle_update(upd)
             except asyncio.CancelledError:
                 raise
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                self._record_connection(False)
+                await asyncio.sleep(5)
             except Exception as exc:
                 # HTTP exceptions contain the bot token in the URL.
                 logger.warning("Telegram polling error: %s", type(exc).__name__)
@@ -123,13 +147,22 @@ class TelegramChannel:
         except Exception:
             return None
 
-    async def send_text(self, chat_id: int, text: str) -> None:
+    async def send_text(self, chat_id: int, text: str, *, proactive: bool = False) -> None:
         """Send a message to Telegram, splitting safely above 4000 characters."""
         chunks = [text[i : i + 3900] for i in range(0, max(len(text), 1), 3900)]
-        for chunk in chunks:
-            response = await self._client.post(
+
+        async def send(chunk: str) -> httpx.Response:
+            return await self._client.post(
                 f"{self._base_url}/sendMessage",
                 json={"chat_id": chat_id, "text": chunk},
+                timeout=httpx.Timeout(10, connect=3) if proactive else self._client.timeout,
+            )
+
+        for chunk in chunks:
+            response = (
+                await retry_connect(lambda part=chunk: send(part))
+                if proactive
+                else await send(chunk)
             )
             response.raise_for_status()
             if not response.json().get("ok"):
@@ -140,12 +173,31 @@ class TelegramChannel:
         ids = self._settings.allowed_telegram_ids
         if not self._settings.telegram_configured or not ids:
             return "unavailable"
-        accepted = 0
-        message = f"[{notif.title}]\n\n{notif.body}"
-        for user_id in ids:
+        message = f"{notif.title}\n\n{notif.body}"
+
+        async def deliver(user_id: int) -> str:
             try:
-                await self.send_text(user_id, message)
-                accepted += 1
+                await self.send_text(user_id, message, proactive=True)
+                return "accepted"
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                return "unreachable"
+            except (
+                httpx.ReadError,
+                httpx.ReadTimeout,
+                httpx.WriteError,
+                httpx.WriteTimeout,
+                httpx.RemoteProtocolError,
+            ):
+                return "unknown"
             except Exception as exc:
                 logger.warning("Telegram notification failed: %s", type(exc).__name__)
-        return "accepted" if accepted == len(ids) else ("partial" if accepted else "failed")
+                return "failed"
+
+        results = await asyncio.gather(*(deliver(user_id) for user_id in ids))
+        if len(set(results)) == 1:
+            return results[0]
+        return (
+            "partial"
+            if "accepted" in results
+            else ("unknown" if "unknown" in results else "failed")
+        )

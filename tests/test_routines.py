@@ -86,7 +86,8 @@ async def scenario(store):
     assert fake_ha.trigger_wake_routine.await_args.kwargs["light_target"] == "all"
     capture.assert_awaited_once()
     notification = capture.await_args.args[0]
-    assert "Salir a la reunión" in notification.body and "Buenos días" in notification.body
+    assert "Es hora de salir a la reunión" in notification.body
+    assert notification.body.count("Buenos días") == 1
     assert notification.delivery["lights"] == "verified"
     assert await scheduler.check_due_reminders(now=WHEN + timedelta(days=2)) == 0
 

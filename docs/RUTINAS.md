@@ -35,6 +35,19 @@ NEO_ROUTINE_TRANSITION_SECONDS=5
 - **Luces.** La transición depende del dispositivo. La iluminación adaptativa se activa a petición. Usa luz neutra entre las 08:00 y las 19:00, cálida el resto del día y limita el brillo al 20 % entre las 22:00 y las 07:00.
 - **Canales.** Telegram envía los avisos a los usuarios autorizados. El altavoz respeta el horario de silencio salvo en el despertador con resumen. Cada canal se puede desactivar en el recordatorio. El campo `delivery` de `/v1/notifications` distingue entre envío aceptado, reproducción observada y fallos.
 
+## Despertador y entrega en Mark II
+
+Cuando dices «Neo, despiértame el domingo a las ocho y media», NEO confirma los valores guardados. Si te propone recuperar la iluminación y el resumen del último fin de semana, un «sí» los aplica solo a esa alarma. Para conservarlos, confirma la segunda pregunta o pide «guarda estos ajustes para los fines de semana». Los ajustes de los días laborables se guardan por separado y las instrucciones de cada alarma tienen prioridad.
+
+Las luces se comprueban en paralelo. El despertador espera hasta 2,5 segundos para integrar el saludo y el resumen en una sola locución. Un recordatorio de salida espera como máximo 150 milisegundos por el resumen. Si el resto llega después, el altavoz reserva tiempo para la frase anterior y consulta su estado en Home Assistant antes de sustituirla. Un fallo tardío de las luces se muestra por escrito, sin interrumpir la voz.
+
+Si el audio de una alarma o un recordatorio no está listo en cinco segundos, NEO intenta reproducir un tono local por el altavoz autorizado. Necesita que NEO, Home Assistant y el altavoz puedan comunicarse por la red de casa y que el reproductor admita WAV. La pérdida de la red local puede dejar sin servicio todos los canales. No se modifican interfaces ni se reinicia la red.
+
+- Telegram y el altavoz reintentan una conexión fallida con esperas de 1, 3, 6, 10, 20 y 30 segundos. Las luces de la rutina usan 1, 3 y 6 segundos. Un rechazo HTTP o la pérdida de respuesta tras un envío no provocan un segundo envío automático.
+- El panel muestra la hora local y el resultado por canal. En `delivery`, `accepted` indica aceptación, `playing` indica inicio de reproducción y `audio: chime` identifica el tono. Ninguno demuestra que alguien escuchara el aviso completo. La tarjeta persistente de Home Assistant tiene un resultado independiente.
+- Las incidencias nocturnas siguen pendientes si solo queda la tarjeta, suena el tono o fallan ambos canales. Salen de la cola cuando Telegram acepta el resumen para al menos un destinatario o se observa el inicio de la locución.
+- Puedes preguntar «Neo, ¿qué ocurrió con el aviso de las ocho y media?». La herramienta de entregas incluye la última pérdida y recuperación de conexión observada por el bot desde el arranque. Un fallo al contactar con Telegram por sí solo no identifica una avería de la tarjeta de red.
+
 ## Comportamiento y pruebas
 
 El contexto de edición reciente dura 30 minutos por sesión y proyecto. Las rutinas persisten en PostgreSQL. Tras un reinicio o al cambiar de canal, el asistente puede listarlas para identificar la correcta. La agenda sigue siendo compartida en la instalación doméstica.

@@ -129,9 +129,9 @@ def test_pc_browser_voice_and_server_without_telegram(tmp_path, monkeypatch):
         device.link(invitation)
         assert client.get("/v1/status").json()["integrations"]["owner_voice_paired"]
         assert client.post("/v1/approvals/device", json=envelopes[1]).status_code == 403
-        assert "NEO Voz" in send("Calcula dos y dos en el sandbox")
+        assert "Señor, ¿me autoriza" in send("Calcula dos y dos en el sandbox")
         for text in ("sí", "ya", "aprobado", "soy Nelson", "aprobada en telegram pero no veo nada"):
-            assert "NEO Voz" in send(text)
+            assert "Señor, ¿me autoriza" in send(text)
         assert c.router.complete.await_count == 1 and len(gate.pending) == 1
         assert status()["waiting"] and not status()["receipt"]
         (pending,) = device.exchange("poll")["pending"]

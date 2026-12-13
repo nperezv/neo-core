@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import secrets
@@ -18,6 +19,7 @@ from neo_core.core.projects import project_history_session
 from neo_core.core.routine_receipts import describe_time
 from neo_core.core.routines import PREFS_SCOPE, describe, local_dt, reference
 from neo_core.llm.router import ToolCall, ToolDefinition
+from neo_core.voice.mobile import MobileDevice
 from neo_core.voice.pair import OwnerDevice
 
 if TYPE_CHECKING:
@@ -159,6 +161,20 @@ class Proposal:
     kind: str
     challenge: str = ""
 
+    def digest(self) -> str:
+        target = [
+            self.origin.channel,
+            self.origin.session,
+            self.origin.device,
+            self.tool,
+            self.arguments,
+            self.snapshot,
+            self.label,
+            self.owner,
+            self.expires,
+        ]
+        return hashlib.sha256(json.dumps(target, sort_keys=True, default=str).encode()).hexdigest()
+
 
 @dataclass(frozen=True, slots=True)
 class Decision:
@@ -264,8 +280,13 @@ class Approvals:
         self.notify: Callable[[int, str, str], Awaitable[None]] | None = None
         self._commit = asyncio.Lock()
         self.device = OwnerDevice(cfg)
+        self.mobile = MobileDevice(cfg)
         self.receipts: dict[Origin, tuple[float, str, Decision]] = {}
         self.running: set[Origin] = set()
+
+    @property
+    def linked_identity(self) -> str | None:
+        return "|".join(filter(None, (self.device.identity, self.mobile.identity))) or None
 
     @property
     def owner(self) -> int | None:
@@ -279,7 +300,7 @@ class Approvals:
         for origin, (until, _, _) in list(self.receipts.items()):
             if self.clock() >= until:
                 self.receipts.pop(origin, None)
-        identity = self.device.identity if self.pending else None
+        identity = self.linked_identity if self.pending else None
         for key, p in list(self.pending.items()):
             changed = (p.owner if p.challenge else None) != identity
             if changed or self.clock() >= p.expires:
@@ -311,13 +332,14 @@ class Approvals:
 
     def voice_requests(self) -> list[dict]:
         self._expire()
-        identity = self.device.identity
+        identity = self.linked_identity
         if not identity:
             return []
         return [
             {
                 "ticket": p.key,
                 "challenge": p.challenge,
+                "digest": p.digest(),
                 "label": p.label,
                 "channel": p.origin.channel,
                 "project": p.snapshot.get("project_slug") or "general",
@@ -333,7 +355,7 @@ class Approvals:
         if (
             not p
             or not p.challenge
-            or p.owner != self.device.identity
+            or p.owner != self.linked_identity
             or not secrets.compare_digest(p.challenge, challenge)
         ):
             return Decision("La solicitud ya no está disponible en este equipo.")
@@ -438,9 +460,9 @@ class Approvals:
             return Decision("Hay demasiados cambios pendientes. Pídame uno cada vez.")
         prepared = []
         try:
-            pc = self.device.identity
+            linked = self.linked_identity
             if (
-                pc
+                linked
                 and origin.channel == "telegram"
                 and (not self.owner or origin.device != f"tg:{self.owner}")
             ):
@@ -449,15 +471,15 @@ class Approvals:
                 args = deepcopy(call.arguments)
                 args.pop("confirmed", None)
                 owner_only = protection(call.name, args) == "owner" or not origin.device
-                if owner_only and not pc and self.tools._protocols.current_spec.private_mode:
+                if owner_only and not linked and self.tools._protocols.current_spec.private_mode:
                     return Decision(
                         "El modo privado bloquea el envío de aprobaciones a Telegram. "
                         "No he ejecutado el cambio."
                     )
-                owner = pc or (self.owner if owner_only else None)
+                owner = linked or (self.owner if owner_only else None)
                 if (
                     owner_only
-                    and not pc
+                    and not linked
                     and (
                         not owner
                         or not self.notify
@@ -484,7 +506,7 @@ class Approvals:
                         "".join(
                             secrets.SystemRandom().sample("0123456789abcdefghijklmnopqrstuv", 4)
                         )
-                        if pc
+                        if linked
                         else "",
                     )
                 )
@@ -510,7 +532,7 @@ class Approvals:
                 except Exception:
                     self.pending.pop(p.key, None)
                     lines.append("No se pudo entregar la solicitud. Ese cambio sigue bloqueado.")
-        if pc:
+        if linked:
             return self._waiting(prepared[0])
         if any(p.owner and p.key in self.pending for p in prepared):
             lines.append("Revise en su Telegram privado la operación pendiente de aprobación.")
@@ -524,9 +546,14 @@ class Approvals:
     @staticmethod
     def _waiting(p: Proposal) -> Decision:
         if p.challenge:
-            return Decision(
-                "Señor, revise la operación en NEO Voz de su PC y lea la frase de autorización."
-            )
+            action = {
+                "sandbox_run": "ejecutar la prueba en el entorno aislado",
+                "workspace_delete": "eliminar el archivo indicado",
+                "manage_routine": "modificar su rutina",
+                "schedule_wake_up": "crear la alarma",
+                "create_agenda_item": "añadir el compromiso a su agenda",
+            }.get(p.tool, "realizar esta operación")
+            return Decision(f"Señor, ¿me autoriza a {action}?")
         return Decision("Esa operación requiere el botón de aprobación de su Telegram privado.")
 
     @staticmethod
@@ -611,11 +638,13 @@ class Approvals:
     async def telegram(self, actor: int, key: str, accept: bool) -> Decision:
         self._expire()
         p = self.pending.get(key)
-        if not p or not p.owner or actor != p.owner or actor != self.owner or self.device.identity:
+        if not p or not p.owner or actor != p.owner or actor != self.owner or self.linked_identity:
             return Decision("La solicitud ya no está disponible para esta cuenta.")
         return await self._settle(p, accept)
 
     async def _settle(self, p: Proposal, accept: bool) -> Decision:
+        if self.pending.get(p.key) is not p:
+            return Decision("La solicitud ya no está disponible.")
         if p.origin in self.running:
             return Decision("Espere a que finalice la operación anterior.")
         self.pending.pop(p.key)
@@ -643,9 +672,9 @@ class Approvals:
 
     async def _execute(self, p: Proposal) -> Decision:
         async with self._commit:
-            if p.owner and (self.device.identity or self.owner) != p.owner:
+            if p.owner and (self.linked_identity or self.owner) != p.owner:
                 return Decision("Ha cambiado el dispositivo de autorización. Solicítelo de nuevo.")
-            if not p.owner and self.device.identity:
+            if not p.owner and self.linked_identity:
                 return Decision("El equipo acaba de vincularse. Solicite el cambio de nuevo.")
             args = json.loads(p.arguments)
             try:
@@ -656,6 +685,8 @@ class Approvals:
                     )
             except Exception:
                 return Decision("No he podido revalidar el destino. No he aplicado el cambio.")
+            if (p.owner if p.challenge else None) != self.linked_identity:
+                return Decision("Ha cambiado el dispositivo de autorización. Solicítelo de nuevo.")
             if p.tool == "manage_routine":
                 if args["action"] in {
                     "merge",

@@ -34,5 +34,15 @@ desktop/private/
 desktop/models/
 desktop/packages/
 desktop/server.txt
+android/.gradle/
+android/build/
+android/private/
+android/local.properties
+android/src/main/assets/
+android/libs/
+*.apk
+*.jks
+*.p12
+*.keystore
 .DS_Store
 Thumbs.db

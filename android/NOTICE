@@ -1,0 +1,12 @@
+NEO Mark II • piloto Android de uso personal
+
+El APK incorpora Vosk Android y vosk-model-small-es-0.42 de Alpha Cephei,
+sherpa-onnx de k2-fsa, JNA y Kotlin stdlib (Apache 2.0, ver apache.txt).
+El archivo es.zip incluye el README del modelo español y sus créditos.
+El modelo de WeSpeaker wespeaker_en_voxceleb_resnet34_LM.onnx procede de
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models
+y está entrenado con VoxCeleb. Revisar por separado los términos del modelo
+y del conjunto de datos antes de distribuir un producto comercial.
+ONNX Runtime de Microsoft incluye su licencia MIT y los avisos de terceros
+en ort.txt y ort-third-party.txt. Las versiones y las fuentes de los binarios
+se enumeran en build.py. Este cliente no incorpora muestras de voz del usuario.

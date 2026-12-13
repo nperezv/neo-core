@@ -6,6 +6,8 @@
 
 ---
 
+**Mark II** · [Vincular Android y autorizar por voz o biometría](docs/VOZ_MOVIL.md)
+
 ## Por qué nace `neo-core` (Paso 0 -> Mark I)
 
 Este proyecto sustituye la arquitectura previa basada en n8n (`NEO-Command-Center-v2.5.1-Stability.json`) por un núcleo limpio en **Python**:

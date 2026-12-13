@@ -17,6 +17,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+from cryptography.exceptions import InvalidSignature, InvalidTag, UnsupportedAlgorithm
 from cryptography.fernet import InvalidToken
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
@@ -644,6 +645,23 @@ def create_app(
         except (ValueError, TypeError, KeyError, OSError, InvalidToken):
             raise HTTPException(403, "Vínculo o solicitud no válidos.") from None
 
+    @app.post("/v1/approvals/mobile")
+    async def mobile_approval(req: DeviceMessage, response: Response) -> dict:
+        gate = container.agent.approvals
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return {"envelope": await gate.mobile.exchange(req.envelope, gate)}
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            OSError,
+            InvalidSignature,
+            InvalidTag,
+            UnsupportedAlgorithm,
+        ):
+            raise HTTPException(403, "Vínculo o solicitud no válidos.") from None
+
     @app.get("/v1/approvals/status")
     async def approval_status(session_id: str, request: Request, response: Response) -> dict:
         response.headers["Cache-Control"] = "no-store"
@@ -675,6 +693,7 @@ def create_app(
                 "home_assistant_configured": cfg.ha_configured,
                 "telegram_configured": cfg.telegram_configured,
                 "owner_voice_paired": bool(container.agent.approvals.device.identity),
+                "owner_mobile_paired": bool(container.agent.approvals.mobile.identity),
                 "telegram_connection": container.telegram.connection_history(),
                 "tts_enabled": cfg.tts_enabled,
                 "tts_provider": cfg.tts_provider,

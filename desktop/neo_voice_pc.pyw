@@ -237,7 +237,7 @@ class Window:
                 done(value)
             self.next_poll = time.monotonic() + (4 if err else 1.8)
         now = time.monotonic()
-        if not self.busy and self.kind == "idle" and now >= self.next_poll:
+        if not self.busy and self.kind in {"idle", "decision"} and now >= self.next_poll:
             self.run(lambda: self.station.exchange("poll"), self.polled, poll=True)
         if self.pending and not self.busy:
             left = int(self.pending["until"] - now)
@@ -250,9 +250,16 @@ class Window:
                     text=f"{self.pending['channel']}   /   {self.pending['project']}   ·   {left} s"
                 )
                 self.go.config(state="normal" if left >= 13 else "disabled")
+                self.no.config(state="normal")
         self.root.after(120, self.tick)
 
     def polled(self, response):
+        if self.pending:
+            if any(row["ticket"] == self.pending["ticket"] for row in response["pending"]):
+                return
+            self.pending = None
+            self.display()
+            self.status.config(text="Solicitud cerrada. Consulte el resultado en NEO.")
         if not response["pending"]:
             return
         p = response["pending"][0]

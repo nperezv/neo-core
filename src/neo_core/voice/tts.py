@@ -9,9 +9,11 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Protocol
+from xml.sax.saxutils import escape
 
 import aiohttp
 import edge_tts
+import httpx
 
 from neo_core.config import Settings, normalize_tts_pitch, normalize_tts_rate
 
@@ -228,6 +230,66 @@ class EdgeTTSEngine:
         if self._connector is not None and not self._connector.closed:
             await self._connector.close()
             self._connector = None
+
+
+class AzureSpeechEngine:
+    """Regional Azure Speech REST endpoint. Never forward a key through redirects."""
+
+    def __init__(self, cfg: Settings, *, transport: httpx.AsyncBaseTransport | None = None):
+        region = cfg.azure_speech_region.strip().lower()
+        if not re.fullmatch(r"[a-z][a-z0-9]{1,39}", region) or not cfg.azure_speech_key.strip():
+            raise ValueError("Azure Speech requiere una región válida y una clave.")
+        self.cfg = cfg
+        self.client = httpx.AsyncClient(
+            base_url=f"https://{region}.tts.speech.microsoft.com",
+            headers={
+                "Ocp-Apim-Subscription-Key": cfg.azure_speech_key.strip(),
+                "Content-Type": "application/ssml+xml",
+                "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3",
+                "User-Agent": "NEO-Mark-II",
+            },
+            timeout=httpx.Timeout(25, connect=5),
+            transport=transport,
+            follow_redirects=False,
+        )
+
+    async def stream_mp3_with_options(
+        self, text: str, *, voice: str = "", rate: str = "", pitch: str = ""
+    ) -> AsyncIterator[bytes]:
+        spoken = clean_text_for_speech(text)
+        if not spoken:
+            return
+        name = voice.strip() or self.cfg.tts_voice
+        match = re.fullmatch(r"([a-z]{2,3}-[A-Z]{2})-[a-zA-Z0-9-]+", name)
+        if not match:
+            raise ValueError("Voz de Azure no válida.")
+        speed = normalize_tts_rate(rate or self.cfg.tts_rate)
+        tone = normalize_tts_pitch(pitch or self.cfg.tts_pitch)
+        ssml = (
+            '<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+            f'xml:lang="{match[1]}"><voice name="{name}">'
+            f'<prosody rate="{speed}" pitch="{tone}">{escape(spoken)}</prosody>'
+            "</voice></speak>"
+        )
+        async with self.client.stream("POST", "/cognitiveservices/v1", content=ssml.encode()) as r:
+            r.raise_for_status()
+            if not r.headers.get("content-type", "").lower().startswith("audio/"):
+                raise ValueError("Azure no devolvió audio.")
+            async for chunk in r.aiter_bytes():
+                if chunk:
+                    yield chunk
+
+    async def synthesize_mp3(self, text: str) -> bytes:
+        return b"".join([part async for part in self.stream_mp3_with_options(text)])
+
+    async def close(self) -> None:
+        await self.client.aclose()
+
+
+def build_synthesizer(cfg: Settings) -> Synthesizer:
+    if cfg.tts_provider == "azure":
+        return AzureSpeechEngine(cfg)
+    return EdgeTTSEngine(cfg.tts_voice, cfg.tts_rate, cfg.tts_pitch)
 
 
 class AudioClipStore:
@@ -530,9 +592,7 @@ class VoiceBroadcaster:
         """Expose underlying clip store for composite streaming."""
         return self._clips
 
-    async def cast_clip_id(
-        self, clip_id: str, *, media_player: str = ""
-    ) -> dict[str, object]:
+    async def cast_clip_id(self, clip_id: str, *, media_player: str = "") -> dict[str, object]:
         """Immediately cast a live or cached clip ID to the configured HA speaker."""
         target = (media_player or self._settings.ha_media_player).strip()
         if self._ha is None or not target:
@@ -565,9 +625,7 @@ class TurnAudioStream:
         if not self.started:
             self.started = True
             self._pump_task = asyncio.create_task(self._pump(), name=f"pump-{self.turn_id[:10]}")
-            self._broadcaster.clips.register_stream(
-                self.turn_id, self.stream_buf, self._pump_task
-            )
+            self._broadcaster.clips.register_stream(self.turn_id, self.stream_buf, self._pump_task)
         self.count += 1
         self._queue.put_nowait((clip_id, task))
         return f"/v1/voice/clips/{self.turn_id}.mp3"

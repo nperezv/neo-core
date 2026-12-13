@@ -158,9 +158,20 @@ class Settings(BaseSettings):
     # Telegram
     telegram_bot_token: str = ""
     telegram_allowed_user_ids: str = ""
+    approval_telegram_user_id: int | None = None
+    approval_ttl_seconds: int = Field(default=120, ge=30, le=600)
 
     # Voice, TTS & Home Assistant Satellite Readiness
     tts_enabled: bool = True
+    tts_provider: Literal["edge", "azure"] = "edge"
+    azure_speech_region: str = ""
+    azure_speech_key: str = Field(default="", repr=False)
+    tts_prewarm: bool = False
+    family_device_token: str = Field(default="", repr=False)
+    family_stt_model: str = ""
+    family_speaker_model: str = ""
+    family_profiles: str = ""
+    family_light_targets: list[str] = Field(default_factory=list)
     tts_voice: str = "es-ES-AlvaroNeural"
     tts_rate: str = "+0%"
     tts_pitch: str = "+0Hz"

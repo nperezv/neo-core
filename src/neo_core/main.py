@@ -1,9 +1,11 @@
 """FastAPI entrypoint for NEO Core (Mark I + Voice & HA Satellite readiness)."""
 
 import asyncio
+import hmac
 import json
 import logging
 import re
+import secrets
 import time as time_mod
 import uuid
 from collections.abc import Awaitable, Callable
@@ -15,7 +17,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -36,14 +38,20 @@ from neo_core.tools.registry import ToolRegistry
 from neo_core.tools.watchdog import InfraWatchdog, ProbeIssue
 from neo_core.tools.workspace import WorkspaceWorkshop
 from neo_core.voice.chime import alarm_chime
-from neo_core.voice.dialogue import ACK_DELAY_SECONDS, _should_emit_early_tool_ack
+from neo_core.voice.dialogue import (
+    ACK_DELAY_SECONDS,
+    SPOKEN_BLOCK_CHARS,
+    VoiceTurn,
+    _should_emit_early_tool_ack,
+)
 from neo_core.voice.dialogue import _voice_ack_phrase as _voice_ack_phrase
+from neo_core.voice.family import FamilyVoice
 from neo_core.voice.tts import (
     AudioClipStore,
-    EdgeTTSEngine,
     Synthesizer,
     TurnAudioStream,
     VoiceBroadcaster,
+    build_synthesizer,
     clean_text_for_speech,
     split_ready_sentences,
 )
@@ -219,11 +227,7 @@ class AppContainer:
         self._explicit_store = store
         self.store: NeoStore = store or InMemoryStore(timezone=settings.timezone)
         self.storage_backend = "memory" if store is None else type(store).__name__
-        self.tts: Synthesizer = synthesizer or EdgeTTSEngine(
-            voice=settings.tts_voice,
-            rate=settings.tts_rate,
-            pitch=settings.tts_pitch,
-        )
+        self.tts: Synthesizer = synthesizer or build_synthesizer(settings)
         self.clips = AudioClipStore()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._cast_lock = asyncio.Lock()
@@ -304,9 +308,7 @@ class AppContainer:
             return None, "TTS is disabled."
         return target, None
 
-    def dispatch_clip_cast(
-        self, clip_id: str, *, delay_seconds: float = 0.0
-    ) -> dict[str, object]:
+    def dispatch_clip_cast(self, clip_id: str, *, delay_seconds: float = 0.0) -> dict[str, object]:
         """Queue non-blocking Cast playback for an already-started clip/stream ID."""
         target, err = self._check_speaker_ready()
         if err is not None or target is None:
@@ -364,9 +366,7 @@ class AppContainer:
         self.broadcaster = VoiceBroadcaster(self.settings, self.tts, self.clips, self.ha)
         self.workshop = WorkspaceWorkshop(self.settings)
         self.awx = AWXClient(self.settings)
-        self.pve_lab = ProxmoxLabOrchestrator(
-            self.settings, self.protocols, workshop=self.workshop
-        )
+        self.pve_lab = ProxmoxLabOrchestrator(self.settings, self.protocols, workshop=self.workshop)
         self.watchdog = InfraWatchdog(
             self.settings,
             self.store,
@@ -390,6 +390,7 @@ class AppContainer:
             self.settings, self.store, self.router, self.protocols, self.tools, self.ha
         )
         self.telegram = TelegramChannel(self.settings, self.agent)
+        self.agent.approvals.notify = self.telegram.send_approval
         self.scheduler = NeoScheduler(
             self.settings,
             self.store,
@@ -517,6 +518,19 @@ class AppContainer:
         if enable_background:
             self.scheduler.start()
             self.telegram.start()
+            if self.settings.tts_enabled and self.settings.tts_prewarm:
+                task = asyncio.create_task(self._prewarm_voice(), name="voice-warmup")
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+
+    async def _prewarm_voice(self) -> None:
+        """Only fixed phrases. Never dispatch audio or charge a provider by default."""
+        for tool in ("get_weather", "get_morning_digest", "get_lights_status", "web_search"):
+            try:
+                await self.broadcaster.synthesize_cached(_voice_ack_phrase(tool))
+            except Exception as exc:
+                logger.warning("Voice warmup stopped (%s)", type(exc).__name__)
+                break
 
     async def close(self) -> None:
         """Release async resources cleanly on shutdown."""
@@ -563,6 +577,41 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.container = container
+    family = FamilyVoice(cfg)
+    app.state.family_voice = family
+
+    @app.websocket("/v1/voice/family")
+    async def family_voice(socket: WebSocket) -> None:
+        await family.listen(socket, container.ha)
+
+    cookie_key = secrets.token_bytes(32)
+
+    def _conversation_device(request: Request, session_id: str) -> str:
+        # A shared HUD session name cannot be used as evidence of browser continuity.
+        if session_id.startswith(("tg_", "bg_", "ha_assist")):
+            raise HTTPException(status_code=400, detail="Reserved channel session")
+        raw = request.cookies.get("neo_conversation", "")
+        handle, _, signature = raw.partition(".")
+
+        def sign(value: str) -> str:
+            return hmac.new(cookie_key, value.encode(), "sha256").hexdigest()
+
+        if not (
+            re.fullmatch(r"[a-f0-9]{48}", handle)
+            and re.fullmatch(r"[a-f0-9]{64}", signature)
+            and hmac.compare_digest(signature, sign(handle))
+        ):
+            handle = secrets.token_hex(24)
+        return handle + "." + sign(handle)
+
+    def _set_device(response: Response, request: Request, device: str) -> None:
+        response.set_cookie(
+            "neo_conversation",
+            device,
+            httponly=True,
+            samesite="strict",
+            secure=request.url.scheme == "https",
+        )
 
     def _verify_assist_auth(authorization: str | None) -> None:
         expected = cfg.assist_api_token.strip()
@@ -606,6 +655,7 @@ def create_app(
                 "telegram_configured": cfg.telegram_configured,
                 "telegram_connection": container.telegram.connection_history(),
                 "tts_enabled": cfg.tts_enabled,
+                "tts_provider": cfg.tts_provider,
                 "tts_voice": cfg.tts_voice,
                 "tts_rate": cfg.tts_rate,
                 "tts_pitch": cfg.tts_pitch,
@@ -627,8 +677,10 @@ def create_app(
         }
 
     @app.post("/v1/chat")
-    async def chat(req: ChatRequest) -> dict[str, object]:
+    async def chat(req: ChatRequest, request: Request, response: Response) -> dict[str, object]:
         voice = container.agent.voice_turn(req.message, req.speak_mode)
+        device = _conversation_device(request, req.session_id)
+        _set_device(response, request, device)
         try:
             imgs = [
                 ImageAttachment(media_type=i.media_type, base64_data=i.base64_data)
@@ -641,6 +693,7 @@ def create_app(
                 images=imgs,
                 requested_tier=req.tier,
                 voice=voice,
+                device=device,
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -649,11 +702,13 @@ def create_app(
         speaker_cast: dict[str, object] | None = None
         if voice.browser and not voice.announced:
             try:
-                audio_url = await container.broadcaster.render_clip_url(reply.text, wait=False)
+                audio_url = await container.broadcaster.render_clip_url(
+                    voice.spoken(reply.text), wait=False
+                )
             except Exception as exc:
                 logger.warning("Browser TTS scheduling failed: %s", exc)
         if voice.speaker and not voice.announced:
-            speaker_cast = container.dispatch_house_speaker(reply.text)
+            speaker_cast = container.dispatch_house_speaker(voice.spoken(reply.text))
 
         return {
             "reply": reply.text,
@@ -669,11 +724,11 @@ def create_app(
         }
 
     @app.post("/v1/chat/stream")
-    async def chat_stream(req: ChatRequest) -> StreamingResponse:
+    async def chat_stream(req: ChatRequest, request: Request) -> StreamingResponse:
         """Stream LLM tokens via SSE while starting TTS on each completed sentence."""
+        device = _conversation_device(request, req.session_id)
         imgs = [
-            ImageAttachment(media_type=i.media_type, base64_data=i.base64_data)
-            for i in req.images
+            ImageAttachment(media_type=i.media_type, base64_data=i.base64_data) for i in req.images
         ]
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
@@ -750,7 +805,7 @@ def create_app(
                     sentence_buf += voice.unspoken(delta)
                     # A complete short reply lets the synthesizer shape the whole utterance.
                     # During incremental generation, never separate a vocative at a comma.
-                    if voice.finalized and len(sentence_buf) <= 480:
+                    if voice.finalized and len(sentence_buf) <= SPOKEN_BLOCK_CHARS:
                         await _push_voice_segment(sentence_buf)
                         sentence_buf = ""
                         return
@@ -774,6 +829,7 @@ def create_app(
                     on_text_delta=_on_delta,
                     on_tool_start=_on_tool,
                     voice=voice,
+                    device=device,
                 )
                 turn_done = True
                 if ack_task is not None and not ack_task.done():
@@ -829,11 +885,13 @@ def create_app(
                 if not worker.done():
                     worker.cancel()
 
-        return StreamingResponse(
+        stream = StreamingResponse(
             _sse_events(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+        _set_device(stream, request, device)
+        return stream
 
     @app.get("/v1/voice/alarm.wav")
     async def get_alarm_chime(range_header: str | None = Header(None, alias="Range")) -> Response:
@@ -901,13 +959,15 @@ def create_app(
 
         reply = await container.agent.chat(
             user_text,
-            session_id=req.user or "ha_assist",
+            session_id=f"ha_assist:{req.user}" if req.user else "ha_assist",
             channel="ha_assist",
+            device="assist" if cfg.assist_api_token.strip() else "",
         )
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time_mod.time())
 
         if req.stream:
+
             async def event_stream():
                 chunk_payload = {
                     "id": completion_id,
@@ -917,7 +977,7 @@ def create_app(
                     "choices": [
                         {
                             "index": 0,
-                            "delta": {"role": "assistant", "content": reply.text},
+                            "delta": {"role": "assistant", "content": VoiceTurn.spoken(reply.text)},
                             "finish_reason": "stop",
                         }
                     ],
@@ -935,7 +995,7 @@ def create_app(
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": reply.text},
+                    "message": {"role": "assistant", "content": VoiceTurn.spoken(reply.text)},
                     "finish_reason": "stop",
                 }
             ],
@@ -958,9 +1018,9 @@ def create_app(
         name: str,
         body: ProtocolActivateRequest | None = None,
     ) -> dict[str, object]:
-        confirmed = body.confirmed if body else False
         try:
-            spec = container.protocols.activate(name, confirmed=confirmed)
+            # A request body is not an authenticated approval. Use the chat proposal path.
+            spec = container.protocols.activate(name, confirmed=False)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ConfirmationRequiredError as exc:
@@ -1095,9 +1155,7 @@ def create_app(
 
     @app.get("/v1/notifications")
     async def get_notifications() -> dict[str, object]:
-        return {
-            "notifications": [asdict(n) for n in container.scheduler.recent_notifications]
-        }
+        return {"notifications": [asdict(n) for n in container.scheduler.recent_notifications]}
 
     @app.get("/v1/jobs")
     async def list_jobs(status: str = "all", limit: int = 20) -> dict[str, object]:

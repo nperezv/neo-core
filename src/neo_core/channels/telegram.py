@@ -68,7 +68,11 @@ class TelegramChannel:
             try:
                 resp = await self._client.get(
                     f"{self._base_url}/getUpdates",
-                    params={"offset": self._offset, "timeout": 25},
+                    params={
+                        "offset": self._offset,
+                        "timeout": 25,
+                        "allowed_updates": '["message","callback_query"]',
+                    },
                 )
                 resp.raise_for_status()
                 self._record_connection(True)
@@ -87,6 +91,9 @@ class TelegramChannel:
                 await asyncio.sleep(5)
 
     async def _handle_update(self, upd: dict[str, Any]) -> None:
+        if callback := upd.get("callback_query"):
+            await self._handle_approval(callback)
+            return
         msg = upd.get("message")
         if not msg:
             return
@@ -126,17 +133,74 @@ class TelegramChannel:
                 session_id=f"tg_{user_id}",
                 channel="telegram",
                 images=images,
+                device=f"tg:{user_id}"
+                if chat_id == user_id and chat.get("type") == "private"
+                else "",
             )
             await self.send_text(int(chat_id), reply.text)
         except Exception as exc:
             logger.warning("Telegram request failed: %s", type(exc).__name__)
             await self.send_text(int(chat_id), "No he podido completar la petición.")
 
+    async def send_approval(self, owner: int, key: str, text: str) -> None:
+        if owner != self._agent.approvals.owner:
+            raise ValueError("No approval owner")
+        buttons = [
+            {"text": "Aprobar una vez", "callback_data": f"neo:yes:{key}"},
+            {"text": "Rechazar", "callback_data": f"neo:no:{key}"},
+        ]
+        result = await self._client.post(
+            f"{self._base_url}/sendMessage",
+            json={
+                "chat_id": owner,
+                "text": text,
+                "protect_content": True,
+                "link_preview_options": {"is_disabled": True},
+                "reply_markup": {"inline_keyboard": [buttons]},
+            },
+            timeout=httpx.Timeout(8, connect=3),
+        )
+        result.raise_for_status()
+        if not result.json().get("ok"):
+            raise RuntimeError("Approval notification failed")
+
+    async def _handle_approval(self, callback: dict) -> None:
+        actor = (callback.get("from") or {}).get("id")
+        message = callback.get("message") or {}
+        chat = message.get("chat") or {}
+        parts = str(callback.get("data") or "").split(":")
+        if (
+            not actor
+            or actor != self._agent.approvals.owner
+            or chat.get("id") != actor
+            or chat.get("type") != "private"
+            or len(parts) != 3
+            or parts[0] != "neo"
+            or parts[1] not in {"yes", "no"}
+        ):
+            return
+        with contextlib.suppress(httpx.HTTPError):
+            await self._client.post(
+                f"{self._base_url}/answerCallbackQuery",
+                json={"callback_query_id": callback["id"]},
+                timeout=3,
+            )
+        decision = await self._agent.approvals.telegram(actor, parts[2], parts[1] == "yes")
+        with contextlib.suppress(httpx.HTTPError):
+            await self._client.post(
+                f"{self._base_url}/editMessageReplyMarkup",
+                json={
+                    "chat_id": actor,
+                    "message_id": message.get("message_id"),
+                    "reply_markup": {"inline_keyboard": []},
+                },
+                timeout=3,
+            )
+        await self.send_text(actor, decision.message)
+
     async def _download_photo(self, file_id: str) -> ImageAttachment | None:
         try:
-            meta = await self._client.get(
-                f"{self._base_url}/getFile", params={"file_id": file_id}
-            )
+            meta = await self._client.get(f"{self._base_url}/getFile", params={"file_id": file_id})
             meta.raise_for_status()
             file_path = meta.json()["result"]["file_path"]
             raw = await self._client.get(f"{self._file_url}/{file_path}")

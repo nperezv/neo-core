@@ -14,6 +14,7 @@ from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.approvals import Approvals, Origin, model_tools, protection
 from neo_core.core.conversation import Conversation, Intent
 from neo_core.core.incident_digest import spoken_incidents, summarize_events
 from neo_core.core.local_schedule import ScheduleContext
@@ -36,7 +37,7 @@ from neo_core.prompts.jarvis_persona import (
 )
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.registry import ToolRegistry, TurnReadings
-from neo_core.voice.dialogue import VoiceTurn
+from neo_core.voice.dialogue import SPOKEN_BLOCK_CHARS, VoiceTurn
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +141,7 @@ class NeoAgent:
         self._router = router
         self._protocols = protocols
         self._tools = tools
+        self.approvals = Approvals(settings, tools)
         self._ha = ha
         self._tz = ZoneInfo(settings.timezone)
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -263,10 +265,38 @@ class NeoAgent:
         on_tool_start: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
         exclude_tools: set[str] | None = None,
         voice: VoiceTurn | None = None,
+        device: str = "",
     ) -> AgentReply:
         """Process a user turn with isolated per-project context, streaming, and tools."""
         async with self._locks.setdefault(session_id, asyncio.Lock()):
+            origin = Origin(channel, session_id, device)
+            voice = voice or self.voice_turn(
+                user_text, "assist" if channel == "ha_assist" else "none"
+            )
+            decision = await self.approvals.reply(origin, user_text if not images else "")
+            if decision:
+                # This path deliberately does not call the model or offer it another tool turn.
+                voice.finalized = True
+                project = (await self._store.project_session(session_id)).get("project")
+                key = project_history_session(project) if project else session_id
+                await self._store.append_message(key, "user", user_text, channel=channel)
+                await self._store.append_message(
+                    key, "assistant", decision.message, channel=channel
+                )
+                if on_text_delta:
+                    await on_text_delta(decision.message)
+                return AgentReply(
+                    text=decision.message,
+                    model_used="NEO",
+                    provider="approval",
+                    tier="autorización",
+                    tools_used=[decision.executed] if decision.executed else [],
+                    usage=TokenUsage(),
+                    project_slug=(project or {}).get("slug"),
+                    project_name=(project or {}).get("name"),
+                )
             return await self._run_turn(
+                origin=origin,
                 user_text=user_text,
                 session_id=session_id,
                 channel=channel,
@@ -275,8 +305,7 @@ class NeoAgent:
                 on_text_delta=on_text_delta,
                 on_tool_start=on_tool_start,
                 exclude_tools=exclude_tools,
-                voice=voice
-                or self.voice_turn(user_text, "assist" if channel == "ha_assist" else "none"),
+                voice=voice,
             )
 
     async def _run_turn(
@@ -291,6 +320,7 @@ class NeoAgent:
         on_tool_start: Callable[[str, dict[str, Any]], Awaitable[None]] | None,
         exclude_tools: set[str] | None,
         voice: VoiceTurn,
+        origin: Origin,
     ) -> AgentReply:
         img_list = images or []
         tier, private_mode = self.select_tier(
@@ -339,7 +369,7 @@ class NeoAgent:
         if self._tools.routines.has_offer(session_id, start_project):
             live_ctx.extra_notes.append(
                 "Pending one-time lighting and briefing suggestion. On acceptance use "
-                "manage_routine apply_suggestion confirmed=true. Do not save it yet."
+                "propose manage_routine apply_suggestion. Do not save it yet."
             )
         schedule = None
         routine_turn = bool(_ROUTINE_TURN_RE.search(user_text))
@@ -379,7 +409,10 @@ class NeoAgent:
         excluded = set(exclude_tools or ())
         if not voice.allow_announcement:
             excluded.add("speak_on_speaker")
-        tool_defs = [tool for tool in self._tools.definitions() if tool.name not in excluded]
+        tool_defs = model_tools(
+            [tool for tool in self._tools.definitions() if tool.name not in excluded]
+        )
+        allowed = {t.name for t in tool_defs}
         tools_used: list[str] = []
         total_in = 0
         total_out = 0
@@ -389,6 +422,7 @@ class NeoAgent:
         provider = ""
         final_text = ""
         verified = RoutineReply(self._settings)
+        proposal = None
         # Do not let speculative numbers reach the speech synthesizer before tool results.
         hold_speech = bool(
             routine_turn
@@ -399,18 +433,17 @@ class NeoAgent:
             or voice.intent.night_review
             or voice.intent.speaker_request
             or voice.intent.briefing
+            or voice.intent.asks_advice
         )
         action_failed = False
         schedule_changed = False
-        streamed_text = False
+        # A provider may produce a preamble before revealing a protected tool call.
+        # Never vocalize an unverified "done" before the response type is known.
+        draft: list[str] = []
 
         async def _forward_delta(delta: str) -> None:
-            nonlocal streamed_text
-            if hold_speech or on_text_delta is None:
-                return
-            if delta:
-                streamed_text = True
-            await on_text_delta(delta)
+            if delta and not hold_speech:
+                draft.append(delta)
 
         for _ in range(self._settings.max_tool_iterations):
             if on_text_delta is not None:
@@ -443,12 +476,24 @@ class NeoAgent:
                 final_text = resp.text
                 break
 
+            draft.clear()
+            protected = [
+                call
+                for call in resp.tool_calls
+                if call.name in allowed and protection(call.name, call.arguments) != "direct"
+            ]
+            if protected:
+                proposal = await self.approvals.propose(origin, protected)
+                final_text = proposal.message
+                hold_speech = True
+                break
+
             messages.append(
                 ChatMessage(role="assistant", text=resp.text, tool_calls=resp.tool_calls)
             )
             results: list[ToolResult] = []
             for tc in resp.tool_calls:
-                if tc.name in excluded or (tc.name == "speak_on_speaker" and voice.attempted):
+                if tc.name not in allowed or (tc.name == "speak_on_speaker" and voice.attempted):
                     output = json.dumps(
                         {
                             "ok": False,
@@ -482,7 +527,7 @@ class NeoAgent:
                         voice.attempted = True
                     output, is_err = await self._tools.execute(
                         tc.name,
-                        tc.arguments,
+                        {k: v for k, v in tc.arguments.items() if k != "confirmed"},
                         session_id=session_id,
                         model_used=model_used,
                         readings=readings,
@@ -513,8 +558,9 @@ class NeoAgent:
             )
 
         end_project = (await self._store.project_session(session_id)).get("project")
-        final_text = verified.render(final_text, tools_used)
-        if voice.intent.night_review and not tools_used and not action_failed:
+        if not proposal:
+            final_text = verified.render(final_text, tools_used)
+        if not proposal and voice.intent.night_review and not tools_used and not action_failed:
             final_text = conversation.verify_night_review(
                 final_text, live_ctx.night_summary, live_ctx.unavailable_lights
             )
@@ -522,7 +568,7 @@ class NeoAgent:
             schedule
             and not verified.saved
             and not voice.attempted
-            and not streamed_text
+            and not proposal
             and not action_failed
             and not schedule_changed
         ):
@@ -533,14 +579,24 @@ class NeoAgent:
             switched=bool(
                 start_project and end_project and start_project["slug"] != end_project["slug"]
             ),
-            allow_cue=not (action_failed or verified.saved or voice.attempted)
+            allow_cue=not (action_failed or verified.saved or voice.attempted or proposal)
             and self._protocols.active_protocol == "standard",
         )
-        final_text = voice.reconcile(final_text)
+        final_text = voice.reconcile(final_text, personal=not proposal and not verified.saved)
+        if (
+            on_text_delta
+            and not hold_speech
+            and draft
+            and "".join(draft) == final_text
+            and len(final_text) > SPOKEN_BLOCK_CHARS
+            and voice.spoken(final_text) == final_text
+        ):
+            for part in draft:
+                await on_text_delta(part)
+        elif on_text_delta and final_text:
+            voice.finalized = True
+            await on_text_delta(final_text)
         voice.finalized = True
-        if on_text_delta and hold_speech and final_text:
-            prefix = "\n" if streamed_text and not final_text.startswith("\n") else ""
-            await on_text_delta(prefix + final_text)
 
         if end_project:
             write_history_key = project_history_session(end_project)

@@ -169,6 +169,15 @@ class ScheduleContext:
 
     def verify_alarm_day(self, text: str) -> str:
         """Correct only explicit, unambiguous references to an existing alarm, never a request."""
+        # A schedule can establish a time, never an acoustic delivery.
+        if "alarma" in text.casefold():
+            text = re.sub(
+                r"\b((?:la|su) (?:alarma (?:de |del )?|del? )[^.!?\n]{0,60}?"
+                r"\b\d{1,2}:\d\d) (?:ya )?sonó\b(?!\?)",
+                r"\1 estaba prevista",
+                text,
+                flags=re.I,
+            )
         if not self.alarms_known or not self.alarms or "alarma" not in text.casefold():
             return text
 

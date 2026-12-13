@@ -291,7 +291,13 @@ class Routines:
         }
 
     async def dispatch(
-        self, name: str, args: Routine, session: str, project: dict | None = None
+        self,
+        name: str,
+        args: Routine,
+        session: str,
+        project: dict | None = None,
+        *,
+        expected: dict | None = None,
     ) -> Routine:
         key = (session, (project or {}).get("slug", ""))
         action = {"schedule_wake_up": "alarm", "create_agenda_item": "reminder"}.get(
@@ -345,6 +351,10 @@ class Routines:
             nonlocal reused, suggested, period
             overrides = args
             by_ref = {reference(r): r for r in rows}
+            if expected is not None and any(
+                by_ref.get(key) != original for key, original in expected.items()
+            ):
+                raise ValueError("La rutina ha cambiado desde la propuesta.")
             others = []
             if action == "reminder":
                 due = local_dt(args["due_at_iso"], self.tz)

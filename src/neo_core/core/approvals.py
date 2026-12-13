@@ -1,0 +1,590 @@
+"""Server-owned proposals. The assistant never sees or supplies an approval capability."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import secrets
+from collections.abc import Awaitable, Callable
+from copy import deepcopy
+from dataclasses import dataclass
+from time import monotonic
+from typing import TYPE_CHECKING
+
+from neo_core.config import Settings
+from neo_core.core.conversation import words
+from neo_core.core.routine_receipts import describe_time
+from neo_core.core.routines import PREFS_SCOPE, describe, local_dt, reference
+from neo_core.llm.router import ToolCall, ToolDefinition
+
+if TYPE_CHECKING:
+    from neo_core.tools.registry import ToolRegistry
+
+# A new name defaults to owner approval until classified.
+_DIRECT = {
+    "get_lights_status",
+    "get_ha_entity",
+    "get_weather",
+    "get_day_plan",
+    "get_morning_digest",
+    "list_agenda_items",
+    "list_wake_schedules",
+    "control_lights",
+    "party_control",
+    "log_night_event",
+    "open_project",
+    "resume_project",
+    "close_project",
+    "list_projects",
+    "save_memory",
+    "search_memories",
+    "create_draft",
+    "list_drafts",
+    "speak_on_speaker",
+    "web_search",
+    "fetch_url",
+    "check_system_health",
+    "workspace_list",
+    "workspace_read",
+    "workspace_search",
+    "awx_inspect",
+    "awx_audit_playbook",
+    "pve_lab_inspect",
+    "spawn_background_job",
+    "list_background_jobs",
+}
+_READ_ROUTINES = {"list", "preferences", "deliveries"}
+_VERBS = {
+    "cancel": "cancelar",
+    "pause": "pausar",
+    "resume": "reanudar",
+    "update": "modificar",
+    "merge": "unificar",
+    "copy": "copiar",
+    "apply_suggestion": "aplicar la propuesta a",
+    "save_defaults": "guardar los ajustes de",
+    "clear_defaults": "borrar los valores predeterminados",
+}
+_YES = {
+    "si",
+    "si por favor",
+    "si adelante",
+    "vale",
+    "de acuerdo",
+    "adelante",
+    "confirmo",
+    "si confirmo",
+    "confirmado",
+    "hazlo",
+    "si hazlo",
+    "dale",
+    "si dale",
+    "autorizo",
+}
+_NO = {
+    "no",
+    "no gracias",
+    "cancelar",
+    "cancela",
+    "olvidalo",
+    "dejalo",
+    "mejor no",
+    "no lo hagas",
+    "rechazar",
+    "rechazo",
+    "dejalo como esta",
+}
+
+
+def protection(name: str, args: dict) -> str:
+    """Return direct, session or owner. Do not inspect a model's 'confirmed' field."""
+    action = str(args.get("action") or "")
+    if name in _DIRECT:
+        return "direct"
+    if name == "set_protocol":
+        return "owner" if args.get("name") == "clean_slate" else "direct"
+    if name == "manage_routine":
+        return "direct" if action in _READ_ROUTINES else "session"
+    if name in {"close_agenda_item", "cancel_background_job"}:
+        return "session"
+    if name in {"create_agenda_item", "schedule_wake_up"}:
+        if args.get("days_of_week") or any(
+            args.get(k)
+            for k in ("lights_enabled", "music_enabled", "media_source", "media_player", "route")
+        ):
+            return "session"
+        return "direct"
+    if name == "workspace_git" and action in {"status", "log", "diff", "remote_status"}:
+        return "direct"
+    if name == "workspace_write" and not args.get("overwrite"):
+        return "direct"
+    if name == "awx_manage" and action == "wait_job":
+        return "direct"
+    return "owner"
+
+
+def model_tools(tools: list[ToolDefinition]) -> list[ToolDefinition]:
+    """The privileged backend also serves trusted Python callers. Expose a narrower schema."""
+    public = []
+    for tool in tools:
+        schema = deepcopy(tool.input_schema)
+        schema.get("properties", {}).pop("confirmed", None)
+        if "required" in schema:
+            schema["required"] = [p for p in schema["required"] if p != "confirmed"]
+        description = re.sub(r"confirmed=true", "server approval", tool.description, flags=re.I)
+        public.append(ToolDefinition(tool.name, description, schema))
+    return public
+
+
+@dataclass(frozen=True, slots=True)
+class Origin:
+    channel: str
+    session: str
+    device: str
+
+
+@dataclass(frozen=True, slots=True)
+class Proposal:
+    key: str
+    origin: Origin
+    expires: float
+    owner: int | None
+    tool: str
+    arguments: str
+    snapshot: dict
+    label: str
+    kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class Decision:
+    message: str
+    executed: str = ""
+
+
+def _safe(value: object) -> str:
+    text = " ".join(str(value).split())
+    if (
+        not text
+        or len(text) > 230
+        or any(c in text for c in "\u202e\u202d\u2066\u2067\u2068\u2069")
+    ):
+        raise ValueError("Ambiguous label")
+    return text
+
+
+def _brief_args(args: dict) -> str:
+    text = json.dumps(args, ensure_ascii=False, sort_keys=True, allow_nan=False)
+    if len(text) > 1700 or re.search(
+        r"password|contrase[ñn]a|api[_-]?key|bearer |token[\"=: ]|private.key|://[^/\s]+@",
+        text,
+        re.I,
+    ):
+        raise ValueError("Cannot safely display these arguments")
+    return text
+
+
+def _options(args: dict) -> str:
+    """Keep the entire proposed change audible, including negative options."""
+    _brief_args(args)
+    names = {
+        "label": "nombre",
+        "title": "título",
+        "kind": "tipo",
+        "details": "detalle",
+        "date": "fecha",
+        "time": "hora",
+        "due_at": "para",
+        "period": "periodo",
+        "lights_enabled": "luces",
+        "light_target": "zona",
+        "brightness_pct": "brillo",
+        "adaptive_lights": "luces adaptativas",
+        "transition_seconds": "transición",
+        "music_enabled": "música",
+        "media_player": "reproductor",
+        "media_source": "pista",
+        "speaker": "altavoz",
+        "telegram": "Telegram",
+        "morning_briefing": "resumen matinal",
+        "include_weather_advice": "tiempo",
+        "include_calendar": "agenda",
+        "include_night_events": "avisos nocturnos",
+        "route": "ruta",
+        "arrival_at": "llegada",
+        "buffer_minutes": "margen",
+        "days_of_week": "repetición",
+        "one_shot_date": "fecha única",
+        "wake_time": "hora",
+        "wake_time_hhmm": "hora",
+        "due_at_iso": "para",
+    }
+    parts = []
+    for key, value in sorted(args.items()):
+        name = names.get(key, _safe(key).replace("_", " "))
+        if isinstance(value, bool):
+            parts.append(("con " if value else "sin ") + name)
+        elif key == "days_of_week":
+            days = "lunes martes miércoles jueves viernes sábado domingo".split()
+            if not isinstance(value, list) or any(
+                type(d) is not int or not 1 <= d <= 7 for d in value
+            ):
+                raise ValueError("Invalid weekdays")
+            parts.append(
+                "cada " + ", ".join(days[d - 1] for d in value) if value else "sin repetición"
+            )
+        else:
+            unit = {
+                "transition_seconds": " segundos",
+                "buffer_minutes": " minutos",
+                "brightness_pct": " %",
+            }.get(key, "")
+            display = {"weekday": "laborables", "weekend": "fin de semana", "all": "toda la casa"}
+            parts.append(
+                f"{name} "
+                + display.get(str(value), _safe(value or "ninguno") if value != 0 else "0")
+                + unit
+            )
+    return ", ".join(parts)
+
+
+class Approvals:
+    """In-memory tickets: single worker, bounded lifetime and fail closed on restart."""
+
+    def __init__(self, cfg: Settings, tools: ToolRegistry):
+        self.cfg = cfg
+        self.tools = tools
+        self.store = tools._store
+        self.clock = monotonic
+        self.pending: dict[str, Proposal] = {}
+        self.notify: Callable[[int, str, str], Awaitable[None]] | None = None
+        self._commit = asyncio.Lock()
+
+    @property
+    def owner(self) -> int | None:
+        allowed = {i for i in self.cfg.allowed_telegram_ids if i > 0}
+        chosen = self.cfg.approval_telegram_user_id
+        if chosen is None and len(allowed) == 1:
+            return next(iter(allowed))
+        return chosen if chosen in allowed else None
+
+    def _expire(self):
+        for key, p in list(self.pending.items()):
+            if self.clock() >= p.expires:
+                self.pending.pop(key, None)
+
+    async def _resolve(self, origin: Origin, tool: str, args: dict) -> tuple[dict, str, str]:
+        project = (await self.store.project_session(origin.session)).get("project") or {}
+        snapshot = {"project_id": project.get("id"), "project_slug": project.get("slug")}
+        kind = ""
+        if tool == "close_agenda_item":
+            row = await self.store.agenda_item(int(args["item_id"]))
+            if not row or row.get("status") != "pending":
+                raise ValueError("Missing or closed item")
+            snapshot["item"] = row
+            kind = row["kind"]
+            noun = {"event": "la cita", "reminder": "el aviso", "task": "la tarea"}.get(
+                kind, "la entrada"
+            )
+            verb = {"completed": "marcar como completada", "cancelled": "cancelar"}[args["status"]]
+            if kind == "reminder" and args["status"] == "completed":
+                verb = "marcar como completado"
+            due = local_dt(row["due_at"], self.tools._tz) if row.get("due_at") else None
+            label = f"{verb} {noun} «{_safe(row['title'])}»"
+            if due:
+                label += f" del {due:%d/%m/%Y} a las {due:%H:%M}"
+        elif tool == "manage_routine":
+            action = args["action"]
+            label = _VERBS[action]
+            if action != "clear_defaults":
+                args["ref"] = args.get("ref") or self.tools.routines.recent(origin.session, project)
+                refs = [args["ref"], *args.get("absorb", [])]
+                if not refs[0] or len(refs) > 8:
+                    raise ValueError("Ambiguous routine")
+
+                def select(rows):
+                    index = {reference(r): r for r in rows}
+                    snapshot["routines"] = {ref: deepcopy(index[ref]) for ref in refs}
+                    return []
+
+                await self.store.edit_routines(select)
+                labels = []
+                for row in snapshot["routines"].values():
+                    info = describe(row, self.tools._tz)
+                    kind = "reminder" if "kind" in row else "alarm"
+                    noun = "el aviso" if kind == "reminder" else "la alarma"
+                    labels.append(f"{noun} «{_safe(info['label'] or noun)}» {describe_time(info)}")
+                label += " " + " y ".join(labels)
+                if action == "apply_suggestion":
+                    key = (origin.session, project.get("slug", ""))
+                    offer = deepcopy(self.tools.routines.offers[key])
+                    snapshot["offer"] = offer
+                    label += ", " + _options(offer["options"])
+            if action in {"save_defaults", "clear_defaults"}:
+                snapshot["defaults"] = await self.store.alarm_preferences(PREFS_SCOPE)
+            changes = {k: v for k, v in args.items() if k not in {"action", "ref", "absorb"}}
+            if changes:
+                label += ", " + _options(changes)
+        elif tool == "delete_project":
+            items = await self.store.list_projects(status=None, include_legacy=True)
+            query = str(args.get("name_or_slug") or "").strip().casefold()
+            targets = [
+                r
+                for r in items
+                if args.get("delete_all") or query in {r["name"].casefold(), r["slug"].casefold()}
+            ]
+            if not targets or (len(targets) > 1 and not args.get("delete_all")):
+                raise ValueError("Ambiguous project")
+            snapshot["targets"] = sorted((p["id"], p["slug"], p["name"]) for p in targets)
+            label = "eliminar proyectos, archivos, historial y memorias de " + ", ".join(
+                f"«{_safe(p['name'])}» ({_safe(p['slug'])})" for p in targets
+            )
+        else:
+            if tool == "schedule_wake_up":
+                snapshot["defaults"] = await self.store.alarm_preferences(PREFS_SCOPE)
+            if tool in {"workspace_delete", "workspace_edit", "workspace_write"}:
+                path = self.tools.project_workshop(project or None)._resolve_path(
+                    args["path"], allow_root=False
+                )
+                if path.exists():
+                    st = path.stat()
+                    snapshot["file"] = (str(path), st.st_ino, st.st_size, st.st_mtime_ns)
+            verb = {
+                "schedule_wake_up": "crear una alarma",
+                "create_agenda_item": "añadir a la agenda",
+                "cancel_background_job": "cancelar la tarea en segundo plano",
+            }.get(tool)
+            label = f"{verb}, {_options(args)}" if verb else f"{tool} · {_brief_args(args)}"
+        if len(label) > 2400:
+            raise ValueError("Cannot summarize safely")
+        return snapshot, label, kind
+
+    async def propose(self, origin: Origin, calls: list[ToolCall]) -> Decision:
+        self._expire()
+        if origin.channel == "background":
+            return Decision("La tarea requiere aprobación. Pídame el cambio directamente.")
+        if len(calls) > 5 or len(self.pending) + len(calls) > 100:
+            return Decision("Hay demasiados cambios pendientes. Pídame uno cada vez.")
+        prepared = []
+        try:
+            for call in calls:
+                args = deepcopy(call.arguments)
+                args.pop("confirmed", None)
+                owner_only = protection(call.name, args) == "owner" or not origin.device
+                if owner_only and self.tools._protocols.current_spec.private_mode:
+                    return Decision(
+                        "El modo privado bloquea el envío de aprobaciones a Telegram. "
+                        "No he ejecutado el cambio."
+                    )
+                owner = self.owner if owner_only else None
+                if owner_only and (
+                    not owner
+                    or not self.notify
+                    or not self.cfg.telegram_configured
+                    or (origin.channel == "telegram" and origin.device != f"tg:{owner}")
+                ):
+                    return Decision(
+                        "No puedo solicitar la autorización del propietario por Telegram. "
+                        "No he ejecutado el cambio."
+                    )
+                snap, label, kind = await self._resolve(origin, call.name, args)
+                prepared.append(
+                    Proposal(
+                        secrets.token_urlsafe(18),
+                        origin,
+                        self.clock() + self.cfg.approval_ttl_seconds,
+                        owner,
+                        call.name,
+                        json.dumps(args, ensure_ascii=False, sort_keys=True, allow_nan=False),
+                        snap,
+                        label,
+                        kind,
+                    )
+                )
+        except Exception:
+            return Decision(
+                "No he podido identificar el cambio con precisión. "
+                "Revise el destino antes de continuar."
+            )
+        lines = []
+        for p in prepared:
+            self.pending[p.key] = p
+            if p.owner:
+                scope = p.snapshot["project_slug"] or "general"
+                try:
+                    await self.notify(
+                        p.owner,
+                        p.key,
+                        f"NEO · {origin.channel} · Proyecto {scope}\n\n"
+                        f"¿Autoriza esta operación?\n\n{p.label}\n\n"
+                        f"Válida una vez durante {self.cfg.approval_ttl_seconds} segundos.",
+                    )
+                except Exception:
+                    self.pending.pop(p.key, None)
+                    lines.append("No se pudo entregar la solicitud. Ese cambio sigue bloqueado.")
+        if any(p.owner and p.key in self.pending for p in prepared):
+            lines.append("Revise en su Telegram privado la operación pendiente de aprobación.")
+        local = [p for p in prepared if not p.owner]
+        if len(local) == 1:
+            lines.insert(0, f"¿Confirma que quiere {local[0].label}?")
+        elif local:
+            lines.insert(0, self._choices(local))
+        return Decision(" ".join(lines))
+
+    @staticmethod
+    def _choices(items: list[Proposal]) -> str:
+        choices = " ".join(f"{i}. {p.label}." for i, p in enumerate(items, 1))
+        return f"Hay varios cambios. {choices} Indique cuál confirma por su número."
+
+    async def reply(self, origin: Origin, text: str) -> Decision | None:
+        """Only raw user turns can reach this method. Never pass tool output or model text."""
+        self._expire()
+        tickets = [p for p in self.pending.values() if p.origin == origin]
+        if not tickets:
+            return None
+        phrase = words(text)
+        if phrase in _NO:
+            for p in tickets:
+                self.pending.pop(p.key, None)
+            return Decision(
+                "De acuerdo. He retirado las solicitudes pendientes de esta conversación."
+            )
+        items = [p for p in tickets if not p.owner]
+        if not items:
+            if phrase in _YES:
+                return Decision(
+                    "Esa operación requiere el botón de aprobación de su Telegram privado."
+                )
+            return None
+        pick = re.fullmatch(
+            r"(?:si |confirmo )?(?:la |el |opcion |la opcion )?"
+            r"(1|2|3|4|5|uno|dos|tres|cuatro|cinco|primera|segunda|tercera|cuarta|quinta)",
+            phrase,
+        )
+        selected = items
+        if pick and (len(items) > 1 or phrase.startswith("confirmo ")):
+            value = pick[1]
+            index = (
+                int(value) - 1
+                if value.isdigit()
+                else (
+                    "uno dos tres cuatro cinco primera segunda tercera cuarta quinta".split().index(
+                        value
+                    )
+                    % 5
+                )
+            )
+            selected = items[index : index + 1]
+        elif phrase in {
+            "si solo el aviso",
+            "si solo el recordatorio",
+            "si solo la cita",
+            "si solo la alarma",
+        }:
+            kind = "event" if "cita" in phrase else "alarm" if "alarma" in phrase else "reminder"
+            selected = [p for p in items if p.kind == kind]
+        elif phrase not in _YES:
+            for p in items:
+                self.pending.pop(p.key, None)
+            return None
+        if len(selected) != 1:
+            return Decision(self._choices(items))
+        for p in items:
+            self.pending.pop(p.key, None)
+        return await self._execute(selected[0])
+
+    async def telegram(self, actor: int, key: str, accept: bool) -> Decision:
+        self._expire()
+        p = self.pending.get(key)
+        if not p or not p.owner or actor != p.owner or actor != self.owner:
+            return Decision("La solicitud ya no está disponible para esta cuenta.")
+        self.pending.pop(key)
+        if not accept:
+            return Decision("Solicitud rechazada. No he ejecutado la operación.")
+        return await self._execute(p)
+
+    async def _execute(self, p: Proposal) -> Decision:
+        async with self._commit:
+            args = json.loads(p.arguments)
+            try:
+                current, label, _ = await self._resolve(p.origin, p.tool, args)
+                if current != p.snapshot or label != p.label or self.clock() >= p.expires:
+                    return Decision(
+                        "El destino cambió o la solicitud caducó. Pídame el cambio de nuevo."
+                    )
+            except Exception:
+                return Decision("No he podido revalidar el destino. No he aplicado el cambio.")
+            if p.tool == "manage_routine":
+                if args["action"] in {
+                    "merge",
+                    "apply_suggestion",
+                    "save_defaults",
+                    "clear_defaults",
+                }:
+                    args["confirmed"] = True
+            elif p.owner and protection(p.tool, args) == "owner":
+                args["confirmed"] = True
+            payload, err = await self.tools.execute(
+                p.tool,
+                args,
+                session_id=p.origin.session,
+                model_used="authorized",
+                expected=p.snapshot,
+            )
+            result = json.loads(payload)
+            if err or result.get("ok") is False:
+                return Decision(
+                    "La operación autorizada no se pudo completar. "
+                    "Revise el estado antes de reintentar.",
+                    p.tool,
+                )
+            try:
+                if p.tool == "close_agenda_item":
+                    updated = await self.store.agenda_item(int(args["item_id"]))
+                    if not updated or updated["status"] != args["status"]:
+                        raise ValueError
+                    if args["status"] == "cancelled":
+                        return await self._cancel_receipt(updated, p.tool)
+                    return Decision("He comprobado que la entrada figura como completada.", p.tool)
+                if p.tool == "manage_routine" and args["action"] == "cancel":
+                    ref = args["ref"]
+                    if ref.startswith("reminder:"):
+                        row = await self.store.agenda_item(int(ref.split(":")[1]))
+                        if not row or row["status"] != "cancelled":
+                            raise ValueError
+                        return await self._cancel_receipt(row, p.tool)
+                    elif any(reference(r) == ref for r in await self.store.list_wake_schedules()):
+                        raise ValueError
+            except Exception:
+                return Decision(
+                    "He enviado el cambio, pero no he podido comprobar el estado final.", p.tool
+                )
+            if result.get("confirmation"):
+                return Decision(result["confirmation"], p.tool)
+            if p.tool == "delete_project" and result.get("ok"):
+                return Decision("El servicio ha confirmado el borrado solicitado.", p.tool)
+            return Decision(
+                f"Operación autorizada tramitada por {p.tool}. Revise el resultado en el servicio.",
+                p.tool,
+            )
+
+    async def _cancel_receipt(self, row: dict, tool: str) -> Decision:
+        if row["kind"] == "reminder":
+            try:
+                pending = await self.store.list_agenda_items(status="pending", limit=100)
+                if row.get("due_at") and any(
+                    r["kind"] == "event"
+                    and r["due_at"] == row["due_at"]
+                    and words(r["title"]) == words(row["title"])
+                    for r in pending
+                ):
+                    return Decision(
+                        "He cancelado el aviso y comprobado que la cita sigue en la agenda.", tool
+                    )
+            except Exception:
+                return Decision(
+                    "El aviso está cancelado. No he podido comprobar el resto de la agenda.", tool
+                )
+            return Decision("He comprobado que el aviso está cancelado.", tool)
+        return Decision("He comprobado que la entrada está cancelada.", tool)

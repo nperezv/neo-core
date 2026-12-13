@@ -431,9 +431,9 @@ def test_chat_stream_sse_joins_multi_sentence_audio_and_casts_early(monkeypatch)
         cb = kwargs.get("on_text_delta")
         parts = [
             "Buenas noches, señor. He terminado la revisión de los equipos del laboratorio "
-            "y ya tengo el informe de esta noche. ",
+            + "y ya tengo el informe de esta noche " + "con todos los datos " * 25 + ". ",
             "Todos los sistemas están listos y los servicios que quería comprobar "
-            "han respondido durante la última prueba. ",
+            + "han respondido durante la última prueba " + "en el laboratorio " * 25 + ". ",
             "Luces comprobadas.",
         ]
         for p in parts:
@@ -518,7 +518,7 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
                     ToolCall(
                         id="call_awx_1",
                         name="awx_manage",
-                        arguments={"action": "sync_project", "project_id": 6},
+                        arguments={"action": "wait_job", "job_id": 6},
                     )
                 ],
                 model="claude-haiku-5-5",
@@ -526,7 +526,7 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
                 usage=TokenUsage(),
             )
         cb = kwargs.get("on_text_delta")
-        final = "Proyecto sincronizado, señor."
+        final = "Ejecución finalizada, señor."
         if cb:
             await cb(final)
         return LLMResponse(
@@ -537,18 +537,18 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
             usage=TokenUsage(),
         )
 
-    async def fake_sync(project_id: int, **kwargs):
-        return {"ok": True, "project_id": project_id, "status": "successful"}
+    async def fake_wait(job_id: int, **kwargs):
+        return {"ok": True, "job_id": job_id, "status": "successful"}
 
     with TestClient(app) as client:
         container = client.app.state.container
         monkeypatch.setattr(container.router, "complete_stream", fake_stream)
-        monkeypatch.setattr(container.awx, "sync_project", fake_sync)
+        monkeypatch.setattr(container.awx, "wait_for_job", fake_wait)
 
         with client.stream(
             "POST",
             "/v1/chat/stream",
-            json={"message": "Sincroniza el proyecto AWX", "speak_mode": "browser"},
+            json={"message": "Espera el resultado del trabajo en AWX", "speak_mode": "browser"},
         ) as resp:
             assert resp.status_code == 200
             events = [
@@ -566,7 +566,7 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
     ack_ev = next(ev for ev in events if ev["type"] == "ack")
     assert "AWX" in ack_ev["text"]
     assert spoken.count("AWX") == 1
-    assert spoken.index("AWX") < spoken.index("Proyecto sincronizado")
+    assert spoken.index("AWX") < spoken.index("Ejecución finalizada")
     assert types.index("ack") < types.index("done")
     assert types.index("audio") < events.index(next(e for e in events if e["type"] == "done"))
 

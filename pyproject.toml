@@ -24,6 +24,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+family = ["vosk==0.3.45"]
 dev = [
   "pytest>=8.3.0",
   "pytest-asyncio>=0.24.0",

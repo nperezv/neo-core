@@ -489,6 +489,30 @@ def test_explicit_speaker_request_has_one_owner(monkeypatch, mode, stream):
         assert browser_audio == (mode == "both")
 
 
+def test_evening_replay_keeps_one_utterance_and_does_not_claim_delivery(monkeypatch):
+    question = (
+        "Neo, ¿qué día es hoy? ¿A qué hora tengo la alarma y qué compromisos tengo "
+        "después? ¿Crees que debería irme a dormir?"
+    )
+    answer = (
+        "Hoy es domingo, 13 de diciembre, y son las 19:44.\n\n"
+        "No tiene ninguna alarma pendiente. La del domingo a las 08:30 ya sonó esta mañana. "
+        "La reunión de esta mañana sigue abierta en la agenda. " + "Un detalle más. " * 24
+    )
+    synth = Synth()
+    synth.synthesize_mp3 = AsyncMock(wraps=synth.synthesize_mp3)
+    app = create_app(config(), store=InMemoryStore(), synthesizer=synth, enable_background=False)
+    with TestClient(app) as client:
+        c, _ = chat_case(monkeypatch, app, now=MORNING.replace(hour=19, minute=44), answer=answer)
+        events = sse(client, question)
+        reply = events[-1]["reply"]
+        assert reply.count("señor") == 1 and "ya sonó" not in reply
+        assert "08:30" in reply and "prevista" in reply and "19:44" in reply
+        urls = [e["url"] for e in events if e["type"] == "audio"]
+        assert len(urls) == 1 and client.get(urls[0]).is_success
+        assert synth.synthesize_mp3.await_count == 1 and c.dispatch_clip_cast.call_count == 1
+
+
 def test_slow_greeting_continues_in_same_cast_and_same_text(monkeypatch):
     app = create_app(config(), store=InMemoryStore(), synthesizer=Synth(), enable_background=False)
     with TestClient(app) as client:

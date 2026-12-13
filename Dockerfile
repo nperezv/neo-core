@@ -13,7 +13,9 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY sql ./sql
 
-RUN pip install --upgrade pip && pip install .
+ARG NEO_FAMILY_VOICE=0
+RUN pip install --upgrade pip && \
+    if [ "$NEO_FAMILY_VOICE" = "1" ]; then pip install '.[family]'; else pip install .; fi
 
 EXPOSE 8080
 

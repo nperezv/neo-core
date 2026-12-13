@@ -133,7 +133,10 @@ class NeoStore(Protocol):
     async def list_agenda_items(
         self, status: str = "pending", limit: int = 20
     ) -> list[dict[str, Any]]: ...
-    async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None: ...
+    async def agenda_item(self, item_id: int) -> Routine | None: ...
+    async def close_agenda_item(
+        self, item_id: int, status: str, *, expected: Routine | None = None
+    ) -> Routine | None: ...
     async def claim_due_reminders(self, now: datetime) -> list[dict[str, Any]]: ...
     async def edit_routines(self, edit: RoutineEdit) -> list[Routine]: ...
     async def alarm_preferences(self, scope: tuple[str, str]) -> dict[str, dict]: ...
@@ -471,9 +474,16 @@ class InMemoryStore:
         )
         return items[:limit]
 
-    async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None:
+    async def agenda_item(self, item_id: int) -> Routine | None:
+        return deepcopy(next((r for r in self.agenda if r["id"] == item_id), None))
+
+    async def close_agenda_item(
+        self, item_id: int, status: str, *, expected: Routine | None = None
+    ) -> Routine | None:
         for item in self.agenda:
             if item["id"] == item_id and item["status"] == "pending":
+                if expected is not None and item != expected:
+                    return None
                 item["status"] = status
                 item["closed_at"] = self._now().isoformat()
                 return dict(item)
@@ -1078,9 +1088,24 @@ class PostgresStore:
             rows = await cur.fetchall()
         return [_normalize_row(r) for r in rows]
 
-    async def close_agenda_item(self, item_id: int, status: str) -> dict[str, Any] | None:
+    async def agenda_item(self, item_id: int) -> Routine | None:
+        async with self._require_pool().connection() as conn:
+            cur = await conn.execute("SELECT * FROM neo_v3.agenda WHERE id=%s", (item_id,))
+            row = await cur.fetchone()
+        return _normalize_row(row) if row else None
+
+    async def close_agenda_item(
+        self, item_id: int, status: str, *, expected: Routine | None = None
+    ) -> Routine | None:
         pool = self._require_pool()
         async with pool.connection() as conn:
+            if expected is not None:
+                cur = await conn.execute(
+                    "SELECT * FROM neo_v3.agenda WHERE id=%s FOR UPDATE", (item_id,)
+                )
+                current = await cur.fetchone()
+                if not current or _normalize_row(current) != expected:
+                    return None
             cur = await conn.execute(
                 """
                 UPDATE neo_v3.agenda SET status = %s, closed_at = now()

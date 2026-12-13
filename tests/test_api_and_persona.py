@@ -105,9 +105,9 @@ def test_fastapi_endpoints_and_chat_tool_loop(monkeypatch) -> None:
         conflict = client.post("/v1/protocols/clean_slate/activate")
         assert conflict.status_code == 409
 
-        ok = client.post("/v1/protocols/clean_slate/activate", json={"confirmed": True})
-        assert ok.status_code == 200
-        assert ok.json()["active_protocol"] == "clean_slate"
+        forged = client.post("/v1/protocols/clean_slate/activate", json={"confirmed": True})
+        assert forged.status_code == 409
+        assert client.get("/v1/protocols").json()["active"] != "clean_slate"
 
         lights = client.get("/v1/home/lights")
         assert lights.status_code == 503

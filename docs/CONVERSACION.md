@@ -40,7 +40,23 @@ Prueba con una alarma que ya esté programada. Pregunta «¿Qué día y a qué h
 
 Una cita y su recordatorio pueden compartir hora. La cita guarda el compromiso y el recordatorio gestiona el aviso. Una alarma programada tampoco certifica que el altavoz vaya a sonar.
 
-Las respuestas breves que ya están completas pasan juntas al sintetizador. Las respuestas largas se dividen por frases para que la voz pueda comenzar mientras se genera el resto. Al escuchar «Por mi parte, no hay nada urgente en curso, señor», comprueba si el tratamiento suena unido a la frase.
+El agente retiene el borrador hasta saber si el modelo propone una herramienta. Así evita pronunciar un «hecho» que el servidor podría bloquear. Esto puede aumentar el tiempo hasta la primera respuesta. Las aperturas breves pueden seguir adelantándose. Las respuestas de hasta 1100 caracteres se sintetizan juntas. Los textos largos se dividen por frases. Comprueba si «Por mi parte, no hay nada urgente en curso, señor» suena unido.
+
+Para preguntas ordinarias se piden dos frases breves. Las fechas, los riesgos y las peticiones de permiso deben escucharse completos. Los detalles opcionales que siguen al encabezado `### Detalles técnicos` quedan en la pantalla. Las [confirmaciones](AUTORIZACIONES.md) las gestiona el servidor.
+
+## Micrófono y latencia
+
+El panel conserva Web Speech API y muestra el texto provisional por separado. Espera al final del dictado y solo envía resultados definitivos. Si hay un borrador, un adjunto o una petición en curso, requiere revisión. Pulsar el micrófono corta la reproducción del navegador y descarta audio pendiente del turno anterior. Una orden ya enviada sigue su curso. Cast tiene su propio reproductor.
+
+Con «Voz en navegador» y micrófono, compara diez veces la misma pregunta. El panel mide desde el evento [speechend](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition/speechend_event) hasta el primer [playing](https://developer.mozilla.org/en-US/docs/Web/API/HTMLMediaElement/playing_event) y hasta recibir texto de respuesta. Si falta el primer evento usa el final del dictado y lo indica. Cuando el clip comienza con un saludo lo etiqueta aparte. El tiempo del texto no mide cuándo empieza a oírse la respuesta dentro del clip. Estas cifras se muestran en ese navegador y no miden el altavoz físico.
+
+El navegador puede utilizar un servicio externo de dictado. Para procesar sonido dentro de casa existe un [canal familiar de prueba](VOZ_FAMILIAR.md). El panel y Assist siguen enviando texto y no identifican a la persona.
+
+## Síntesis opcional
+
+La configuración existente conserva Edge y la selección de modelos de Claude. Para probar [Azure Speech](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/rest-text-to-speech) establece `NEO_TTS_PROVIDER=azure`, `NEO_AZURE_SPEECH_REGION` y `NEO_AZURE_SPEECH_KEY` en el servidor. La [lista de voces](https://learn.microsoft.com/en-us/azure/ai-services/speech-service/language-support?tabs=tts) incluye `es-ES-AlvaroNeural`. Las claves se guardan fuera del repositorio. El proveedor recibe el texto y puede facturar por su uso. Si Azure falla no se envía el texto a otro proveedor a escondidas.
+
+`NEO_TTS_PREWARM=true` prepara cuatro frases que NEO usa al consultar el tiempo, el resumen, las luces o la web. El arranque normal lo omite. Al activarlo se usa el proveedor de síntesis sin reproducir audio. La caché está en memoria y se vacía en cada reinicio.
 
 ## Ajustes opcionales
 

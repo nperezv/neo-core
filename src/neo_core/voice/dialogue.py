@@ -8,6 +8,7 @@ from typing import Any
 from neo_core.core.conversation import Intent, daypart, words
 
 ACK_DELAY_SECONDS = 3.2
+SPOKEN_BLOCK_CHARS = 1100
 
 
 def _should_emit_early_tool_ack(tool_name: str, args: dict[str, Any] | None = None) -> bool:
@@ -127,6 +128,11 @@ class VoiceTurn:
             return (
                 "The voice channel delivers your answer itself. Reply with the actual spoken "
                 "words. Never call speak_on_speaker or narrate dispatch, receipt or playback."
+                " Aim for at most two short, connected sentences for everyday questions. "
+                "Allow more when explicitly asked for details or for an important warning. "
+                "Keep all decisions, risks and dates in those sentences. If the HUD needs "
+                "optional technical details put them below a separate '### Detalles técnicos' "
+                "heading. Avoid reading lists and internal IDs."
             )
         if self.intent.speaker_request:
             return (
@@ -135,7 +141,11 @@ class VoiceTurn:
                 "Report any failure honestly and never claim the user heard it."
             )
         if self.browser:
-            return "Your words will be read in the browser. Write for the ear."
+            return (
+                "Write for the ear. For routine answers prefer at most two short, connected "
+                "sentences, without lists. Keep all dates, risks and permission requests "
+                "audible. Put optional details below a '### Detalles técnicos' heading."
+            )
         return ""
 
     def acknowledgement(
@@ -174,7 +184,42 @@ class VoiceTurn:
             return ""
         return _voice_ack_phrase(tool, action=action, exclude=previous, title=self.title)
 
-    def reconcile(self, text: str) -> str:
+    def reconcile(self, text: str, *, personal: bool = True) -> str:
+        body = self._join_opening(text)
+        if not personal or not self.title or not body.strip() or body.startswith(("~~~", "    ")):
+            return body
+        # Keep a single vocative, including a greeting already sent to the synthesizer.
+        title = re.escape(self.title)
+        seen = False
+
+        def once(m: re.Match) -> str:
+            nonlocal seen
+            if not seen:
+                seen = True
+                return m.group()
+            return ""
+
+        if "`" not in body:
+            body = re.sub(rf"(?m)^{title},\s+|,\s*{title}(?=[,.!?])", once, body, flags=re.I)
+        personal_answer = (
+            self.intent.asks_advice or self.intent.night_review or self.intent.briefing
+        )
+        if (
+            personal_answer
+            and not seen
+            and len(body) > 15
+            and not self.intent.urgent
+            and not re.search(rf"\b{title}\b", body, re.I)
+            and not body.startswith(("`", "#", "{", "["))
+        ):
+            first = re.search(r"(?<!\d)[.!](?=\s|$)|(?<=\d)\.(?=\s|$)", body)
+            if first and first.start() < 140 and "?" not in body[: first.start()]:
+                body = body[: first.start()] + ", " + self.title + body[first.start() :]
+            else:
+                body = self.title.capitalize() + ", " + body
+        return body
+
+    def _join_opening(self, text: str) -> str:
         if not self.opening:
             return text
         names = "|".join(
@@ -190,5 +235,11 @@ class VoiceTurn:
         ).strip()
         return f"{self.opening} {body}".strip()
 
+    @staticmethod
+    def spoken(text: str) -> str:
+        lead, marker, _ = text.partition("\n### Detalles técnicos\n")
+        return lead.rstrip() if marker and lead.strip() else text
+
     def unspoken(self, text: str) -> str:
+        text = self.spoken(text)
         return text.removeprefix(self.opening).lstrip() if self.opening else text

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.approvals import protection
 from neo_core.core.conversation import words
 from neo_core.core.day_plan import day_plan
 from neo_core.core.incident_digest import spoken_incidents, summarize_events
@@ -1071,13 +1072,20 @@ class ToolRegistry:
         session_id: str,
         model_used: str,
         readings: TurnReadings | None = None,
+        expected: dict | None = None,
     ) -> tuple[str, bool]:
         """Run the named tool and return (json_output, is_error)."""
         started = time_mod.perf_counter()
         ok = True
         try:
+            if readings is not None and protection(name, arguments) != "direct":
+                raise ValueError("La petición del modelo requiere autorización independiente.")
             project = (await self._store.project_session(session_id)).get("project")
-            result = await self._dispatch(name, arguments, session_id, project, readings=readings)
+            if expected and (project or {}).get("id") != expected.get("project_id"):
+                raise ValueError("El proyecto activo ha cambiado.")
+            result = await self._dispatch(
+                name, arguments, session_id, project, readings=readings, expected=expected
+            )
             await self._track_project_resource(project, name, arguments, result)
             payload = json.dumps(result, ensure_ascii=False)
         except Exception as exc:
@@ -1209,6 +1217,7 @@ class ToolRegistry:
         project: dict[str, Any] | None,
         *,
         readings: TurnReadings | None = None,
+        expected: dict | None = None,
     ) -> dict[str, Any]:
         if name == "control_lights":
             ha = self._require_ha()
@@ -1265,7 +1274,9 @@ class ToolRegistry:
         if name in {"manage_routine", "schedule_wake_up"} or (
             name == "create_agenda_item" and args.get("kind") == "reminder"
         ):
-            return await self.routines.dispatch(name, args, session_id, project)
+            return await self.routines.dispatch(
+                name, args, session_id, project, expected=(expected or {}).get("routines")
+            )
 
         if name == "create_agenda_item":
             kind = args["kind"]
@@ -1292,7 +1303,9 @@ class ToolRegistry:
             return {"ok": True, "items": items}
 
         if name == "close_agenda_item":
-            row = await self._store.close_agenda_item(int(args["item_id"]), args["status"])
+            row = await self._store.close_agenda_item(
+                int(args["item_id"]), args["status"], expected=(expected or {}).get("item")
+            )
             if not row:
                 return {"ok": False, "error": "Agenda item not found or already closed."}
             return {"ok": True, "item": row}
@@ -1440,6 +1453,10 @@ class ToolRegistry:
 
             if not targets:
                 return {"ok": False, "error": "No matching project(s) found to delete."}
+            if expected is not None and expected.get("targets") != sorted(
+                (r["id"], r["slug"], r["name"]) for r in targets
+            ):
+                raise ValueError("La selección de proyectos ha cambiado.")
 
             if not confirmed:
                 return {

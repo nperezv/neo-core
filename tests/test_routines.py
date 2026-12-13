@@ -154,6 +154,13 @@ async def scenario(store):
     assert await store.conversation_activity("web", "other") == {}
     await store.save_conversation_activity("web", "session", {**activity, "work": 5})
     assert (await store.conversation_activity("web", "session"))["work"] == 5
+    entry = await store.create_agenda_item("reminder", "Cena", WHEN)
+    original = await store.agenda_item(entry["id"])
+    different = {**original, "title": "Otra cita"}
+    assert not await store.close_agenda_item(entry["id"], "cancelled", expected=different)
+    assert await store.agenda_item(entry["id"]) == original
+    assert await store.close_agenda_item(entry["id"], "cancelled", expected=original)
+    assert not await store.close_agenda_item(entry["id"], "completed", expected=original)
     await scheduler._router.close()
 
 
@@ -272,8 +279,14 @@ async def test_three_voice_turns_use_same_routine(monkeypatch):
         )
 
     monkeypatch.setattr(router, "complete", fake)
-    for phrase, _, _ in list(turns):
-        await agent.chat(phrase, session_id="tg_test", channel="telegram")
+    for phrase, name, _ in list(turns):
+        context = dict(session_id="tg_test", channel="telegram", device="tg:test")
+        result = await agent.chat(phrase, **context)
+        if name == EDIT:
+            assert "¿Confirma" in result.text
+            accepted = await agent.chat("Sí", **context)
+            assert accepted.tools_used == [EDIT]
+            assert "actualizado" in accepted.text
     assert not turns
     assert len(store.agenda) == 1 and not store.wake_schedules
     assert store.agenda[0]["actions"]["lights"]["target"] == "all"

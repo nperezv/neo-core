@@ -284,6 +284,7 @@
     </section>
 
     <audio id="neo-audio" style="display:none"></audio>
+    <output id="voice-status" class="msg-meta" role="status" hidden></output>
 
     <form id="chat-form">
       <select id="tier-select" title="Marcha cognitiva">
@@ -300,7 +301,7 @@
       </select>
       <input type="file" id="image-input" accept="image/*" style="display:none" />
       <button type="button" onclick="document.getElementById('image-input').click()" title="Adjuntar imagen">📷</button>
-      <button type="button" id="mic-btn" onclick="toggleMic()" title="Hablar por micrófono">🎙️</button>
+      <button type="button" id="mic-btn" onclick="toggleMic()" title="Interrumpir la voz del navegador y hablar" aria-label="Interrumpir la voz del navegador y hablar">🎙️</button>
       <textarea id="prompt-input" rows="1" placeholder="Hable con Neo... (Enter para enviar, Shift+Enter salto)"></textarea>
       <button type="submit" class="send-btn" id="send-btn">Enviar</button>
     </form>
@@ -316,6 +317,25 @@
     let localTimeZone;
     let recognition = null;
     let listening = false;
+    let speechTiming = null;
+    let audioGeneration = 0;
+    let currentAudio = null;
+    const voiceStatus = document.getElementById("voice-status");
+    function voiceNote(message) {
+      voiceStatus.textContent = message;
+      voiceStatus.hidden = !message;
+    }
+
+    function timingMark(turn, field) {
+      if (!turn || turn[field] != null || turn.generation !== audioGeneration) return;
+      turn[field] = Math.max(0, Math.round(performance.now() - turn.start));
+      const details = [];
+      if (turn.firstAudio != null) {
+        details.push((turn.ack ? "Saludo o aviso" : "Primer audio") + " " + turn.firstAudio + " ms");
+      }
+      if (turn.answer != null) details.push("Texto de respuesta " + turn.answer + " ms");
+      voiceNote(details.join(" · ") + " desde " + turn.source);
+    }
 
     document.getElementById("image-input").addEventListener("change", (ev) => {
       const file = ev.target.files[0];
@@ -422,12 +442,19 @@
     function playNextQueuedAudio() {
       if (audioPlaying || audioQueue.length === 0) return;
       audioPlaying = true;
-      audioEl.src = audioQueue.shift();
+      const item = audioQueue.shift();
+      currentAudio = item;
+      audioEl.src = item.url;
       audioEl.play().catch(() => {
+        if (item !== currentAudio) return;
         audioPlaying = false;
         playNextQueuedAudio();
       });
     }
+
+    audioEl.onplaying = () => {
+      if (currentAudio && !audioEl.paused) timingMark(currentAudio.timing, "firstAudio");
+    };
 
     audioEl.onended = () => {
       audioPlaying = false;
@@ -439,6 +466,8 @@
     };
 
     function resetAudioQueue() {
+      audioGeneration++;
+      currentAudio = null;
       audioQueue.length = 0;
       audioPlaying = false;
       audioEl.pause();
@@ -485,6 +514,12 @@
     }
 
     function startNewSession() {
+      if (recognition) recognition.abort();
+      recognition = null;
+      listening = false;
+      document.getElementById("mic-btn").classList.remove("recording");
+      speechTiming = null;
+      voiceNote("");
       sessionId = `hud_${Date.now()}`;
       localStorage.setItem("neo_session_id", sessionId);
       pendingImage = null;
@@ -500,8 +535,8 @@
       refreshAll();
     }
 
-    function playStreamUrl(url) {
-      audioQueue.push(url);
+    function playStreamUrl(url, timing) {
+      audioQueue.push({url, timing});
       playNextQueuedAudio();
     }
 
@@ -511,49 +546,79 @@
       if (!SpeechRec) {
         appendMsg(
           "neo",
-          "Su navegador no expone Web Speech API en este contexto. Use Chrome/Edge sobre HTTPS o active chrome://flags/#unsafely-treat-insecure-origin-as-secure para esta URL."
+          "El dictado necesita un navegador compatible y acceso al micrófono en un origen seguro."
         );
         return;
       }
 
-      if (listening && recognition) {
+      if (recognition) {
         recognition.stop();
         return;
       }
 
-      recognition = new SpeechRec();
-      recognition.lang = "es-ES";
-      recognition.interimResults = false;
-      recognition.maxAlternatives = 1;
-
-      recognition.onstart = () => {
-        listening = true;
+      const busy = document.getElementById("send-btn").disabled;
+      resetAudioQueue();
+      const run = recognition = new SpeechRec();
+      run.lang = "es-ES";
+      run.interimResults = true;
+      run.maxAlternatives = 1;
+      listening = true;
+      let failed = false;
+      let endOfSpeech = null;
+      let transcript = "";
+      const original = inputEl.value;
+      voiceNote("Escuchando…");
+      run.onspeechstart = () => { endOfSpeech = null; };
+      run.onspeechend = () => { endOfSpeech = performance.now(); };
+      run.onstart = () => {
+        if (run !== recognition) return;
         micBtn.classList.add("recording");
         // Auto-select browser voice playback when user speaks via mic if still on silent
         const speakSel = document.getElementById("speak-select");
         if (speakSel.value === "none") speakSel.value = "browser";
       };
-      recognition.onend = () => {
+      run.onend = () => {
+        if (run !== recognition) return;
+        recognition = null;
         listening = false;
         micBtn.classList.remove("recording");
-      };
-      recognition.onerror = (ev) => {
-        listening = false;
-        micBtn.classList.remove("recording");
-        if (ev.error === "not-allowed") {
-          appendMsg(
-            "neo",
-            "Permiso de micrófono bloqueado por HTTP inseguro. En Chrome abra chrome://flags/#unsafely-treat-insecure-origin-as-secure, añada esta URL y reinicie el navegador."
-          );
+        if (failed) return;
+        if (!transcript) {
+          voiceNote("No he recibido una frase completa.");
+          return;
         }
-      };
-      recognition.onresult = (ev) => {
-        const transcript = ev.results?.[0]?.[0]?.transcript?.trim();
-        if (!transcript) return;
-        document.getElementById("prompt-input").value = transcript;
+        if (inputEl.value !== original || original.trim() || pendingImage) {
+          voiceNote("Borrador conservado. Dictado sin enviar · " + transcript);
+          return;
+        }
+        inputEl.value = transcript;
+        if (busy || document.getElementById("send-btn").disabled) {
+          voiceNote("Voz interrumpida. Revise el dictado y pulse Enviar cuando termine la petición anterior.");
+          return;
+        }
+        speechTiming = {start: endOfSpeech ?? performance.now(),
+                        source: endOfSpeech == null ? "fin del dictado" : "fin del habla detectado"};
+        voiceNote("Dictado completo");
         document.getElementById("chat-form").requestSubmit();
       };
-      recognition.start();
+      run.onerror = (ev) => {
+        if (run !== recognition) return;
+        failed = true;
+        voiceNote(ev.error === "not-allowed"
+          ? "Compruebe el permiso del micrófono y la conexión HTTPS."
+          : "Dictado interrumpido. No se ha enviado nada.");
+      };
+      run.onresult = (ev) => {
+        if (run !== recognition || failed) return;
+        const parts = Array.from(ev.results);
+        const heard = parts.map(p => p[0].transcript.trim()).join(" ").trim();
+        transcript = parts.length && parts.every(p => p.isFinal) ? heard : "";
+        voiceNote(heard || "Escuchando…");
+      };
+      try { run.start(); } catch {
+        run.onerror({error: "start"});
+        run.onend();
+      }
     }
 
     function routineSummary(actions = {}) {
@@ -739,6 +804,7 @@
 
     document.getElementById("chat-form").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (listening) return;
       const text = inputEl.value.trim();
       if (!text && !pendingImage) return;
 
@@ -746,7 +812,6 @@
       if (btn.disabled) return;
       btn.disabled = true;
       document.getElementById("new-session-btn").disabled = true;
-      document.getElementById("mic-btn").disabled = true;
       inputEl.value = "";
       appendMsg("user", text || "[Análisis de imagen]");
 
@@ -761,6 +826,11 @@
       document.getElementById("image-input").value = "";
 
       resetAudioQueue();
+      const generation = audioGeneration;
+      const timing = speechTiming;
+      speechTiming = null;
+      if (timing) timing.generation = generation;
+      else voiceNote("");
       const bubble = createLiveBubble("neo", "▌");
       let bufferedText = "";
 
@@ -791,15 +861,17 @@
               if (!line.startsWith("data: ")) continue;
               const ev = JSON.parse(line.slice(6));
               if (ev.type === "delta") {
+                timingMark(timing, "answer");
                 bufferedText += ev.text;
                 bubble.setText(bufferedText);
               } else if (ev.type === "ack" && ev.text) {
+                if (timing) timing.ack = true;
                 if (!bufferedText) bubble.setText(`🗣️ ${ev.text}`);
               } else if (ev.type === "tool") {
                 bufferedText = "";
                 bubble.setText(`⚙️ ${ev.name}...`);
               } else if (ev.type === "audio" && ev.url) {
-                playStreamUrl(ev.url);
+                if (generation === audioGeneration) playStreamUrl(ev.url, timing);
               } else if (ev.type === "done") {
                 bubble.setText(ev.reply || bufferedText);
                 const toolsMeta = ev.tools_used?.length
@@ -819,7 +891,6 @@
       } finally {
         btn.disabled = false;
         document.getElementById("new-session-btn").disabled = false;
-        document.getElementById("mic-btn").disabled = false;
         await refreshAll();
       }
     });

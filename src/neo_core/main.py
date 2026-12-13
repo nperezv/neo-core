@@ -748,9 +748,15 @@ def create_app(
                 await queue.put({"type": "delta", "text": delta})
                 if wants_voice and not voice.announced:
                     sentence_buf += voice.unspoken(delta)
+                    # A complete short reply lets the synthesizer shape the whole utterance.
+                    # During incremental generation, never separate a vocative at a comma.
+                    if voice.finalized and len(sentence_buf) <= 480:
+                        await _push_voice_segment(sentence_buf)
+                        sentence_buf = ""
+                        return
                     ready, sentence_buf = split_ready_sentences(
                         sentence_buf,
-                        allow_clause_break=not turn_audio.started,
+                        min_chars=90,
                     )
                     for segment in ready:
                         await _push_voice_segment(segment)

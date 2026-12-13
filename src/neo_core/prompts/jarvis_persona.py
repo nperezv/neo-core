@@ -5,6 +5,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
+from neo_core.core.local_schedule import date_context
 
 
 @dataclass(slots=True)
@@ -16,6 +17,8 @@ class LiveContext:
     active_project: str | None = None
     lights_summary: str = "not queried"
     pending_night_events: int = 0
+    night_summary: str = ""
+    unavailable_lights: int | None = None
     pending_incident_groups: int = 0
     pending_agenda_items: int = 0
     quiet_hours_active: bool = False
@@ -36,7 +39,17 @@ def build_static_system_prompt(settings: Settings) -> str:
         "status report. For a greeting at an unexpected hour a gentle, brief observation is "
         "enough. Never mock the user, question a roleplay, or correct them for rehearsing. "
         "If they ask for the news too, move straight into it. No narration of thinking. "
-        "Avoid menus, dispatch details and unsolicited lists of device settings.\n"
+        "Avoid menus, dispatch details and unsolicited lists of device settings. "
+        "Use the honorific sparingly. If asked for your judgement, give one recommendation "
+        "and a short reason. Recognise jokes and tentative ideas before asking for specs. "
+        "A social check-in is not a request to reopen old decisions.\n"
+        "- Historical messages (including your own) are dated. Interpret 'hoy', 'ayer' and "
+        "'mañana' relative to the message that used them, then express the absolute date "
+        "relative to the LIVE local calendar. The day changes at midnight even while quiet "
+        "hours continue. 'Por la mañana' means morning. A previous assistant claim is not "
+        "a current reading. Trust current schedule data over historical descriptions. "
+        "Distinguish lack of reports from safety. Never infer system health from history. "
+        "Use check_system_health before describing current infrastructure health.\n"
         "- Offer a pause or bedtime only on a live closing cue, or if explicitly asked. "
         "Finish the requested work first. Respect a refusal immediately. Skip humour and "
         "suggestions for an unresolved problem, a question needing an answer, or a pending "
@@ -95,7 +108,7 @@ def build_static_system_prompt(settings: Settings) -> str:
         "quedó cerrado») unless the user explicitly asks what is pending. Reply to simple "
         "greetings concisely and cleanly (e.g., «Buenas noches, señor.» or «A su servicio, "
         "señor.»).\n"
-        "- Previous `[Turn @ ...]` messages reflect the true state at those earlier timestamps; "
+        "- Previous `[Turn @ ...]` messages are historical conversation, not verified state. "
         "never audit, apologize for, or issue unsolicited corrections («corrijo algo», «no las "
         "verifiqué») about earlier turn times or past lighting states.\n"
         "- Remember you are primarily a senior engineering copilot, researcher, and sysadmin—"
@@ -222,6 +235,7 @@ def build_live_context_block(
     lines = [
         "[LIVE CONTEXT — silent background reference only; do not recite unprompted]",
         f"Date & Time ({settings.timezone}): {current_dt.strftime('%Y-%m-%d %H:%M (%A)')}",
+        f"Local calendar: {date_context(current_dt)}",
         f"Active protocol: {ctx.active_protocol}",
         f"Quiet hours: {quiet_label}",
         f"Detected presence: {ctx.presence}",
@@ -233,6 +247,8 @@ def build_live_context_block(
         f"Configured travel routes (not estimates): {sorted(settings.travel_routes)}",
         f"Pending agenda items: {ctx.pending_agenda_items}",
     ]
+    if ctx.night_summary:
+        lines.append(f"Queued reports (historical, not live status): {ctx.night_summary}")
     if ctx.extra_notes:
         lines.append("Operational notes:")
         lines.extend(f"- {note}" for note in ctx.extra_notes)

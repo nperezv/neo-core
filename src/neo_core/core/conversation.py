@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 
 from neo_core.config import Settings
+from neo_core.core.local_schedule import local_datetime
 from neo_core.core.protocols import is_quiet_time
 
 
@@ -78,6 +79,8 @@ class Intent:
     dismiss: bool
     more: bool
     speaker_request: bool
+    night_review: bool
+    asks_advice: bool
 
     @classmethod
     def read(cls, text: str) -> "Intent":
@@ -90,7 +93,12 @@ class Intent:
                 r"\b(alarma|despertador|despiertame|recuerdame|recordatorio|avisame|rutina)\b", msg
             )
         )
-        work = bool(_WORK.search(msg))
+        retrospective = re.search(
+            r"\b(en que (?:hemos|estuvimos|estabamos)|que hemos (?:hecho|terminado|avanzado)|"
+            r"que (?:nos )?queda pendiente|repaso de lo trabajado)\b",
+            msg,
+        )
+        work = bool(_WORK.search(msg)) and not retrospective
         return cls(
             greeting=greeting,
             social_only=bool(start) and remainder in {"", "neo", "senor", "muchas gracias"},
@@ -125,6 +133,20 @@ class Intent:
                 )
             ),
             speaker_request=bool(re.search(r"\b(altavoz|altavoces|anuncia|por megafonia)\b", msg)),
+            night_review=bool(
+                re.search(
+                    r"\b(como (?:llevamos|va) la noche|antes de acostarme|puedo dormir "
+                    r"tranquil[oa]|algo (?:en casa )?que deba preocuparme)\b",
+                    msg,
+                )
+            ),
+            asks_advice=bool(
+                re.search(
+                    r"\b(que (?:me )?(?:recomiendas|aconsejas|opinas|crees|harias)|"
+                    r"crees que|que deberiamos|hemos trabajado bastante)\b",
+                    msg,
+                )
+            ),
         )
 
 
@@ -135,10 +157,9 @@ def next_event(now: datetime, agenda: list[dict]) -> datetime | None:
         if item.get("kind") != "event" or (item.get("actions") or {}).get("paused"):
             continue
         try:
-            due = datetime.fromisoformat(str(item.get("due_at")))
+            local = local_datetime(item.get("due_at"), now)
         except ValueError:
             continue
-        local = due.astimezone(now.tzinfo) if due.tzinfo else due.replace(tzinfo=now.tzinfo)
         if now < local <= now + timedelta(hours=14) and local.time() != time():
             upcoming.append(local)
     return min(upcoming, default=None)
@@ -206,6 +227,7 @@ class Conversation:
             or protocol != "standard"
             or stamp < state["focus_until"]
             or intent.scheduling
+            or intent.night_review
             or intent.social_only
             or intent.speaker_request
             or intent.briefing
@@ -234,9 +256,7 @@ class Conversation:
     def guidance(self) -> str:
         """Trusted situational facts for the existing model, never a second generation."""
         now = self.now
-        notes = [
-            f"Local daypart: {daypart(now)}. Tomorrow is {(now + timedelta(days=1)):%Y-%m-%d}."
-        ]
+        notes = [f"Local daypart: {daypart(now)}."]
         if self.enabled and self.activity["work"]:
             elapsed = int((now.timestamp() - self.activity["since"]) / 60)
             notes.append(
@@ -249,7 +269,19 @@ class Conversation:
                 notes.append("The user switched projects. Keep previous project details private.")
         if self.intent.greeting:
             notes.append("Respond naturally to the greeting. Avoid stock processing phrases.")
-        if self.returning and self.intent.greeting:
+        if self.intent.night_review:
+            notes.append(
+                "Night check-in. Answer briefly about fresh observations and queued reports. "
+                "Never revive old agenda or project decisions. Only mention an alarm if "
+                "explicitly asked or if current data shows a specific problem affecting it. "
+                "Never guarantee safety, successful playback or the health of unqueried systems."
+            )
+        if self.intent.asks_advice:
+            notes.append(
+                "The user is asking for your judgement. Take a position instead of offering a "
+                "menu or asking the user to decide. A request for advice is not approval."
+            )
+        if self.returning and self.intent.social_only and not self.intent.night_review:
             notes.append(
                 "First morning interaction after a work session. If the CURRENT history contains "
                 "a concrete unfinished task, offer to resume it in one line. No invented handover."
@@ -274,6 +306,26 @@ class Conversation:
         else:
             notes.append("No unsolicited rest suggestion this turn.")
         return " ".join(notes)
+
+    @staticmethod
+    def verify_night_review(reply: str, queued_summary: str, unavailable: int | None) -> str:
+        """A turn without inspection tools cannot certify safety or live server health."""
+        if not re.search(
+            r"\b(puede dormir tranquil[oa]|no afecta a la seguridad|"
+            r"todo (?:esta|sigue) (?:bien|en orden)|"
+            r"(?:servidor|contenedores|sistemas) (?:estan?|siguen?) "
+            r"(?:bien|sanos?|operativos?|en orden|estables?))\b",
+            words(reply),
+        ):
+            return reply
+        parts = [queued_summary]
+        if unavailable is None:
+            parts.append("No tengo una lectura actual de las luces.")
+        elif unavailable == 1:
+            parts.append("Ahora mismo hay una luz que no responde.")
+        elif unavailable:
+            parts.append(f"Ahora mismo hay {unavailable} luces que no responden.")
+        return " ".join(parts)
 
     def finish(
         self, reply: str, tools: list[str], *, allow_cue: bool, switched: bool = False

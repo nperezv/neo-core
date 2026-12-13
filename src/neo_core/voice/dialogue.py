@@ -104,6 +104,7 @@ class VoiceTurn:
     opening: str = ""
     announced: bool = False
     attempted: bool = False
+    finalized: bool = False
 
     @property
     def speaker(self) -> bool:

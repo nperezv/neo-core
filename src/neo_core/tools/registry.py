@@ -15,6 +15,7 @@ from neo_core.config import Settings
 from neo_core.core.conversation import words
 from neo_core.core.day_plan import day_plan
 from neo_core.core.incident_digest import spoken_incidents, summarize_events
+from neo_core.core.local_schedule import local_datetime
 from neo_core.core.projects import normalize_project_slug, project_history_session
 from neo_core.core.protocols import (
     ConfirmationRequiredError,
@@ -102,14 +103,9 @@ class TurnReadings:
             due = None
             if row.get("due_at"):
                 try:
-                    due = datetime.fromisoformat(str(row["due_at"]))
+                    due = local_datetime(row["due_at"], self.now)
                 except ValueError:
                     continue
-                due = (
-                    due.astimezone(self.now.tzinfo)
-                    if due.tzinfo
-                    else due.replace(tzinfo=self.now.tzinfo)
-                )
                 if due < self.now:
                     continue
             items.append(

@@ -430,8 +430,10 @@ def test_chat_stream_sse_joins_multi_sentence_audio_and_casts_early(monkeypatch)
     async def fake_stream(messages, **kwargs):
         cb = kwargs.get("on_text_delta")
         parts = [
-            "Buenas noches, señor. Todos ",
-            "los sistemas están listos. ",
+            "Buenas noches, señor. He terminado la revisión de los equipos del laboratorio "
+            "y ya tengo el informe de esta noche. ",
+            "Todos los sistemas están listos y los servicios que quería comprobar "
+            "han respondido durante la última prueba. ",
             "Luces comprobadas.",
         ]
         for p in parts:
@@ -466,6 +468,7 @@ def test_chat_stream_sse_joins_multi_sentence_audio_and_casts_early(monkeypatch)
 
         audio_events = [ev for ev in events if ev["type"] == "audio"]
         assert len(audio_events) == 1
+        assert types.index("audio") < max(i for i, t in enumerate(types) if t == "delta")
         stream_url = audio_events[0]["url"]
         assert stream_url.startswith("/v1/voice/clips/turn_")
 

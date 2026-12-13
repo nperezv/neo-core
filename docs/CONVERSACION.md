@@ -32,6 +32,16 @@ Un saludo breve espera la respuesta directa. Si el saludo incluye una consulta q
 
 El resumen y la consulta del tiempo comparten una lectura meteorológica por turno. A partir de las 20:00, el resumen puede adelantar la previsión de mañana. Si preguntas por hoy, la previsión conserva la fecha de hoy. Para consultar calendarios externos y rutas está disponible la planificación del día.
 
+## Comprobar el cambio de día
+
+NEO fecha ambos lados del historial al presentarlos al modelo. Al consultar planes usa la zona horaria configurada y calcula la siguiente hora de cada alarma activa. Las marcas de descanso pueden durar toda la noche, pero **el día de la agenda cambia a las 00:00**.
+
+Prueba con una alarma que ya esté programada. Pregunta «¿Qué día y a qué hora tengo la próxima alarma?» antes y después de medianoche. Para una alarma del domingo a las 08:30, el sábado a las 23:50 debería decir «mañana, domingo» y el domingo a las 00:01, «hoy, domingo». La prueba solo necesita consultas.
+
+Una cita y su recordatorio pueden compartir hora. La cita guarda el compromiso y el recordatorio gestiona el aviso. Una alarma programada tampoco certifica que el altavoz vaya a sonar.
+
+Las respuestas breves que ya están completas pasan juntas al sintetizador. Las respuestas largas se dividen por frases para que la voz pueda comenzar mientras se genera el resto. Al escuchar «Por mi parte, no hay nada urgente en curso, señor», comprueba si el tratamiento suena unido a la frase.
+
 ## Ajustes opcionales
 
 Se pueden cambiar en `.env` y recrear el servicio `neo-core`. El valor `false` en la primera variable desactiva los consejos de descanso.

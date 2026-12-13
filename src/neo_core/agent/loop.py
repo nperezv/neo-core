@@ -15,7 +15,8 @@ from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
 from neo_core.core.conversation import Conversation, Intent
-from neo_core.core.incident_digest import summarize_events
+from neo_core.core.incident_digest import spoken_incidents, summarize_events
+from neo_core.core.local_schedule import ScheduleContext
 from neo_core.core.projects import project_history_session
 from neo_core.core.protocols import ProtocolManager
 from neo_core.core.routine_receipts import RoutineReply
@@ -105,6 +106,13 @@ _ROUTINE_REPLY_TOOLS = frozenset(
         "list_agenda_items",
     }
 )
+_PLANNING_RE = re.compile(
+    r"\b(hoy|mañana|ayer|lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|"
+    r"esta noche|la noche|hora|acostarme|dormir|"
+    r"pendientes?|compromisos?|citas?|reuni[oó]n|duplicad[oa]s?|"
+    r"[uú]ltimamente|qu[eé] hacemos ahora)\b",
+    re.I,
+)
 
 
 def _safe_tool_payload(output: str) -> dict[str, Any]:
@@ -176,18 +184,22 @@ class NeoAgent:
             first_name=self._settings.user_name.strip().partition(" ")[0],
         )
 
-    async def _gather_live_context(self, now: datetime) -> tuple[LiveContext, list[dict]]:
+    async def _gather_live_context(
+        self, now: datetime, *, night_review: bool
+    ) -> tuple[LiveContext, list[dict]]:
         quiet = self._protocols.effective_quiet_hours(
             now.time(),
             self._settings.quiet_hours_start,
             self._settings.quiet_hours_end,
         )
         lights_summary = "not configured"
+        unavailable_lights = None
         if self._ha is not None:
             try:
                 snapshot = await self._ha.get_lights_snapshot()
                 on_names = [s.entity_id.split(".", 1)[-1] for s in snapshot if s.state == "on"]
                 unavail = [s.entity_id for s in snapshot if s.state in {"unavailable", "unknown"}]
+                unavailable_lights = len(unavail)
                 if not on_names and not unavail:
                     lights_summary = "all off"
                 else:
@@ -201,6 +213,7 @@ class NeoAgent:
                 lights_summary = "error querying Home Assistant"
 
         queued_events = await self._store.get_queued_events(limit=200)
+        digest = summarize_events(queued_events)
         pending_agenda = await self._store.list_agenda_items(status="pending", limit=50)
         presence = (
             "away"
@@ -214,16 +227,18 @@ class NeoAgent:
             presence=presence,
             lights_summary=lights_summary,
             pending_night_events=len(queued_events),
-            pending_incident_groups=summarize_events(queued_events)["distinct"],
+            pending_incident_groups=digest["distinct"],
+            night_summary=(
+                spoken_incidents(digest, self._settings.light_targets) if night_review else ""
+            ),
+            unavailable_lights=unavailable_lights,
             pending_agenda_items=len(pending_agenda),
             quiet_hours_active=quiet,
         ), pending_agenda
 
     def _format_history_message(self, row: dict[str, Any]) -> str:
-        """Stamp historical user turns with their local time so state shifts read coherently."""
+        """Date both sides of the exchange without modifying the stored conversation."""
         content = str(row.get("content", ""))
-        if row.get("role") != "user":
-            return content
         raw_ts = row.get("created_at")
         if not raw_ts:
             return content
@@ -283,7 +298,9 @@ class NeoAgent:
         )
         static_prompt = build_static_system_prompt(self._settings)
         now = voice.now
-        live_ctx, agenda = await self._gather_live_context(now)
+        live_ctx, agenda = await self._gather_live_context(
+            now, night_review=voice.intent.night_review
+        )
         interactive = channel != "background" and not private_mode
         previous = {}
         if interactive:
@@ -324,6 +341,22 @@ class NeoAgent:
                 "Pending one-time lighting and briefing suggestion. On acceptance use "
                 "manage_routine apply_suggestion confirmed=true. Do not save it yet."
             )
+        schedule = None
+        routine_turn = bool(_ROUTINE_TURN_RE.search(user_text))
+        if channel != "background" and (
+            routine_turn
+            or voice.intent.briefing
+            or voice.intent.night_review
+            or _PLANNING_RE.search(user_text)
+            or conversation.cue
+        ):
+            try:
+                alarms = await self._store.list_wake_schedules(enabled_only=True)
+            except Exception:
+                logger.warning("Alarm snapshot unavailable")
+                alarms = None
+            schedule = ScheduleContext.read(now, alarms, agenda)
+            live_ctx.extra_notes.append(schedule.guidance())
         live_ctx.extra_notes.append(conversation.guidance())
         if voice.guidance():
             live_ctx.extra_notes.append(voice.guidance())
@@ -358,14 +391,17 @@ class NeoAgent:
         verified = RoutineReply(self._settings)
         # Do not let speculative numbers reach the speech synthesizer before tool results.
         hold_speech = bool(
-            _ROUTINE_TURN_RE.search(user_text)
+            routine_turn
+            or (schedule and (schedule.alarms or schedule.agenda))
             or (recent and len(user_text.split()) <= 16)
             or conversation.cue
             or voice.intent.greeting
+            or voice.intent.night_review
             or voice.intent.speaker_request
             or voice.intent.briefing
         )
         action_failed = False
+        schedule_changed = False
         streamed_text = False
 
         async def _forward_delta(delta: str) -> None:
@@ -427,6 +463,19 @@ class NeoAgent:
                     is_err = True
                 else:
                     tools_used.append(tc.name)
+                    schedule_changed |= tc.name in {
+                        "create_agenda_item",
+                        "close_agenda_item",
+                        "schedule_wake_up",
+                    } or (
+                        tc.name == "manage_routine"
+                        and tc.arguments.get("action")
+                        not in {
+                            "list",
+                            "preferences",
+                            "deliveries",
+                        }
+                    )
                     if on_tool_start is not None:
                         await on_tool_start(tc.name, tc.arguments)
                     if tc.name == "speak_on_speaker":
@@ -465,6 +514,19 @@ class NeoAgent:
 
         end_project = (await self._store.project_session(session_id)).get("project")
         final_text = verified.render(final_text, tools_used)
+        if voice.intent.night_review and not tools_used and not action_failed:
+            final_text = conversation.verify_night_review(
+                final_text, live_ctx.night_summary, live_ctx.unavailable_lights
+            )
+        if (
+            schedule
+            and not verified.saved
+            and not voice.attempted
+            and not streamed_text
+            and not action_failed
+            and not schedule_changed
+        ):
+            final_text = schedule.verify(final_text, night_review=voice.intent.night_review)
         final_text = conversation.finish(
             final_text,
             tools_used,
@@ -475,6 +537,7 @@ class NeoAgent:
             and self._protocols.active_protocol == "standard",
         )
         final_text = voice.reconcile(final_text)
+        voice.finalized = True
         if on_text_delta and hold_speech and final_text:
             prefix = "\n" if streamed_text and not final_text.startswith("\n") else ""
             await on_text_delta(prefix + final_text)

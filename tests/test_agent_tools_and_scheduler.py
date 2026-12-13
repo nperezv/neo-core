@@ -129,7 +129,7 @@ async def test_tools_night_events_wake_schedule_and_morning_briefing(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_agent_stamps_historical_user_turns_with_local_time(monkeypatch) -> None:
+async def test_agent_stamps_both_sides_of_history_with_local_time(monkeypatch) -> None:
     cfg = Settings(llm_api_key="sk-ant-test", ha_token="", timezone="Europe/Madrid")
     store = InMemoryStore(timezone="Europe/Madrid")
     protocols = ProtocolManager()
@@ -140,6 +140,7 @@ async def test_agent_stamps_historical_user_turns_with_local_time(monkeypatch) -
     await store.append_message("s_hist", "user", "hola Neo")
     store.chat_history[0]["created_at"] = "2026-12-11T13:34:00+00:00"
     await store.append_message("s_hist", "assistant", "Buenas tardes, señor. Son las 14:34.")
+    store.chat_history[1]["created_at"] = "2026-12-11T13:34:12+00:00"
 
     captured_messages = []
 
@@ -159,4 +160,7 @@ async def test_agent_stamps_historical_user_turns_with_local_time(monkeypatch) -
     assert captured_messages[0].role == "user"
     assert captured_messages[0].text == "[Turn @ 2026-12-11 14:34]\nhola Neo"
     assert captured_messages[1].role == "assistant"
-    assert captured_messages[1].text == "Buenas tardes, señor. Son las 14:34."
+    assert captured_messages[1].text == (
+        "[Turn @ 2026-12-11 14:34]\nBuenas tardes, señor. Son las 14:34."
+    )
+    assert store.chat_history[1]["content"] == "Buenas tardes, señor. Son las 14:34."

@@ -3,6 +3,7 @@
 import asyncio
 import json
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from zoneinfo import ZoneInfo
 
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 from neo_core.agent.loop import NeoAgent
 from neo_core.config import Settings
 from neo_core.core.conversation import Conversation, Intent
+from neo_core.core.local_schedule import ScheduleContext, date_context, next_alarm
 from neo_core.core.protocols import ProtocolManager
 from neo_core.db.store import InMemoryStore
 from neo_core.llm.router import LLMResponse, LLMRouter, TokenUsage, ToolCall
@@ -86,6 +88,125 @@ def test_long_session_requires_real_work_and_resets_after_idle():
     assert not idle.cue and idle.activity["work"] == 0
 
 
+async def test_midnight_reanchors_alarms_and_agenda_without_mutating_the_history():
+    store = InMemoryStore()
+    await store.create_wake_schedule(MORNING.time(), one_shot_date=MORNING.date())
+    meeting = MORNING + timedelta(hours=2)
+    for kind in ("event", "reminder"):
+        await store.create_agenda_item(kind, "Consejo privado", meeting)
+    captures = []
+    answer = "La alarma de mañana a las 08:30 está programada."
+    agent = make_agent(store, LATE, answer, captures)
+    store._now = lambda: agent._now()
+    received = []
+
+    async def collect(text):
+        received.append(text)
+
+    try:
+        before = await agent.chat("¿A qué hora está la alarma?", session_id="hud")
+        assert before.text == answer
+        assert "mañana (domingo 2026-12-13) 08:30" in captures[-1][-1].text
+        agent._now = lambda: LATE + timedelta(minutes=11)
+        after = await agent.chat(
+            "¿En qué hemos estado trabajando últimamente?", session_id="hud", on_text_delta=collect
+        )
+        current = captures[-1][-1].text
+        assert captures[-1][-2].text == f"[Turn @ 2026-12-12 23:50]\n{answer}"
+        assert "hoy (domingo 2026-12-13) 08:30" in current
+        assert "mañana (lunes 2026-12-14)" in current
+        assert "event hoy (domingo 2026-12-13) 10:30" in current
+        assert "reminder hoy (domingo 2026-12-13) 10:30" in current
+        assert "Consejo privado" not in current
+        assert after.text == "La alarma de hoy a las 08:30 está programada."
+        assert received == [after.text]
+        assert store.chat_history[1]["content"] == answer
+        assert store.chat_history[-1]["content"] == after.text
+        assert len(await store.list_wake_schedules()) == 1
+        assert len(await store.list_agenda_items()) == 2
+    finally:
+        await agent._router.close()
+
+
+def test_local_calendar_year_rollover_and_weekly_wakes():
+    assert "mañana (viernes 2027-01-01)" in date_context(LATE.replace(day=31))
+    after_midnight = LATE + timedelta(minutes=12)
+    weekly = {"enabled": True, "days_of_week": [7], "wake_time": "08:30:00"}
+    assert next_alarm(weekly, LATE) == MORNING
+    assert next_alarm(weekly, after_midnight) == MORNING
+    assert next_alarm(weekly, MORNING + timedelta(minutes=1)) == MORNING + timedelta(days=7)
+    assert next_alarm(dict(weekly, enabled=False), LATE) is None
+    assert next_alarm(dict(weekly, actions={"paused": True}), LATE) is None
+    once = dict(weekly, one_shot_date="2026-12-13", days_of_week=[1, 2, 3])
+    assert next_alarm(once, LATE) == MORNING
+    assert next_alarm(once, MORNING + timedelta(minutes=1)) is None
+    once["last_triggered_at"] = "2026-12-12T23:01:00+00:00"
+    assert next_alarm(once, after_midnight) is None
+    skipped = datetime(2026, 3, 29, 1, 25, tzinfo=TZ)
+    assert next_alarm(dict(weekly, one_shot_date="2026-03-29", wake_time="02:30"), skipped) is None
+
+
+def test_ambiguous_or_unavailable_alarms_leave_relative_language_untouched():
+    now = LATE + timedelta(minutes=12)
+    today = ScheduleContext(now, (MORNING,), (), True)
+    text = "La alarma de mañana a las 08:30 está programada."
+    assert (
+        ScheduleContext(now, (MORNING, MORNING + timedelta(days=1)), (), True).verify(text) == text
+    )
+    assert ScheduleContext.read(now, None, []).verify(text) == text
+    for phrase in [
+        "¿Cambio la alarma de mañana?",
+        "Ayer pidió la alarma de mañana.",
+        "La alarma de mañana a las 09:00 está pendiente.",
+        "La alarma de las ocho de la mañana está activa.",
+        "No hay alarma para mañana.",
+        "Le sugiero programar la alarma para mañana.",
+        "Si deja la alarma de mañana, le aviso.",
+    ]:
+        assert today.verify(phrase) == phrase
+
+
+def test_daily_wake_and_distinct_agenda_roles():
+    now = LATE + timedelta(minutes=15)
+    wake = {"enabled": True, "days_of_week": [6, 7, 1], "wake_time": "08:30:00"}
+    pair = [{"kind": kind, "due_at": "2026-12-13T09:30:00+00:00"} for kind in ("event", "reminder")]
+    schedule = ScheduleContext.read(now, [wake], pair)
+    assert schedule.alarms == (MORNING, MORNING + timedelta(days=1))
+    assert schedule.verify("La alarma de mañana está activa.") == "La alarma de mañana está activa."
+    assert schedule.verify("La alarma de hoy está activa.") == "La alarma de hoy está activa."
+    assert schedule.verify("No es una entrada duplicada.") == "No es una entrada duplicada."
+    stale = (
+        "Hemos estado con la agenda de mañana. No hay ningún proyecto abierto. "
+        "Sigue pendiente una entrada duplicada. Propongo cerrar el evento."
+    )
+    result = schedule.verify(stale)
+    assert "agenda de hoy" in result and "No hay ningún proyecto abierto." in result
+    assert result.count("10:30") == 1 and "cerrar" not in result and "duplicada" not in result
+    assert (
+        schedule.verify("Aquí estoy. Sigue pendiente esa entrada duplicada.", night_review=True)
+        == "Aquí estoy."
+    )
+    single = ScheduleContext(now, (MORNING,), (), True)
+    assert single.verify("La alarma de las 08:30 seguirá sonando.") == (
+        "La alarma de las 08:30 está programada."
+    )
+
+
+async def test_failed_alarm_read_and_night_review_are_explicit(monkeypatch):
+    store = InMemoryStore()
+    monkeypatch.setattr(store, "list_wake_schedules", AsyncMock(side_effect=RuntimeError))
+    captures = []
+    agent = make_agent(store, LATE, "No tengo avisos registrados.", captures)
+    try:
+        await agent.chat("Antes de acostarme, ¿puedo dormir tranquilo?")
+        context = captures[-1][-1].text
+        assert "Alarm status unavailable" in context
+        assert "Night check-in" in context
+        assert "Optional closing cue" not in context
+    finally:
+        await agent._router.close()
+
+
 async def test_project_switch_counts_without_copying_names_or_time_spent_chatting():
     store = InMemoryStore()
     captures = []
@@ -124,6 +245,50 @@ async def test_project_switch_counts_without_copying_names_or_time_spent_chattin
         assert "Atlas" not in str(captures[-1])
     finally:
         await agent._router.close()
+
+
+async def test_night_review_does_not_infer_safety_or_playback_from_empty_queue():
+    store = InMemoryStore()
+    await store.create_wake_schedule(MORNING.time(), one_shot_date=MORNING.date())
+    captures = []
+    answer = (
+        "Sí puede dormir tranquilo, señor. El servidor y los contenedores están bien. "
+        "No afecta a la seguridad y la alarma de las 08:30 seguirá sonando."
+    )
+    agent = make_agent(store, LATE + timedelta(minutes=12), answer, captures)
+    agent._ha = SimpleNamespace(
+        get_lights_snapshot=AsyncMock(
+            return_value=[
+                SimpleNamespace(entity_id=f"light.living_{n}", state="unavailable")
+                for n in range(3)
+            ]
+        )
+    )
+    deltas = []
+
+    async def receive(delta):
+        deltas.append(delta)
+
+    try:
+        reply = await agent.chat(
+            "Neo, antes de acostarme, ¿hay algo en casa que deba preocuparme "
+            "o puedo dormir tranquilo?",
+            on_text_delta=receive,
+        )
+        assert "3 luces que no responden" in reply.text
+        assert "incidencias pendientes" in reply.text
+        assert "seguridad" not in reply.text and "sonando" not in reply.text
+        assert deltas == [reply.text] == [store.chat_history[-1]["content"]]
+        assert "hoy (domingo 2026-12-13) 08:30" in captures[-1][-1].text
+    finally:
+        await agent._router.close()
+
+
+def test_night_review_keeps_the_actual_incident_and_ordinary_greetings():
+    check = Conversation.verify_night_review
+    report = "Hay una incidencia de red pendiente."
+    assert check("Todo está bien.", report, 0) == report
+    assert check("Aquí estoy.", report, 0) == "Aquí estoy."
 
 
 @pytest.mark.parametrize(
@@ -338,6 +503,28 @@ def test_slow_greeting_continues_in_same_cast_and_same_text(monkeypatch):
         assert c.store.chat_history[-1]["content"] == events[-1]["reply"]
         c.dispatch_clip_cast.assert_called_once()
         c.dispatch_house_speaker.assert_not_called()
+
+
+def test_voice_keeps_vocative_with_sentence_and_uses_verified_date(monkeypatch):
+    store = InMemoryStore()
+    asyncio.run(store.create_wake_schedule(MORNING.time(), one_shot_date=MORNING.date()))
+    synth = Synth()
+    synth.synthesize_mp3 = AsyncMock(wraps=synth.synthesize_mp3)
+    app = create_app(config(), store=store, synthesizer=synth, enable_background=False)
+    answer = (
+        "Por mi parte, no hay nada urgente en curso, señor. "
+        "La alarma de mañana está programada para las 08:30."
+    )
+    with TestClient(app) as client:
+        c, _ = chat_case(monkeypatch, app, now=LATE + timedelta(minutes=11), answer=answer)
+        events = sse(client, "Neo, ¿qué hacemos ahora?")
+        expected = answer.replace("de mañana", "de hoy")
+        assert events[-1]["reply"] == expected
+        urls = [e["url"] for e in events if e["type"] == "audio"]
+        assert len(urls) == 1
+        assert client.get(urls[0]).content.decode() == expected
+        synth.synthesize_mp3.assert_awaited_once()
+        c.dispatch_clip_cast.assert_called_once()
 
 
 def test_slow_greeting_respects_personalized_salutation(monkeypatch):

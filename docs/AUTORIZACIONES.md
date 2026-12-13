@@ -1,5 +1,11 @@
 # NEO Mark II · Aprobaciones de acciones
 
+Si has vinculado [NEO Voz para Windows](VOZ_PERSONAL.md), las acciones que requieren confirmación se revisan en ese PC. El cliente compara tu voz y una frase aleatoria antes de enviar la decisión. Telegram deja de recibir peticiones de aprobación. Las órdenes directas mantienen su política habitual. Si cierras la ventana, las autorizaciones pendientes caducan. No se cambia automáticamente a otro canal.
+
+El panel recibe el estado y el resultado en el navegador que hizo la petición. El comprobante se conserva cinco minutos en memoria. Si la prueba del sandbox produce un número, incluye el resultado y el código de salida. El texto arbitrario se omite para reducir la exposición de datos. Una consulta sobre la aprobación pendiente no crea otra petición.
+
+## Comportamiento sin PC vinculado
+
 Una orden hablada inicia la petición. El servidor decide si hace falta una confirmación. Claude puede proponer una acción y sus parámetros. El servidor retira el campo `confirmed` del esquema del modelo, descarta cualquier valor que llegue en la llamada y evalúa cada herramienta ofrecida. Si una tanda contiene operaciones protegidas se detiene antes de ejecutarla. Las herramientas nuevas requieren al propietario hasta que se clasifiquen.
 
 | Petición de ejemplo | Qué sucede |

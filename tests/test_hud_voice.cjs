@@ -35,6 +35,28 @@ function setup() {
   };
 }
 
+test("el panel recibe una sola vez el resultado de una autorización externa", async () => {
+  const {env} = setup();
+  const receipts = new Map();
+  const messages = [];
+  env.sessionStorage = {
+    getItem: key => receipts.get(key),
+    setItem: (key, value) => receipts.set(key, value),
+  };
+  env.appendMsg = (who, message) => messages.push([who, message]);
+  let state = {waiting: true};
+  env.fetch = async url => {
+    assert.equal(url, "/v1/approvals/status?session_id=hud_main");
+    return {ok: true, json: async () => state};
+  };
+  await env.checkApproval();
+  assert.deepEqual(messages, []);
+  state = {waiting: false, receipt: "once", message: "El resultado es 4."};
+  await env.checkApproval();
+  await env.checkApproval();
+  assert.deepEqual(messages, [["neo", "El resultado es 4."]]);
+});
+
 test("un sí parcial nunca se envía, incluso si hay dos eventos finales", () => {
   const t = setup();
   const r = t.start();

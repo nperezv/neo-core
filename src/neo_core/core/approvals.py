@@ -14,9 +14,11 @@ from typing import TYPE_CHECKING
 
 from neo_core.config import Settings
 from neo_core.core.conversation import words
+from neo_core.core.projects import project_history_session
 from neo_core.core.routine_receipts import describe_time
 from neo_core.core.routines import PREFS_SCOPE, describe, local_dt, reference
 from neo_core.llm.router import ToolCall, ToolDefinition
+from neo_core.voice.pair import OwnerDevice
 
 if TYPE_CHECKING:
     from neo_core.tools.registry import ToolRegistry
@@ -149,12 +151,13 @@ class Proposal:
     key: str
     origin: Origin
     expires: float
-    owner: int | None
+    owner: int | str | None
     tool: str
     arguments: str
     snapshot: dict
     label: str
     kind: str
+    challenge: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +263,9 @@ class Approvals:
         self.pending: dict[str, Proposal] = {}
         self.notify: Callable[[int, str, str], Awaitable[None]] | None = None
         self._commit = asyncio.Lock()
+        self.device = OwnerDevice(cfg)
+        self.receipts: dict[Origin, tuple[float, str, Decision]] = {}
+        self.running: set[Origin] = set()
 
     @property
     def owner(self) -> int | None:
@@ -270,9 +276,68 @@ class Approvals:
         return chosen if chosen in allowed else None
 
     def _expire(self):
+        for origin, (until, _, _) in list(self.receipts.items()):
+            if self.clock() >= until:
+                self.receipts.pop(origin, None)
+        identity = self.device.identity if self.pending else None
         for key, p in list(self.pending.items()):
-            if self.clock() >= p.expires:
+            changed = (p.owner if p.challenge else None) != identity
+            if changed or self.clock() >= p.expires:
                 self.pending.pop(key, None)
+                if p.owner:
+                    self._remember(
+                        p.origin,
+                        Decision(
+                            "Cambió la vinculación. Solicite la operación de nuevo."
+                            if changed
+                            else "La solicitud caducó sin ejecutarse."
+                        ),
+                    )
+
+    def _remember(self, origin: Origin, decision: Decision):
+        if len(self.receipts) >= 128:
+            self.receipts.pop(next(iter(self.receipts)))
+        self.receipts[origin] = (self.clock() + 300, secrets.token_hex(12), decision)
+
+    def status(self, origin: Origin) -> dict:
+        self._expire()
+        receipt = self.receipts.get(origin)
+        waiting = any(p.origin == origin and p.owner for p in self.pending.values())
+        return {
+            "waiting": waiting or origin in self.running,
+            "receipt": receipt[1] if receipt else None,
+            "message": receipt[2].message if receipt else None,
+        }
+
+    def voice_requests(self) -> list[dict]:
+        self._expire()
+        identity = self.device.identity
+        if not identity:
+            return []
+        return [
+            {
+                "ticket": p.key,
+                "challenge": p.challenge,
+                "label": p.label,
+                "channel": p.origin.channel,
+                "project": p.snapshot.get("project_slug") or "general",
+                "ttl": max(0, int(p.expires - self.clock())),
+            }
+            for p in self.pending.values()
+            if p.owner == identity and p.challenge
+        ]
+
+    async def on_device(self, ticket: str, challenge: str, accept: bool) -> Decision:
+        self._expire()
+        p = self.pending.get(ticket)
+        if (
+            not p
+            or not p.challenge
+            or p.owner != self.device.identity
+            or not secrets.compare_digest(p.challenge, challenge)
+        ):
+            return Decision("La solicitud ya no está disponible en este equipo.")
+        return await self._settle(p, accept)
 
     async def _resolve(self, origin: Origin, tool: str, args: dict) -> tuple[dict, str, str]:
         project = (await self.store.project_session(origin.session)).get("project") or {}
@@ -364,25 +429,41 @@ class Approvals:
         self._expire()
         if origin.channel == "background":
             return Decision("La tarea requiere aprobación. Pídame el cambio directamente.")
+        if origin in self.running:
+            return Decision("Ya estoy ejecutando la operación autorizada. No la repetiré.")
+        existing = [p for p in self.pending.values() if p.origin == origin and p.owner]
+        if existing:
+            return self._waiting(existing[0])
         if len(calls) > 5 or len(self.pending) + len(calls) > 100:
             return Decision("Hay demasiados cambios pendientes. Pídame uno cada vez.")
         prepared = []
         try:
+            pc = self.device.identity
+            if (
+                pc
+                and origin.channel == "telegram"
+                and (not self.owner or origin.device != f"tg:{self.owner}")
+            ):
+                return Decision("Solo el propietario puede proponer este cambio por Telegram.")
             for call in calls:
                 args = deepcopy(call.arguments)
                 args.pop("confirmed", None)
                 owner_only = protection(call.name, args) == "owner" or not origin.device
-                if owner_only and self.tools._protocols.current_spec.private_mode:
+                if owner_only and not pc and self.tools._protocols.current_spec.private_mode:
                     return Decision(
                         "El modo privado bloquea el envío de aprobaciones a Telegram. "
                         "No he ejecutado el cambio."
                     )
-                owner = self.owner if owner_only else None
-                if owner_only and (
-                    not owner
-                    or not self.notify
-                    or not self.cfg.telegram_configured
-                    or (origin.channel == "telegram" and origin.device != f"tg:{owner}")
+                owner = pc or (self.owner if owner_only else None)
+                if (
+                    owner_only
+                    and not pc
+                    and (
+                        not owner
+                        or not self.notify
+                        or not self.cfg.telegram_configured
+                        or (origin.channel == "telegram" and origin.device != f"tg:{owner}")
+                    )
                 ):
                     return Decision(
                         "No puedo solicitar la autorización del propietario por Telegram. "
@@ -400,6 +481,11 @@ class Approvals:
                         snap,
                         label,
                         kind,
+                        "".join(
+                            secrets.SystemRandom().sample("0123456789abcdefghijklmnopqrstuv", 4)
+                        )
+                        if pc
+                        else "",
                     )
                 )
         except Exception:
@@ -408,9 +494,10 @@ class Approvals:
                 "Revise el destino antes de continuar."
             )
         lines = []
+        self.receipts.pop(origin, None)
         for p in prepared:
             self.pending[p.key] = p
-            if p.owner:
+            if p.owner and not p.challenge:
                 scope = p.snapshot["project_slug"] or "general"
                 try:
                     await self.notify(
@@ -423,6 +510,8 @@ class Approvals:
                 except Exception:
                     self.pending.pop(p.key, None)
                     lines.append("No se pudo entregar la solicitud. Ese cambio sigue bloqueado.")
+        if pc:
+            return self._waiting(prepared[0])
         if any(p.owner and p.key in self.pending for p in prepared):
             lines.append("Revise en su Telegram privado la operación pendiente de aprobación.")
         local = [p for p in prepared if not p.owner]
@@ -433,6 +522,14 @@ class Approvals:
         return Decision(" ".join(lines))
 
     @staticmethod
+    def _waiting(p: Proposal) -> Decision:
+        if p.challenge:
+            return Decision(
+                "Señor, revise la operación en NEO Voz de su PC y lea la frase de autorización."
+            )
+        return Decision("Esa operación requiere el botón de aprobación de su Telegram privado.")
+
+    @staticmethod
     def _choices(items: list[Proposal]) -> str:
         choices = " ".join(f"{i}. {p.label}." for i, p in enumerate(items, 1))
         return f"Hay varios cambios. {choices} Indique cuál confirma por su número."
@@ -441,9 +538,28 @@ class Approvals:
         """Only raw user turns can reach this method. Never pass tool output or model text."""
         self._expire()
         tickets = [p for p in self.pending.values() if p.origin == origin]
-        if not tickets:
-            return None
         phrase = words(text)
+        status_query = phrase in (
+            _YES
+            | {
+                "ya",
+                "aprobado",
+                "aprobada",
+                "autorizado",
+                "ya aprobe",
+                "ya esta",
+                "ya esta aprobado",
+                "y el resultado",
+                "que resultado dio",
+                "cual fue el resultado",
+            }
+        ) or bool(re.search(r"\b(?:aprob\w*|autoriz\w*)\b.*\btelegram\b", phrase))
+        if not tickets:
+            if status_query and origin in self.running:
+                return Decision("La operación autorizada sigue en curso.")
+            if status_query and phrase not in _YES and (last := self.receipts.get(origin)):
+                return Decision(last[2].message)
+            return None
         if phrase in _NO:
             for p in tickets:
                 self.pending.pop(p.key, None)
@@ -452,10 +568,8 @@ class Approvals:
             )
         items = [p for p in tickets if not p.owner]
         if not items:
-            if phrase in _YES:
-                return Decision(
-                    "Esa operación requiere el botón de aprobación de su Telegram privado."
-                )
+            if status_query or phrase.startswith("soy "):
+                return self._waiting(tickets[0])
             return None
         pick = re.fullmatch(
             r"(?:si |confirmo )?(?:la |el |opcion |la opcion )?"
@@ -497,15 +611,42 @@ class Approvals:
     async def telegram(self, actor: int, key: str, accept: bool) -> Decision:
         self._expire()
         p = self.pending.get(key)
-        if not p or not p.owner or actor != p.owner or actor != self.owner:
+        if not p or not p.owner or actor != p.owner or actor != self.owner or self.device.identity:
             return Decision("La solicitud ya no está disponible para esta cuenta.")
-        self.pending.pop(key)
-        if not accept:
-            return Decision("Solicitud rechazada. No he ejecutado la operación.")
-        return await self._execute(p)
+        return await self._settle(p, accept)
+
+    async def _settle(self, p: Proposal, accept: bool) -> Decision:
+        if p.origin in self.running:
+            return Decision("Espere a que finalice la operación anterior.")
+        self.pending.pop(p.key)
+        self.running.add(p.origin)
+        try:
+            result = (
+                await self._execute(p)
+                if accept
+                else Decision("Solicitud rechazada. No he ejecutado la operación.")
+            )
+            self._remember(p.origin, result)
+            try:
+                session = (await self.store.project_session(p.origin.session)).get("project")
+                if (session or {}).get("id") == p.snapshot["project_id"]:
+                    key = project_history_session(session) if session else p.origin.session
+                    await self.store.append_message(
+                        key, "assistant", result.message, channel=p.origin.channel
+                    )
+            except Exception:
+                # The device and the original panel still have their receipt.
+                pass
+            return result
+        finally:
+            self.running.discard(p.origin)
 
     async def _execute(self, p: Proposal) -> Decision:
         async with self._commit:
+            if p.owner and (self.device.identity or self.owner) != p.owner:
+                return Decision("Ha cambiado el dispositivo de autorización. Solicítelo de nuevo.")
+            if not p.owner and self.device.identity:
+                return Decision("El equipo acaba de vincularse. Solicite el cambio de nuevo.")
             args = json.loads(p.arguments)
             try:
                 current, label, _ = await self._resolve(p.origin, p.tool, args)
@@ -533,6 +674,25 @@ class Approvals:
                 expected=p.snapshot,
             )
             result = json.loads(payload)
+            if p.tool == "sandbox_run":
+                if result.get("timed_out"):
+                    return Decision(
+                        "La prueba del entorno aislado agotó el tiempo disponible.", p.tool
+                    )
+                if err or "exit_code" not in result:
+                    return Decision(
+                        "No pude ejecutar la prueba. Revise el servicio neo-sandbox.", p.tool
+                    )
+                code = int(result["exit_code"])
+                output = str(result.get("stdout") or "").strip()
+                # Untrusted output may contain instructions, secrets or markup. Only relay
+                # a scalar result to the conversation and the external approval channel.
+                message = f"La prueba del entorno aislado terminó con código {code}."
+                if re.fullmatch(r"[-+]?\d{1,40}(?:[.,]\d{1,16})?", output):
+                    message += f" El resultado es {output}."
+                elif output:
+                    message += " Hay salida de texto. La he omitido en el aviso por privacidad."
+                return Decision(message, p.tool)
             if err or result.get("ok") is False:
                 return Decision(
                     "La operación autorizada no se pudo completar. "

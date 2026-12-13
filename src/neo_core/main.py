@@ -17,6 +17,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+from cryptography.fernet import InvalidToken
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -25,6 +26,7 @@ from neo_core import __version__
 from neo_core.agent.loop import NeoAgent
 from neo_core.channels.telegram import TelegramChannel
 from neo_core.config import Settings, get_settings
+from neo_core.core.approvals import Origin
 from neo_core.core.delivery import retry_connect
 from neo_core.core.jobs import BackgroundJobManager
 from neo_core.core.protocols import ConfirmationRequiredError, ProtocolManager
@@ -141,6 +143,10 @@ class ChatRequest(BaseModel):
     tier: str = "auto"
     speak_mode: str = "none"  # none | browser | speaker | both
     images: list[ImagePayload] = Field(default_factory=list)
+
+
+class DeviceMessage(BaseModel):
+    envelope: str = Field(min_length=40, max_length=2500)
 
 
 class ProjectSelectRequest(BaseModel):
@@ -629,6 +635,21 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok", "version": __version__}
 
+    @app.post("/v1/approvals/device")
+    async def device_approval(req: DeviceMessage, response: Response) -> dict:
+        gate = container.agent.approvals
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return {"envelope": await gate.device.exchange(req.envelope, gate)}
+        except (ValueError, TypeError, KeyError, OSError, InvalidToken):
+            raise HTTPException(403, "Vínculo o solicitud no válidos.") from None
+
+    @app.get("/v1/approvals/status")
+    async def approval_status(session_id: str, request: Request, response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        origin = Origin("web", session_id, _conversation_device(request, session_id))
+        return container.agent.approvals.status(origin)
+
     @app.get("/v1/status")
     async def status() -> dict[str, object]:
         tz = ZoneInfo(cfg.timezone)
@@ -653,6 +674,7 @@ def create_app(
                 "llm_configured": cfg.llm_configured,
                 "home_assistant_configured": cfg.ha_configured,
                 "telegram_configured": cfg.telegram_configured,
+                "owner_voice_paired": bool(container.agent.approvals.device.identity),
                 "telegram_connection": container.telegram.connection_history(),
                 "tts_enabled": cfg.tts_enabled,
                 "tts_provider": cfg.tts_provider,

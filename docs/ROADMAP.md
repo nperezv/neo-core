@@ -54,6 +54,8 @@
 - [x] Separar las [autorizaciones del servidor](AUTORIZACIONES.md) de los argumentos que propone el modelo.
 - [x] Mostrar dictado parcial, permitir interrumpir el audio del navegador y medir su inicio.
 - [x] Ofrecer Azure Speech opcional y un [canal familiar experimental](VOZ_FAMILIAR.md) aislado.
+- [x] Vincular un [PC de autorización por voz](VOZ_PERSONAL.md) y devolver el resultado al panel de origen.
+- [ ] Validar el alta con la voz del propietario, falsos rechazos y otras voces con dispositivos simulados.
 - [ ] Validar el botón del propietario en Telegram y la continuidad de las sesiones de Assist en casa.
 - [ ] Calibrar el satélite con adultos voluntarios, medir errores y probar televisión, eco e interrupciones.
 - [ ] Escuchar el resultado con Claude, la voz configurada y el altavoz de casa.

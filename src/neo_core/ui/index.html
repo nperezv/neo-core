@@ -659,7 +659,33 @@
       return details.join("   |   ");
     }
 
+    let checkingApproval = false;
+    let watchedSession = null;
+    async function checkApproval() {
+      if (checkingApproval) return;
+      const current = sessionId;
+      checkingApproval = true;
+      try {
+        const res = await fetch("/v1/approvals/status?session_id=" + encodeURIComponent(current),
+          { cache: "no-store" });
+        if (!res.ok || current !== sessionId) return;
+        const status = await res.json();
+        if (current !== sessionId) return;
+        watchedSession = status.waiting ? current : null;
+        const key = "neo_receipt_" + current;
+        if (status.receipt && status.receipt !== sessionStorage.getItem(key)) {
+          sessionStorage.setItem(key, status.receipt);
+          appendMsg("neo", status.message, "NEO · Resultado de autorización");
+        }
+      } catch {
+        // A failed status read must never resubmit a tool or authorization.
+      } finally {
+        checkingApproval = false;
+      }
+    }
+
     async function refreshAll() {
+      void checkApproval();
       const status = await fetch("/v1/status").then(r => r.json());
       localTimeZone = status.timezone;
       const polling = status.integrations.telegram_connection;
@@ -897,6 +923,9 @@
 
     refreshAll();
     setInterval(refreshAll, 15000);
+    setInterval(() => {
+      if (watchedSession === sessionId && !document.hidden) void checkApproval();
+    }, 1700);
   </script>
 </body>
 </html>

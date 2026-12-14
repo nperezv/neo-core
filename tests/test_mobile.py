@@ -134,6 +134,9 @@ def test_android_first_valid_signature_only(phone, method):
     phone.gate.tools.execute.assert_not_called()
     good = phone.approve(p, method)
     assert "4" in phone.send(good)["message"]
+    assert phone.gate.status(ORIGIN)["method"] == (
+        "Android · biometría" if method == "biometric" else "Android · voz"
+    )
     phone.send(good, True)
     phone.send(phone.approve(p, "voice" if method == "biometric" else "biometric"), True)
     assert not phone.send(phone.packet("poll"))["pending"]
@@ -200,3 +203,29 @@ def test_pc_and_phone_race_same_action(phone, winner):
     gate.tools.execute.assert_awaited_once()
     assert not gate.voice_requests()
     assert "4" in gate.status(ORIGIN)["message"]
+
+
+def test_watch_wakes_on_proposal_acknowledgement_and_close(phone):
+    phone.pair()
+    gate = phone.gate
+
+    async def check():
+        async def watch(seen):
+            return await gate.mobile.exchange(phone.packet("poll", seen=seen, watch=True), gate)
+
+        task = asyncio.create_task(watch(""))
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        await gate.propose(ORIGIN, [CALL])
+        await asyncio.wait_for(task, 1)
+        assert not gate.status(ORIGIN)["mobile_received"]
+        row = gate.voice_requests()[0]
+        task = asyncio.create_task(watch(row["ticket"]))
+        await asyncio.sleep(0.01)
+        assert not task.done() and gate.status(ORIGIN)["mobile_received"]
+        await gate.on_device(row["ticket"], row["challenge"], False)
+        await asyncio.wait_for(task, 1)
+        assert not gate.status(ORIGIN)["waiting"]
+        assert not gate.mobile._watchers
+
+    phone.client.portal.call(check)

@@ -144,7 +144,13 @@ final class Link {
         return post(device.getString("server"), Proof.decode(device.getString("transport")), req);
     }
 
-    JSONArray poll() throws Exception { return send(request("poll")).getJSONArray("pending"); }
+    JSONArray poll(String seen) throws Exception {
+        return send(request("poll").put("seen",seen)).getJSONArray("pending");
+    }
+
+    JSONArray watch(String seen) throws Exception {
+        return send(request("poll").put("seen",seen).put("watch",true)).getJSONArray("pending");
+    }
 
     void changeServer(String host) throws Exception {
         JSONObject device=read("device");
@@ -160,7 +166,8 @@ final class Link {
         try {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(5000);
-            conn.setReadTimeout("approve".equals(req.getString("action")) ? 90000 : 9000);
+            conn.setReadTimeout(req.optBoolean("watch",false) ? 32000 :
+                    "approve".equals(req.getString("action")) ? 90000 : 9000);
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type","application/json");
             conn.setUseCaches(false);

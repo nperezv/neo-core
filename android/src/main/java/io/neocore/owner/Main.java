@@ -49,6 +49,7 @@ public final class Main extends Activity {
     private String phraseCode;
     private String message="";
     private boolean busy, polling, online;
+    private boolean requestedAlerts;
     private volatile boolean active;
     private volatile int generation;
     private CancellationSignal cancel;
@@ -223,6 +224,11 @@ public final class Main extends Activity {
 
     private void updateStatus() {
         String line=!link.paired() ? "Primera conexión" : online ? "Conectado" : "Esperando al servidor";
+        if (link.paired()) {
+            boolean permitted=Alerts.permitted(getSystemService(NotificationManager.class));
+            line+="   ·   "+(!permitted ? "Avisos bloqueados" : !Alerts.running ?
+                    "Avisos apagados" : Alerts.offline ? "Avisos sin conexión" : "Avisos activos");
+        }
         if (proposal!=null) line+="    ·    "+Math.max(0,(proposal.until-SystemClock.elapsedRealtime())/1000)+" s";
         status.setText(line);
     }
@@ -232,9 +238,10 @@ public final class Main extends Activity {
         polling=true;
         final long start=SystemClock.elapsedRealtime();
         final int epoch=generation;
+        final String seen=proposal==null ? "" : proposal.ticket;
         work.execute(()->{
             try {
-                JSONArray list=link.poll();
+                JSONArray list=link.poll(seen);
                 Link.Proposal p=list.length()==0 ? null : new Link.Proposal(list.getJSONObject(0),start);
                 ui.post(()->{
                     polling=false;
@@ -265,7 +272,14 @@ public final class Main extends Activity {
         }
     };
 
-    @Override public void onResume() { super.onResume(); active=true; ui.post(tick); }
+    @Override public void onResume() {
+        super.onResume();
+        active=true;
+        if (link.paired() && (requestedAlerts ||
+                (link.prefs.getBoolean("alerts",false) && !Alerts.running)) &&
+                Alerts.permitted(getSystemService(NotificationManager.class))) startAlerts();
+        ui.post(tick);
+    }
     @Override public void onPause() {
         active=false;
         generation++;
@@ -428,27 +442,39 @@ public final class Main extends Activity {
     private void toggleAlerts() {
         Intent service=new Intent(this,Alerts.class);
         if (link.prefs.getBoolean("alerts",false)) {
-            stopService(service);
             link.prefs.edit().remove("alerts").apply();
+            requestedAlerts=false;
+            stopService(service);
             finishStep("Avisos desactivados.");
         } else if (Build.VERSION.SDK_INT>=33 &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},2);
-        } else if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
-            fail("Permita las notificaciones de NEO en los ajustes de Android.");
-        } else {
-            try {
-                startForegroundService(service);
-                link.prefs.edit().putBoolean("alerts",true).apply();
-                finishStep("Avisos activos mientras Android mantenga el servicio.");
-            } catch (Exception e) { fail("Android no permitió activar los avisos."); }
+        } else startAlerts();
+    }
+
+    private void startAlerts() {
+        requestedAlerts=false;
+        if (!Alerts.permitted(getSystemService(NotificationManager.class))) {
+            fail("Permita las notificaciones y el canal Autorizaciones en los ajustes de Android.");
+            return;
+        }
+        try {
+            link.prefs.edit().putBoolean("alerts",true).apply();
+            startForegroundService(new Intent(this,Alerts.class));
+            finishStep("Iniciando avisos… Compruebe el estado de conexión.");
+        } catch (Exception e) {
+            link.prefs.edit().remove("alerts").apply();
+            finishStep("Android no permitió activar los avisos.");
         }
     }
 
     @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] grants) {
         super.onRequestPermissionsResult(code,permissions,grants);
         if (grants.length==0 || grants[0]!=PackageManager.PERMISSION_GRANTED) say("Permiso denegado.");
-        else if (code==2) say("Permiso concedido. Pulse Activar avisos.");
+        else if (code==2) {
+            requestedAlerts=true;
+            if (active) startAlerts();
+        }
         else say("Micrófono habilitado. Vuelva a pulsar para empezar.");
     }
 

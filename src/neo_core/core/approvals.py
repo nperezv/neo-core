@@ -20,6 +20,7 @@ from neo_core.core.routine_receipts import describe_time
 from neo_core.core.routines import PREFS_SCOPE, describe, local_dt, reference
 from neo_core.llm.router import ToolCall, ToolDefinition
 from neo_core.voice.mobile import MobileDevice
+from neo_core.voice.owner_audio import OwnerAudio
 from neo_core.voice.pair import OwnerDevice
 
 if TYPE_CHECKING:
@@ -98,6 +99,18 @@ _NO = {
     "rechazar",
     "rechazo",
     "dejalo como esta",
+}
+
+# The HUD's speech recognizer sometimes merges "sí, te" into "sitio".
+# These utterances may request guidance, never grant permission.
+_ASK_FOR_PROOF = {
+    "si te autorizo",
+    "te autorizo",
+    "sitio autorizo",
+    "si autorizo",
+    "te doy permiso",
+    "si te doy permiso",
+    "autorizo la operacion",
 }
 
 
@@ -180,6 +193,7 @@ class Proposal:
 class Decision:
     message: str
     executed: str = ""
+    method: str = ""
 
 
 def _safe(value: object) -> str:
@@ -281,12 +295,18 @@ class Approvals:
         self._commit = asyncio.Lock()
         self.device = OwnerDevice(cfg)
         self.mobile = MobileDevice(cfg)
+        self.audio = OwnerAudio(cfg)
         self.receipts: dict[Origin, tuple[float, str, Decision]] = {}
         self.running: set[Origin] = set()
 
     @property
     def linked_identity(self) -> str | None:
-        return "|".join(filter(None, (self.device.identity, self.mobile.identity))) or None
+        return (
+            "|".join(
+                filter(None, (self.device.identity, self.mobile.identity, self.audio.identity))
+            )
+            or None
+        )
 
     @property
     def owner(self) -> int | None:
@@ -305,6 +325,7 @@ class Approvals:
             changed = (p.owner if p.challenge else None) != identity
             if changed or self.clock() >= p.expires:
                 self.pending.pop(key, None)
+                self.mobile.changed()
                 if p.owner:
                     self._remember(
                         p.origin,
@@ -323,11 +344,19 @@ class Approvals:
     def status(self, origin: Origin) -> dict:
         self._expire()
         receipt = self.receipts.get(origin)
-        waiting = any(p.origin == origin and p.owner for p in self.pending.values())
+        pending = next((p for p in self.pending.values() if p.origin == origin and p.owner), None)
+        waiting = pending is not None
         return {
             "waiting": waiting or origin in self.running,
             "receipt": receipt[1] if receipt else None,
             "message": receipt[2].message if receipt else None,
+            "method": receipt[2].method if receipt else "",
+            "mobile": bool(waiting and self.mobile.identity),
+            "mobile_received": bool(pending and pending.key in self.mobile.seen),
+            "challenge_required": bool(pending and pending.challenge),
+            "request_id": hashlib.sha256(pending.key.encode()).hexdigest()[:16] if pending else "",
+            "audio_ready": self.audio.verifier.ready,
+            "audio_registered": bool(self.audio.identity),
         }
 
     def voice_requests(self) -> list[dict]:
@@ -349,7 +378,9 @@ class Approvals:
             if p.owner == identity and p.challenge
         ]
 
-    async def on_device(self, ticket: str, challenge: str, accept: bool) -> Decision:
+    async def on_device(
+        self, ticket: str, challenge: str, accept: bool, *, method: str = "PC · voz"
+    ) -> Decision:
         self._expire()
         p = self.pending.get(ticket)
         if (
@@ -359,7 +390,7 @@ class Approvals:
             or not secrets.compare_digest(p.challenge, challenge)
         ):
             return Decision("La solicitud ya no está disponible en este equipo.")
-        return await self._settle(p, accept)
+        return await self._settle(p, accept, method=method)
 
     async def _resolve(self, origin: Origin, tool: str, args: dict) -> tuple[dict, str, str]:
         project = (await self.store.project_session(origin.session)).get("project") or {}
@@ -519,6 +550,7 @@ class Approvals:
         self.receipts.pop(origin, None)
         for p in prepared:
             self.pending[p.key] = p
+            self.mobile.changed()
             if p.owner and not p.challenge:
                 scope = p.snapshot["project_slug"] or "general"
                 try:
@@ -590,11 +622,30 @@ class Approvals:
         if phrase in _NO:
             for p in tickets:
                 self.pending.pop(p.key, None)
+            self.mobile.changed()
             return Decision(
                 "De acuerdo. He retirado las solicitudes pendientes de esta conversación."
             )
         items = [p for p in tickets if not p.owner]
         if not items:
+            if tickets[0].challenge and (
+                status_query or phrase in _ASK_FOR_PROOF or phrase.startswith("soy ")
+            ):
+                if origin.channel == "web" and self.audio.identity and self.audio.verifier.ready:
+                    return Decision(
+                        "Señor, el dictado solo me da texto. Pulse el micrófono "
+                        "y lea la frase que aparece en el panel."
+                    )
+                if origin.channel == "web" and self.mobile.identity:
+                    return Decision(
+                        "Señor, he recibido texto. Este panel aún no verifica su voz. "
+                        "La solicitud sigue disponible en la aplicación de NEO."
+                    )
+                return Decision(
+                    "Señor, he recibido texto. Para verificar su voz necesito la frase "
+                    "de la solicitud "
+                    "en un micrófono vinculado. La operación sigue pendiente."
+                )
             if status_query or phrase.startswith("soy "):
                 return self._waiting(tickets[0])
             return None
@@ -642,12 +693,13 @@ class Approvals:
             return Decision("La solicitud ya no está disponible para esta cuenta.")
         return await self._settle(p, accept)
 
-    async def _settle(self, p: Proposal, accept: bool) -> Decision:
+    async def _settle(self, p: Proposal, accept: bool, *, method: str = "") -> Decision:
         if self.pending.get(p.key) is not p:
             return Decision("La solicitud ya no está disponible.")
         if p.origin in self.running:
             return Decision("Espere a que finalice la operación anterior.")
         self.pending.pop(p.key)
+        self.mobile.changed()
         self.running.add(p.origin)
         try:
             result = (
@@ -655,6 +707,8 @@ class Approvals:
                 if accept
                 else Decision("Solicitud rechazada. No he ejecutado la operación.")
             )
+            if method:
+                result = Decision(result.message, result.executed, method)
             self._remember(p.origin, result)
             try:
                 session = (await self.store.project_session(p.origin.session)).get("project")

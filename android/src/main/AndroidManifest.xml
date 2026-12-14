@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.neocore.owner"
-    android:versionCode="1" android:versionName="2.0.0-pilot">
+    android:versionCode="2" android:versionName="2.0.1-pilot">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.USE_BIOMETRIC"/>

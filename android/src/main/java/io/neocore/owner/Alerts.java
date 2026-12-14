@@ -20,8 +20,15 @@ public final class Alerts extends Service {
     private NotificationManager manager;
     private Link link;
     private String previous = "";
+    static volatile boolean running;
+    static volatile boolean offline;
     private volatile boolean stopped;
-    private boolean offline;
+
+    static boolean permitted(NotificationManager manager) {
+        NotificationChannel channel=manager.getNotificationChannel(ALERT);
+        return manager.areNotificationsEnabled() && (channel==null ||
+                channel.getImportance()!=NotificationManager.IMPORTANCE_NONE);
+    }
 
     public IBinder onBind(Intent intent) { return null; }
 
@@ -44,43 +51,60 @@ public final class Alerts extends Service {
         manager=getSystemService(NotificationManager.class);
         manager.createNotificationChannel(new NotificationChannel(SERVICE,"Conexión",NotificationManager.IMPORTANCE_LOW));
         manager.createNotificationChannel(new NotificationChannel(ALERT,"Autorizaciones",NotificationManager.IMPORTANCE_HIGH));
+        offline=false;
         startForeground(1,connection());
-        worker.scheduleWithFixedDelay(this::check,0,8,TimeUnit.SECONDS);
     }
 
     @Override public int onStartCommand(Intent intent,int flags,int id) {
-        link.prefs.edit().putBoolean("alerts",true).apply();
-        return START_NOT_STICKY;
+        if (!link.paired() || !link.prefs.getBoolean("alerts",false)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!running) {
+            running=true;
+            worker.execute(this::check);
+        }
+        return START_STICKY;
     }
 
     private void check() {
+        long start=android.os.SystemClock.elapsedRealtime();
+        long delay=0;
         try {
-            JSONArray rows=link.poll();
+            JSONArray rows=link.watch(previous);
             if (stopped) return;
             if (offline) {
                 offline=false;
                 manager.notify(1,connection());
             }
             String ticket=rows.length()==0 ? "" : rows.getJSONObject(0).getString("ticket");
-            if (previous.equals(ticket)) return;
+            if (previous.equals(ticket)) {
+                // A server without long polling returns immediately. Avoid a tight loop.
+                if (android.os.SystemClock.elapsedRealtime()-start<1000) delay=2000;
+                return;
+            }
             if (ticket.isEmpty()) manager.cancel(2);
-            else manager.notify(2,notification(ALERT,"NEO solicita su autorización",
+            else if (permitted(manager)) manager.notify(2,notification(ALERT,"NEO solicita su autorización",
                     "Abra NEO para revisar la operación.").setAutoCancel(true)
                     .setTimeoutAfter(Math.max(1000L,rows.getJSONObject(0).getLong("ttl")*1000L)).build());
+            else { delay=5000; return; }
             previous=ticket;
         } catch (Exception e) {
+            delay=4000;
             if (!offline && !stopped) {
                 offline=true;
                 manager.notify(1,connection());
             }
+        } finally {
+            if (!stopped) worker.schedule(this::check,delay,TimeUnit.MILLISECONDS);
         }
     }
 
     @Override public void onDestroy() {
         stopped=true;
+        running=false;
         worker.shutdownNow();
         manager.cancel(2);
-        link.prefs.edit().remove("alerts").apply();
         super.onDestroy();
     }
 }

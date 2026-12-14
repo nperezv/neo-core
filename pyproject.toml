@@ -26,6 +26,7 @@ dependencies = [
 
 [project.optional-dependencies]
 family = ["vosk==0.3.45"]
+owner-audio = ["vosk==0.3.45", "sherpa-onnx==1.12.29", "numpy>=1.26,<3"]
 dev = [
   "pytest>=8.3.0",
   "pytest-asyncio>=0.24.0",
@@ -36,7 +37,7 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-neo_core = ["ui/*.html"]
+neo_core = ["ui/*.html", "ui/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

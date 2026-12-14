@@ -217,6 +217,20 @@
       body { grid-template-columns: 1fr; }
       aside { display: none; }
     }
+    #owner-panel {
+      padding: 14px 20px; background: var(--panel); border-top: 1px solid var(--border);
+      font-size: .9rem; line-height: 1.55; max-height: 48vh; overflow-y: auto;
+    }
+    #owner-panel strong { color: var(--accent); }
+    #owner-phrase { font-size: 1.12rem; margin: 6px 0; font-weight: 600; }
+    #owner-action { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #owner-feedback { color: #b6eeda; }
+    #owner-notice { color: var(--muted); font-size: .81rem; }
+    #owner-panel button, #owner-open, #owner-key { background: #102537; color: var(--text);
+      border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px; cursor: pointer; }
+    #owner-panel button:disabled { opacity: .5; }
+    #owner-panel #owner-read { background: var(--accent); color: #08131e; font-weight: 600; }
+    #owner-key { width: min(390px, 85%); cursor: text; }
   </style>
 </head>
 <body>
@@ -272,6 +286,7 @@
         <select id="project-select" onchange="selectHudProject(this.value)" style="background:var(--bg);color:var(--accent);border:1px solid var(--border);border-radius:8px;padding:3px 8px;font-size:0.78rem;" title="Contexto de proyecto activo (historial, memoria y carpeta propios)">
           <option value="">Proyecto: General</option>
         </select>
+        <button type="button" id="owner-open" hidden>Vincular mi voz</button>
         <button type="button" id="new-session-btn" onclick="startNewSession()" style="padding:3px 9px;font-size:0.74rem;" title="Iniciar conversación limpia">Nueva sesión</button>
       </div>
     </header>
@@ -284,6 +299,20 @@
     </section>
 
     <audio id="neo-audio" style="display:none"></audio>
+    <section id="owner-panel" hidden aria-label="Autorización de NEO">
+      <strong id="owner-title"></strong>
+      <div id="owner-notice"></div>
+      <div id="owner-action" dir="auto"></div>
+      <div id="owner-phrase"></div>
+      <div id="owner-feedback" role="status"></div>
+      <div id="owner-pair" hidden>
+        <input type="password" id="owner-key" maxlength="44" placeholder="Código privado del servidor"
+               aria-label="Código privado del servidor" autocomplete="off" spellcheck="false">
+        <button type="button" id="owner-start">Iniciar registro</button>
+      </div>
+      <button type="button" id="owner-read" hidden>Leer la frase</button>
+      <button type="button" id="owner-close" hidden>Cancelar</button>
+    </section>
     <output id="voice-status" class="msg-meta" role="status" hidden></output>
 
     <form id="chat-form">
@@ -307,6 +336,7 @@
     </form>
   </main>
 
+  <script src="/owner-mic.js"></script>
   <script>
     localStorage.removeItem("neo_private_session");
     localStorage.removeItem("neo_local_mic");
@@ -514,6 +544,7 @@
     }
 
     function startNewSession() {
+      window.ownerMic?.reset();
       if (recognition) recognition.abort();
       recognition = null;
       listening = false;
@@ -541,6 +572,7 @@
     }
 
     function toggleMic() {
+      if (window.ownerMic?.handleMic()) return;
       const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
       const micBtn = document.getElementById("mic-btn");
       if (!SpeechRec) {
@@ -672,10 +704,12 @@
         const status = await res.json();
         if (current !== sessionId) return;
         watchedSession = status.waiting ? current : null;
+        window.ownerMic?.update(status, current);
         const key = "neo_receipt_" + current;
         if (status.receipt && status.receipt !== sessionStorage.getItem(key)) {
           sessionStorage.setItem(key, status.receipt);
-          appendMsg("neo", status.message, "NEO · Resultado de autorización");
+          const via = status.method ? " · " + status.method : "";
+          appendMsg("neo", status.message, "NEO · Resultado de autorización" + via);
         }
       } catch {
         // A failed status read must never resubmit a tool or authorization.
@@ -830,7 +864,7 @@
 
     document.getElementById("chat-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      if (listening) return;
+      if (listening || window.ownerMic?.busy()) return;
       const text = inputEl.value.trim();
       if (!text && !pendingImage) return;
 

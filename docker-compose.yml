@@ -57,6 +57,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        NEO_OWNER_AUDIO: ${NEO_OWNER_AUDIO:-0}
     container_name: neo-core
     restart: unless-stopped
     env_file:

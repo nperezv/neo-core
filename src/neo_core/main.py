@@ -49,6 +49,7 @@ from neo_core.voice.dialogue import (
 )
 from neo_core.voice.dialogue import _voice_ack_phrase as _voice_ack_phrase
 from neo_core.voice.family import FamilyVoice
+from neo_core.voice.owner_audio import MAX_PACKET
 from neo_core.voice.tts import (
     AudioClipStore,
     Synthesizer,
@@ -630,7 +631,52 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     async def hud() -> HTMLResponse:
         html_path = _PACKAGE_ROOT / "ui" / "index.html"
-        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            html_path.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"}
+        )
+
+    @app.get("/owner-mic.js")
+    async def owner_mic_script() -> Response:
+        path = _PACKAGE_ROOT / "ui" / "owner-mic.js"
+        return Response(
+            path.read_bytes(),
+            media_type="application/javascript",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _voice_exchange(request: Request, origin: Origin, pairing: bool = False) -> Response:
+        if request.headers.get("content-type") != "application/octet-stream":
+            raise HTTPException(415, "Se necesita audio cifrado.")
+        data = bytearray()
+        async for part in request.stream():
+            if len(data) + len(part) > MAX_PACKET:
+                raise HTTPException(413, "Lectura demasiado larga.")
+            data.extend(part)
+        gate = container.agent.approvals
+        try:
+            packet = await gate.audio.exchange(bytes(data), gate, origin, pairing=pairing)
+        except (ValueError, TypeError, KeyError, OSError, InvalidTag, InvalidToken):
+            raise HTTPException(403, "Vínculo o lectura no válidos.") from None
+        return Response(
+            packet, media_type="application/octet-stream", headers={"Cache-Control": "no-store"}
+        )
+
+    @app.post("/v1/approvals/voice")
+    async def hud_voice(request: Request, session_id: str, pairing: bool = False) -> Response:
+        device = _conversation_device(request, session_id)
+        response = await _voice_exchange(request, Origin("web", session_id, device), pairing)
+        _set_device(response, request, device)
+        return response
+
+    @app.post("/v1/approvals/assist-audio")
+    async def assist_audio(
+        request: Request, user: str = "", authorization: str | None = Header(default=None)
+    ) -> Response:
+        if not cfg.assist_api_token.strip():
+            raise HTTPException(403, "Adaptador de audio desactivado.")
+        _verify_assist_auth(authorization)
+        session = f"ha_assist:{user}" if user else "ha_assist"
+        return await _voice_exchange(request, Origin("ha_assist", session, "assist"))
 
     @app.get("/health")
     async def health() -> dict[str, str]:

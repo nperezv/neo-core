@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import hashlib
 import json
@@ -46,6 +47,37 @@ class MobileDevice:
 
     def __init__(self, cfg: Settings):
         self.storage = OwnerDevice(cfg)
+        self._changed = asyncio.Event()
+        self._watchers = 0
+        self.seen: set[str] = set()
+
+    def changed(self):
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    async def _poll(self, approvals: Approvals, req: dict, raw: bytes) -> list:
+        rows = approvals.voice_requests()
+        first = rows[0]["ticket"] if rows else ""
+        if first and req.get("seen") == first:
+            self.seen.add(first)
+            self.seen.intersection_update(approvals.pending)
+        # Older clients omit "seen" and receive an immediate snapshot as before.
+        if req.get("seen") != first or req.get("watch") is not True:
+            return rows
+        if self._watchers >= 3:
+            raise ValueError("Too many watchers")
+        self._watchers += 1
+        try:
+            timeout = min(23, max(1, rows[0]["ttl"])) if rows else 23
+            try:
+                await asyncio.wait_for(self._changed.wait(), timeout=timeout)
+            except TimeoutError:
+                pass
+        finally:
+            self._watchers -= 1
+        if self._record() != raw:
+            raise ValueError("Binding changed")
+        return approvals.voice_requests()
 
     def invite(self) -> str:
         path = self.storage._file("mobile-invitation")
@@ -112,7 +144,7 @@ class MobileDevice:
             self._claim(req, secret)
             out = {"paired": True}
         elif action == "poll":
-            out = {"pending": approvals.voice_requests()}
+            out = {"pending": await self._poll(approvals, req, raw)}
         elif action in {"approve", "decline"}:
             ticket, challenge = req["ticket"], req["challenge"]
             if action == "approve":
@@ -128,7 +160,14 @@ class MobileDevice:
                 )
             if self._record() != raw:
                 raise ValueError("Binding changed")
-            decision = await approvals.on_device(ticket, challenge, action == "approve")
+            decision = await approvals.on_device(
+                ticket,
+                challenge,
+                action == "approve",
+                method={"biometric": "Android · biometría", "voice": "Android · voz"}.get(
+                    req.get("method"), "Android"
+                ),
+            )
             out = {"message": decision.message}
         else:
             raise ValueError("Unexpected action")

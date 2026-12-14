@@ -161,6 +161,7 @@ class Settings(BaseSettings):
     approval_telegram_user_id: int | None = None
     approval_ttl_seconds: int = Field(default=120, ge=30, le=600)
     owner_voice_dir: str = ""
+    owner_audio_models: str = ""
 
     # Voice, TTS & Home Assistant Satellite Readiness
     tts_enabled: bool = True

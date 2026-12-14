@@ -17,6 +17,8 @@ LEXICON = (
 ).split()
 RATE = 16_000
 MAX_BYTES = 12 * RATE * 2
+MIN_SIMILARITY = 0.75
+MEAN_SIMILARITY = 0.85
 
 
 class Retry(ValueError):
@@ -44,7 +46,37 @@ def matches(sample, references):
         return False
     sample = unit(sample)
     scores = [math.sumprod(sample, unit(row)) for row in references]
-    return min(scores) >= 0.75 and sum(scores) / len(scores) >= 0.85
+    return min(scores) >= MIN_SIMILARITY and sum(scores) / len(scores) >= MEAN_SIMILARITY
+
+
+def consistent_trio(vectors):
+    """Every reference must agree with the other two before a repair can advance."""
+    if len(vectors) != 3:
+        return False
+    vectors = [unit(row) for row in vectors]
+    for i, vector in enumerate(vectors):
+        scores = [math.sumprod(vector, other) for j, other in enumerate(vectors) if j != i]
+        if min(scores) < MIN_SIMILARITY or sum(scores) / len(scores) < MEAN_SIMILARITY:
+            return False
+    return True
+
+
+def isolated_reference(sample, references):
+    """Only during enrollment, locate a single clearly inconsistent reference."""
+    if len(references) != 3:
+        return None
+    rows = [unit(row) for row in references] + [unit(sample)]
+    isolation_limit = (MIN_SIMILARITY + MEAN_SIMILARITY) / 2
+    for i, row in enumerate(rows[:3]):
+        others = rows[:i] + rows[i + 1 :]
+        scores = [math.sumprod(row, x) for x in others]
+        if (
+            sum(scores) / len(scores) < isolation_limit
+            and max(scores) < MEAN_SIMILARITY
+            and consistent_trio(others)
+        ):
+            return i
+    return None
 
 
 def check_words(result, code):

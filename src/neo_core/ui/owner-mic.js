@@ -14,7 +14,10 @@
   const secureHint = "Abra el HUD por HTTPS de confianza para verificar la voz con este navegador.";
   let pending = false, enrolling = false, running = false, inspecting = false;
   let proposal = null, reading = null, invitation = null, candidate = null, cancel = null;
+  let enrollment = null, recovering = false;
   let generation = 0, currentSession = "", lastStatus = {};
+  const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    n => n.toString(16).padStart(2,"0")).join("");
 
   function keyStore(save) {
     return new Promise((resolve,reject) => {
@@ -32,12 +35,35 @@
     });
   }
 
+  class ConnectionError extends Error {
+    constructor(status) {
+      super(status===403 ? "Revise el código y la sesión. Si han pasado 10 minutos, cancele y genere otro código en la consola." :
+        "No he podido confirmar la respuesta de NEO. Compruebe la conexión.");
+      this.status=status;
+    }
+  }
+
+  async function postPacket(path,packet,canTimeout) {
+    const controller=new AbortController();
+    // Verifying an actual approval may also run a long task on the server.
+    const timer=canTimeout ? setTimeout(()=>controller.abort(),25000) : null;
+    try {
+      const result=await fetch(path,{method:"POST", headers:{"Content-Type":"application/octet-stream"},
+        redirect:"error",cache:"no-store",body:packet,signal:controller.signal});
+      if (!result.ok) throw new ConnectionError(result.status);
+      return new Uint8Array(await result.arrayBuffer());
+    } catch (e) {
+      throw e instanceof ConnectionError ? e : new ConnectionError(0);
+    } finally { clearTimeout(timer); }
+  }
+
   async function exchange(key,fields,pairing=false) {
-    const nonce = Array.from(crypto.getRandomValues(new Uint8Array(16)),
-      n => n.toString(16).padStart(2,"0")).join("");
+    const nonce = randomId();
     const sid = currentSession;
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const data = bytes(JSON.stringify({...fields,nonce,session:sid}));
+    const data = bytes(JSON.stringify({
+      ...fields,nonce,session:sid,enrollment:pairing ? enrollment : undefined
+    }));
     const encrypted = new Uint8Array(await crypto.subtle.encrypt({
       name:"AES-GCM",iv,additionalData:bytes("neo.owner.pcm.1.request")
     },key,data));
@@ -45,13 +71,22 @@
     const packet = new Uint8Array(12+encrypted.length);
     packet.set(iv); packet.set(encrypted,12);
     const path = "/v1/approvals/voice?session_id="+encodeURIComponent(sid)+(pairing?"&pairing=true":"");
-    const result = await fetch(path,{method:"POST", headers:{"Content-Type":"application/octet-stream"},
-      redirect:"error",cache:"no-store",body:packet});
-    if (!result.ok) throw new Error(pairing ? "Revise el código de alta o su caducidad." :
-      "El vínculo o la solicitud ya no son válidos. Compruebe el resultado antes de repetir.");
-    const reply = new Uint8Array(await result.arrayBuffer());
-    const clear = await crypto.subtle.decrypt({name:"AES-GCM",iv:reply.subarray(0,12),
-      additionalData:bytes("neo.owner.pcm.1.response")},key,reply.subarray(12));
+    let reply;
+    try {
+      reply=await postPacket(path,packet,pairing || fields.action==="inspect");
+    } catch (e) {
+      if (!pairing && e.status===403)
+        throw new Error("El vínculo o la solicitud ya no son válidos. Compruebe el resultado antes de repetir.");
+      throw e;
+    }
+    let clear;
+    try {
+      clear = await crypto.subtle.decrypt({name:"AES-GCM",iv:reply.subarray(0,12),
+        additionalData:bytes("neo.owner.pcm.1.response")},key,reply.subarray(12));
+    } catch (e) {
+      if (pairing) throw new ConnectionError(0);
+      throw e;
+    }
     const value = JSON.parse(new TextDecoder().decode(clear));
     if (value.nonce!==nonce || sid!==currentSession) throw new Error("Respuesta fuera de sesión.");
     if (value.retry) throw new Error(value.retry);
@@ -117,20 +152,77 @@
     generation++;
     cancel?.();
     pending=enrolling=running=inspecting=false;
-    reading=invitation=candidate=proposal=null;
+    reading=invitation=candidate=proposal=enrollment=null;
+    recovering=false;
+    el("read").textContent="Leer la frase";
     el("key").value="";
-    for (const id of ["panel","pair","read","close","secure"]) el(id).hidden=true;
-    for (const id of ["start","read"]) el(id).disabled=false;
+    for (const id of ["panel","pair","read","restart","close","secure"]) el(id).hidden=true;
+    for (const id of ["start","read","restart"]) el(id).disabled=false;
     for (const id of ["feedback","phrase","action","notice"]) el(id).textContent="";
   }
 
   function showReading(value) {
+    recovering=false;
     reading=value;
     el("pair").hidden=true;
+    el("read").textContent="Leer la frase";
     el("read").hidden=false;
+    el("restart").hidden=!value.repair;
     el("phrase").textContent=value.phrase;
-    el("title").textContent="Registrar mi voz · Lectura "+value.reading+" de 4";
-    el("feedback").textContent="Pulse el micrófono. Cuando vea «Escuchando», lea despacio la frase.";
+    el("title").textContent=value.repair ? "Repetir la muestra "+value.reading :
+      "Registrar mi voz · Lectura "+value.reading+" de 4";
+    el("feedback").textContent=value.repair ?
+      "La muestra "+value.reading+" difiere de las demás. Conservo las otras dos. Lea la nueva frase y después haremos otra comprobación." :
+      "Pulse «Leer la frase». Cuando vea «Escuchando», lea en 5 a 7 segundos, con el mismo tono y distancia al micrófono.";
+  }
+
+  function finishEnrollment() {
+    reset();
+    el("open").hidden=true;
+    voiceNote("Voz vinculada a este navegador, señor.");
+    void checkApproval();
+  }
+
+  // Only reconcile state. Never record, resend PCM, or retry an approval here.
+  async function recoverEnrollment(epoch) {
+    if (epoch!==generation || !enrolling || !invitation) return;
+    recovering=true;
+    el("pair").hidden=el("restart").hidden=true;
+    el("read").hidden=false;
+    el("read").textContent="Recuperar registro";
+    el("phrase").textContent="";
+    el("feedback").textContent="Consultando la última lectura que recibió NEO…";
+    try {
+      const state=await exchange(invitation,{action:"progress"},true);
+      if (epoch!==generation) return;
+      const unchanged=reading?.code===state.code;
+      showReading(state);
+      if (unchanged) {
+        el("feedback").textContent="NEO sigue esperando esta lectura. Pulse «Leer la frase» y repítala.";
+        if (state.reading===4) el("restart").hidden=false;
+      }
+    } catch (e) {
+      if (epoch!==generation) return;
+      // The final sample may have committed the profile and consumed the invitation.
+      // Only a reply authenticated with this browser's saved key proves that outcome.
+      if (e.status===403 && reading?.reading===4) {
+        try {
+          const proof=await exchange(candidate,{action:"inspect"});
+          if (epoch!==generation) return;
+          if (typeof proof.pending==="boolean") { finishEnrollment(); return; }
+        } catch (checkError) {
+          if (epoch!==generation) return;
+          if (checkError instanceof ConnectionError) e=checkError;
+        }
+      }
+      if (e.status===403) {
+        el("read").hidden=true;
+        el("restart").hidden=false;
+        el("feedback").textContent="No hay un registro recuperable para esta sesión. Reinicie las lecturas si el código sigue vigente. Si han pasado 10 minutos, cancele y genere otro código.";
+      } else {
+        el("feedback").textContent="Cuando vuelva la conexión, pulse «Recuperar registro». El micrófono está cerrado.";
+      }
+    }
   }
 
   function secureLink() {
@@ -176,29 +268,49 @@
     el("key").focus();
   };
   el("close").onclick=reset;
-  el("start").onclick=async()=>{
+  el("start").onclick=el("restart").onclick=async()=>{
     if (!enrolling || running) return;
     const epoch=generation;
-    running=el("start").disabled=true;
+    running=el("start").disabled=el("restart").disabled=el("read").disabled=true;
     try {
-      const raw=Uint8Array.from(atob(el("key").value.trim().replaceAll("-","+").replaceAll("_","/")),
-                                c=>c.charCodeAt(0));
-      el("key").value="";
-      if (raw.length!==32) throw new Error("El código debe tener 44 caracteres.");
-      const sessionKey=await keyFor(raw);
-      raw.fill(0);
+      let sessionKey=invitation;
+      if (!sessionKey) {
+        const raw=Uint8Array.from(atob(el("key").value.trim().replaceAll("-","+").replaceAll("_","/")),
+                                  c=>c.charCodeAt(0));
+        el("key").value="";
+        if (raw.length!==32) throw new Error("El código debe tener 44 caracteres.");
+        sessionKey=await keyFor(raw);
+        raw.fill(0);
+      }
+      if (epoch!==generation) return;
       const next=crypto.getRandomValues(new Uint8Array(32));
       const newKey=await keyFor(next);
-      const data=await exchange(sessionKey,{action:"start",transport:b64(next)},true);
+      const transport=b64(next);
       next.fill(0);
       if (epoch!==generation) return;
       invitation=sessionKey;
       candidate=newKey;
+      enrollment=randomId();
+      reading=null;
+      recovering=false;
+      const data=await exchange(sessionKey,{action:"start",transport},true);
+      if (epoch!==generation) return;
       showReading(data);
     } catch (e) {
-      if (epoch===generation) el("feedback").textContent=e.message;
+      if (epoch!==generation) return;
+      if (e instanceof ConnectionError && e.status!==403) {
+        await recoverEnrollment(epoch);
+      } else {
+        invitation=candidate=reading=enrollment=null;
+        recovering=false;
+        el("read").hidden=el("restart").hidden=true;
+        el("phrase").textContent="";
+        el("pair").hidden=false;
+        el("feedback").textContent=e.message;
+      }
     } finally {
-      if (epoch===generation) running=el("start").disabled=false;
+      if (epoch===generation)
+        running=el("start").disabled=el("restart").disabled=el("read").disabled=false;
     }
   };
 
@@ -230,14 +342,15 @@
 
   async function read() {
     if (running || listening || document.getElementById("send-btn").disabled) return;
-    if (!reading && !proposal?.attempts) { await inspect(); return; }
+    if (!recovering && !reading && !proposal?.attempts) { await inspect(); return; }
     const epoch=generation;
     const original=proposal;
-    running=el("read").disabled=true;
-    resetAudioQueue();
-    el("feedback").textContent="Preparando el micrófono…";
+    running=el("read").disabled=el("restart").disabled=true;
     let pcm;
     try {
+      if (recovering) { await recoverEnrollment(epoch); return; }
+      resetAudioQueue();
+      el("feedback").textContent="Preparando el micrófono…";
       pcm=await capture(epoch);
       if (epoch!==generation || document.hidden) return;
       el("feedback").textContent="Comprobando frase e identidad en NEO…";
@@ -246,12 +359,8 @@
         if (epoch!==generation) return;
         const value=await exchange(invitation,{action:"sample",code:reading.code,pcm:b64(pcm)},true);
         if (epoch!==generation) return;
-        if (value.paired) {
-          reset();
-          el("open").hidden=true;
-          voiceNote("Voz vinculada a este navegador, señor.");
-          void checkApproval();
-        } else showReading(value);
+        if (value.paired) finishEnrollment();
+        else showReading(value);
       } else {
         const key=await keyStore();
         if (epoch!==generation || original!==proposal) return;
@@ -263,7 +372,12 @@
       }
     } catch (e) {
       if (epoch===generation) {
+        if (reading && e instanceof ConnectionError) {
+          await recoverEnrollment(epoch);
+          return;
+        }
         el("feedback").textContent=e.name==="NotAllowedError" ? "Permita el micrófono en este navegador." : e.message;
+        if (reading?.reading===4) el("restart").hidden=false;
         if (original && !reading && e.message.includes("agotaron")) {
           proposal.attempts=0;
           el("read").hidden=true;
@@ -271,7 +385,7 @@
       }
     } finally {
       pcm?.fill(0);
-      if (epoch===generation) running=el("read").disabled=false;
+      if (epoch===generation) running=el("read").disabled=el("restart").disabled=false;
     }
   }
 
@@ -287,7 +401,7 @@
     handleMic(){
       if (!pending && !enrolling) return false;
       if (running) { cancel?.(); return true; }
-      if (!enrolling || reading) void read();
+      if (!enrolling || (!el("read").hidden && (reading || recovering))) void read();
       return true;
     },
     update(status,sid){

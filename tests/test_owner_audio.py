@@ -2,6 +2,7 @@
 
 import base64
 import json
+import math
 import os
 from unittest.mock import AsyncMock
 
@@ -17,7 +18,7 @@ from neo_core.llm.router import ToolCall
 from neo_core.main import create_app
 from neo_core.voice.assist_bridge import AssistAudioBridge
 from neo_core.voice.models import ES
-from neo_core.voice.verifier import Retry, check_words, matches, phrase
+from neo_core.voice.verifier import Retry, check_words, isolated_reference, matches, phrase
 
 VOICE = [1.0] + [0] * 255
 OTHER = [0, 1.0] + [0] * 254
@@ -93,6 +94,136 @@ def browser(tmp_path):
             return_value=('{"ok":true,"stdout":"4","exit_code":0}', False)
         )
         yield Browser(client, gate)
+
+
+def start_fourth_reading(browser, inconsistent=()):
+    row = browser.send("start", True, transport=encode(browser.secret))
+    for i in range(1, 4):
+        pcm = b"x" * len(PCM) if i in inconsistent else PCM
+        row = browser.send("sample", True, code=row["code"], pcm=encode(pcm))
+    assert row["reading"] == 4 and not row["repair"]
+    return row["code"]
+
+
+@pytest.mark.parametrize("index", [1, 2, 3])
+def test_repair_only_isolated_reference_then_require_new_check(browser, index):
+    audio = browser.gate.audio
+    code = start_fourth_reading(browser, [index])
+    repair = browser.send("sample", True, code=code, pcm=encode(PCM))
+    assert repair["repair"] and repair["reading"] == index
+    assert repair["code"] != code and not audio.identity
+    assert audio.stage["samples"][index - 1] == OTHER
+    browser.send("sample", True, True, code=code, pcm=encode(PCM))
+    assert "retry" in browser.send("sample", True, code=repair["code"], pcm=encode(b""))
+    assert audio.stage["samples"][index - 1] == OTHER
+    check = browser.send("sample", True, code=repair["code"], pcm=encode(PCM))
+    assert check["reading"] == 4 and not check["repair"]
+    assert check["code"] not in (code, repair["code"]) and not audio.identity
+    browser.send("sample", True, True, code=repair["code"], pcm=encode(PCM))
+    assert "retry" in browser.send("sample", True, code=check["code"], pcm=encode(b"x" * len(PCM)))
+    assert not audio.identity
+    assert browser.send("sample", True, code=check["code"], pcm=encode(PCM))["paired"]
+    assert audio._profile()["samples"] == [VOICE] * 3
+    browser.gate.tools.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("inconsistent", [[], [1, 2]])
+def test_unclear_mismatch_keeps_all_references_and_allows_restart(browser, inconsistent):
+    audio = browser.gate.audio
+    code = start_fourth_reading(browser, inconsistent)
+    samples = list(audio.stage["samples"])
+    pcm = PCM if inconsistent else b"x" * len(PCM)
+    reply = browser.send("sample", True, code=code, pcm=encode(pcm))
+    assert "tres muestras" in reply["retry"]
+    assert not audio.identity and audio.stage["samples"] == samples
+    assert audio.stage["code"] == code and "repair" not in audio.stage
+    first = browser.send("start", True, transport=encode(os.urandom(32)))
+    assert first["reading"] == 1 and not audio.stage["samples"]
+
+
+def test_inconsistent_repair_stays_on_same_reading_until_consistent(browser):
+    audio = browser.gate.audio
+    code = start_fourth_reading(browser, [2])
+    repair = browser.send("sample", True, code=code, pcm=encode(PCM))
+    samples = list(audio.stage["samples"])
+    for _ in range(3):
+        response = browser.send("sample", True, code=repair["code"], pcm=encode(b"x" * len(PCM)))
+        assert "Conservo las otras dos" in response["retry"]
+        assert audio.stage["samples"] == samples
+        assert audio.stage["repair"] == 1 and audio.stage["code"] == repair["code"]
+        assert not audio.identity
+    final = browser.send("sample", True, code=repair["code"], pcm=encode(PCM))
+    assert final["reading"] == 4 and not final["repair"] and not audio.identity
+    assert browser.send("sample", True, code=final["code"], pcm=encode(PCM))["paired"]
+
+
+def test_recover_enrollment_without_replaying_samples_or_consuming_requests(browser):
+    audio = browser.gate.audio
+    enrollment = os.urandom(16).hex()
+
+    def send(action, **kw):
+        return browser.send(action, True, enrollment=enrollment, **kw)
+
+    row = send("start", transport=encode(browser.secret))
+    for step, pcm in enumerate((PCM, b"x" * len(PCM), PCM, PCM, PCM, PCM)):
+        assert send("progress") == row
+        assert send("progress") == row
+        assert row["reading"] == [1, 2, 3, 4, 2, 4][step]
+        assert row["repair"] == (step == 4)
+        assert not audio.identity
+        code = row["code"]
+        row = send("sample", code=code, pcm=encode(pcm))
+        send("sample", fail=True, code=code, pcm=encode(pcm))
+    assert row == {"paired": True}
+    send("progress", fail=True)
+    assert browser.send("inspect") == {"pending": False}
+    browser.gate.tools.execute.assert_not_called()
+
+
+def test_progress_is_bound_to_attempt_device_and_invitation(browser):
+    first, second = os.urandom(16).hex(), os.urandom(16).hex()
+    browser.send("start", True, transport=encode(browser.secret), enrollment=first)
+    active = browser.send("start", True, transport=encode(browser.secret), enrollment=second)
+    browser.send("progress", True, True)
+    browser.send("progress", True, True, enrollment=first)
+    browser.send("sample", True, True, enrollment=first, code=active["code"], pcm=encode(PCM))
+    assert browser.send("progress", True, enrollment=second) == active
+    cookie = browser.client.cookies["neo_conversation"]
+    browser.client.cookies.clear()
+    browser.send("progress", True, True, enrollment=second)
+    browser.client.cookies.clear()
+    browser.client.cookies.set("neo_conversation", cookie, domain="testserver.local", path="/")
+    assert browser.send("progress", True, enrollment=second) == active
+    os.utime(browser.gate.audio.store._file("hud-invitation"), (0, 0))
+    browser.send("progress", True, True, enrollment=second)
+    assert not browser.gate.audio.identity
+
+
+def test_repair_does_not_extend_invitation(browser):
+    audio = browser.gate.audio
+    code = start_fourth_reading(browser, [1])
+    repair = browser.send("sample", True, code=code, pcm=encode(PCM))
+    os.utime(audio.store._file("hud-invitation"), (0, 0))
+    browser.send("sample", True, True, code=repair["code"], pcm=encode(PCM))
+    browser.send("start", True, True, transport=encode(browser.secret))
+    assert not audio.identity
+
+
+def test_restart_from_repair_clears_repair_and_completes_enrollment(browser):
+    audio = browser.gate.audio
+    code = start_fourth_reading(browser, [1])
+    repair = browser.send("sample", True, code=code, pcm=encode(PCM))
+    assert repair["repair"] and "repair" in audio.stage
+    browser.secret = os.urandom(32)
+    browser.enroll()
+    assert audio._profile()["samples"] == [VOICE] * 3
+
+
+def test_malformed_non_string_payload_returns_403(browser):
+    browser.send("start", True, True, transport=123)
+    row = browser.send("start", True, transport=encode(browser.secret))
+    browser.send("sample", True, True, code=row["code"], pcm=123)
+    assert not browser.gate.audio.identity
 
 
 def test_hud_uses_bound_pcm_and_only_consumes_one_ticket(browser):
@@ -196,3 +327,22 @@ def test_check_words_and_vector_reject_bad_evidence():
     assert not matches(OTHER, [VOICE] * 3)
     with pytest.raises(Retry):
         matches([float("nan")] * 256, [VOICE] * 3)
+
+
+def test_isolated_reference_handles_realistic_cosine_clusters():
+    def vec(*coords):
+        return list(coords) + [0.0] * (256 - len(coords))
+
+    s = vec(1.0)
+    x = math.sqrt(0.0568)
+    r1 = vec(0.88, x, math.sqrt(1 - 0.88**2 - 0.0568))
+    r2 = vec(0.89, x, 0.0, math.sqrt(1 - 0.89**2 - 0.0568))
+    p = (0.76 - 0.74 * 0.88) / x
+    r0 = vec(0.74, p, 0.0, 0.0, math.sqrt(1 - 0.74**2 - p**2))
+    assert not matches(s, [r0, r1, r2])
+    assert isolated_reference(s, [r0, r1, r2]) == 0
+    assert isolated_reference(r0, [r1, r2, s]) is None
+    b1 = (0.70 - 0.85 * 0.88) / x
+    borderline = vec(0.85, b1, 0.0, 0.0, math.sqrt(1 - 0.85**2 - b1**2))
+    assert isolated_reference(s, [borderline, r1, r2]) is None
+    assert isolated_reference(VOICE, [OTHER, OTHER, VOICE]) is None

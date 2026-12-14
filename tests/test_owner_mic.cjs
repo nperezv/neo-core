@@ -7,12 +7,12 @@ const test = require("node:test");
 const { webcrypto, randomBytes } = require("node:crypto");
 const source = readFileSync(path.join(__dirname, "../src/neo_core/ui/owner-mic.js"),"utf8");
 
-function harness() {
+function harness(fourthReplies=[]) {
   const nodes = {}, calls = [];
   const node = id => nodes[id] ??= {hidden:false, value:"", textContent:"", focus(){}};
-  const metrics={opened:0, closed:0, stored:null, details:0, checked:0};
+  const metrics={opened:0, closed:0, stored:null, details:0, checked:0,actions:[]};
   const code=randomBytes(32);
-  let browserKey;
+  let browserKey, enrollment, progress, paired=false;
   function database(){
     return {
       close(){},
@@ -38,13 +38,28 @@ function harness() {
       additionalData:enc.encode("neo.owner.pcm.1.request")},key,req.body.subarray(12));
     const data=JSON.parse(new TextDecoder().decode(raw));
     assert.equal(data.session,"hud_main");
+    metrics.actions.push(data.action);
     const result={nonce:data.nonce};
-    if (data.action==="start") browserKey=Buffer.from(data.transport,"base64");
+    if (data.action==="start") {
+      browserKey=Buffer.from(data.transport,"base64");
+      enrollment=data.enrollment;
+      assert.equal(enrollment.length,32);
+    }
+    if (url.includes("pairing=true")) {
+      if (paired) return {ok:false,status:403};
+      assert.equal(data.enrollment,enrollment);
+    }
     if (data.action==="sample" || data.action==="start") {
       const reading=(data.action==="start"?0:Number(data.code))+1;
-      if (reading<5) Object.assign(result,{reading,code:String(reading),phrase:"Lectura "+reading});
-      else result.paired=true;
+      if (reading===5 && fourthReplies.length) Object.assign(result,fourthReplies.shift());
+      else if (reading<5) Object.assign(result,{reading,code:String(reading),phrase:"Lectura "+reading});
+      else result.paired=paired=true;
+      if (result.reading) progress={...result};
+    } else if (data.action==="progress") {
+      assert.equal(data.pcm,undefined);
+      Object.assign(result,progress,{nonce:data.nonce});
     } else if (data.action==="inspect") {
+      if (!paired) return {ok:false,status:403};
       Object.assign(result,{pending:true,digest:"demo",attempts:3,label:"echo 4",phrase:"FRASE"});
       metrics.details++;
     } else {
@@ -59,7 +74,7 @@ function harness() {
     return {ok:true,arrayBuffer:async()=>new Uint8Array(Buffer.concat([iv,Buffer.from(out)]))};
   }
   const env = vm.createContext({
-    crypto:webcrypto,TextEncoder,TextDecoder,URL,Blob,btoa,atob,fetch:exchange,
+    crypto:webcrypto,TextEncoder,TextDecoder,URL,Blob,btoa,atob,fetch:exchange,AbortController,
     resetAudioQueue(){},voiceNote(){},checkApproval(){metrics.checked++;}, listening:false,
     indexedDB:{open(){const req={result:database()};queueMicrotask(()=>req.onsuccess());return req;}},
     navigator:{mediaDevices:{async getUserMedia(){metrics.opened++;return {
@@ -112,6 +127,187 @@ test("el registro cifra cuatro lecturas, la quinta usa el micrófono del panel s
   await node("owner-open").onclick();
   assert.match(node("owner-feedback").textContent,/Vínculo comprobado/);
   assert.equal(metrics.opened,5);
+});
+
+async function failedCheck(reply) {
+  const h=harness([reply]);
+  const {env,node,metrics,code}=h;
+  env.ownerMic.update({audio_ready:true},"hud_main");
+  await node("owner-open").onclick();
+  node("owner-key").value=code.toString("base64url");
+  await node("owner-start").onclick();
+  for(let i=1;i<=4;i++) await node("owner-read").onclick();
+  assert.equal(metrics.checked,0);
+  assert.equal(node("owner-restart").hidden,false);
+  return h;
+}
+
+test("una muestra aislada requiere una nueva lectura y otra comprobación",async()=>{
+  const {node,metrics}=await failedCheck({reading:2,repair:true,code:"3",phrase:"Corregir"});
+  assert.match(node("owner-title").textContent,/Repetir la muestra 2/);
+  assert.equal(node("owner-phrase").textContent,"Corregir");
+  await node("owner-read").onclick();
+  assert.equal(node("owner-phrase").textContent,"Lectura 4");
+  assert.equal(metrics.checked,0);
+  await node("owner-read").onclick();
+  assert.equal(metrics.checked,1);
+  assert.equal(metrics.opened,6);
+  assert.equal(metrics.closed,6);
+  assert.equal(node("owner-restart").hidden,true);
+});
+
+test("se puede repetir solo la cuarta o reiniciar con la invitación en memoria",async()=>{
+  const retry=await failedCheck({retry:"Conservo las tres muestras"});
+  assert.match(retry.node("owner-feedback").textContent,/Conservo/);
+  assert.equal(retry.node("owner-phrase").textContent,"Lectura 4");
+  await retry.node("owner-read").onclick();
+  assert.equal(retry.metrics.checked,1);
+  assert.equal(retry.metrics.opened,5);
+
+  const {node,metrics}=await failedCheck({retry:"Reintente"});
+  assert.equal(node("owner-key").value,"");
+  await node("owner-restart").onclick();
+  assert.equal(node("owner-phrase").textContent,"Lectura 1");
+  assert.equal(node("owner-restart").hidden,true);
+  assert.equal(metrics.opened,4);
+  assert.equal(metrics.checked,0);
+  await node("owner-close").onclick();
+  assert.equal(node("owner-panel").hidden,true);
+});
+
+test("un fallo durante la reparación conserva la muestra a repetir y el reinicio avisa si caducó el código",async()=>{
+  const h=await failedCheck({reading:2,repair:true,code:"3",phrase:"Corregir"});
+  const {env,node,metrics}=h;
+  const realFetch=env.fetch;
+  let mode="retry-repair";
+  env.fetch=async(url,req)=>{
+    if (mode==="retry-repair") {
+      mode="ok";
+      const enc=new TextEncoder();
+      const key=await webcrypto.subtle.importKey("raw",h.code,"AES-GCM",false,["encrypt","decrypt"]);
+      const plain=await webcrypto.subtle.decrypt(
+        {name:"AES-GCM",iv:req.body.subarray(0,12),additionalData:enc.encode("neo.owner.pcm.1.request")},
+        key,req.body.subarray(12));
+      const {nonce}=JSON.parse(new TextDecoder().decode(plain));
+      const iv=randomBytes(12);
+      const out=await webcrypto.subtle.encrypt(
+        {name:"AES-GCM",iv,additionalData:enc.encode("neo.owner.pcm.1.response")},
+        key,enc.encode(JSON.stringify({nonce,retry:"No entendí la frase"})));
+      return {ok:true,arrayBuffer:async()=>new Uint8Array(Buffer.concat([iv,Buffer.from(out)]))};
+    }
+    if (mode==="expired") return {ok:false,status:403};
+    return realFetch(url,req);
+  };
+  await node("owner-read").onclick();
+  assert.match(node("owner-title").textContent,/Repetir la muestra 2/);
+  assert.match(node("owner-feedback").textContent,/No entendí la frase/);
+  assert.equal(node("owner-phrase").textContent,"Corregir");
+  assert.equal(node("owner-restart").hidden,false);
+  mode="expired";
+  await node("owner-restart").onclick();
+  assert.match(node("owner-feedback").textContent,/10 minutos/);
+  assert.equal(metrics.checked,0);
+  await node("owner-close").onclick();
+  assert.equal(node("owner-panel").hidden,true);
+});
+
+function loseReply(h) {
+  const exchange=h.env.fetch;
+  h.env.fetch=async(...args)=>{
+    h.env.fetch=exchange;
+    await exchange(...args);
+    throw new TypeError("response lost");
+  };
+}
+
+test("recupera el inicio, una muestra, la reparación y el alta sin reenviar audio",async()=>{
+  const h=harness([{reading:2,repair:true,code:"3",phrase:"Corregir"}]);
+  const {env,node,metrics,code}=h;
+  env.ownerMic.update({audio_ready:true},"hud_main");
+  await node("owner-open").onclick();
+  node("owner-key").value=code.toString("base64url");
+  loseReply(h);
+  await node("owner-start").onclick();
+  for (const phrase of ["Lectura 1","Lectura 2","Lectura 3","Lectura 4","Corregir","Lectura 4"]) {
+    assert.equal(node("owner-phrase").textContent,phrase);
+    assert.equal(metrics.checked,0);
+    loseReply(h);
+    await node("owner-read").onclick();
+  }
+  assert.equal(metrics.opened,6);
+  assert.equal(metrics.closed,6);
+  assert.equal(metrics.actions.filter(a=>a==="sample").length,6);
+  assert.equal(metrics.actions.filter(a=>a==="progress").length,7);
+  assert.equal(metrics.actions.at(-1),"inspect");
+  assert.equal(metrics.checked,1);
+  assert.equal(node("owner-panel").hidden,true);
+});
+
+test("recuperar tras un corte largo consulta el estado sin abrir el micro ni vincular",async()=>{
+  const {env,node,metrics}=await failedCheck({retry:"Reintente"});
+  const normal=env.fetch;
+  env.fetch=async()=>{throw new TypeError("offline");};
+  await node("owner-read").onclick();
+  assert.equal(node("owner-read").textContent,"Recuperar registro");
+  assert.equal(node("owner-phrase").textContent,"");
+  assert.equal(metrics.opened,5);
+  env.fetch=normal;
+  await node("owner-read").onclick();
+  assert.equal(metrics.opened,5);
+  assert.equal(metrics.checked,0);
+  assert.equal(metrics.actions.at(-1),"progress");
+  assert.equal(node("owner-phrase").textContent,"Lectura 4");
+  assert.equal(node("owner-read").textContent,"Leer la frase");
+  await node("owner-read").onclick();
+  assert.equal(metrics.checked,1);
+});
+
+test("una respuesta final truncada exige verificar la clave local antes de anunciar el alta",async()=>{
+  const {env,node,metrics}=await failedCheck({retry:"Reintente"});
+  const normal=env.fetch;
+  env.fetch=async(...args)=>{
+    env.fetch=normal;
+    await normal(...args);
+    return {ok:true,arrayBuffer:async()=>new Uint8Array(20)};
+  };
+  await node("owner-read").onclick();
+  assert.deepEqual(metrics.actions.slice(-3),["sample","progress","inspect"]);
+  assert.equal(metrics.checked,1);
+  assert.equal(metrics.opened,5);
+});
+
+test("al cancelar durante la recuperación una respuesta tardía no reabre el panel",async()=>{
+  const {env,node,metrics}=await failedCheck({retry:"Reintente"});
+  const normal=env.fetch;
+  let release;
+  const wait=new Promise(resolve=>{release=resolve;});
+  let markStarted;
+  const started=new Promise(resolve=>{markStarted=resolve;});
+  let sent=false;
+  env.fetch=async(...args)=>{
+    if (!sent) { sent=true; throw new TypeError("offline"); }
+    markStarted();
+    await wait;
+    return normal(...args);
+  };
+  const request=node("owner-read").onclick();
+  await started;
+  node("owner-close").onclick();
+  release();
+  await request;
+  assert.equal(node("owner-panel").hidden,true);
+  assert.equal(node("owner-phrase").textContent,"");
+  assert.equal(metrics.checked,0);
+  assert.equal(metrics.closed,metrics.opened);
+});
+
+test("un código caducado al leer la cuarta nunca equivale a un alta",async()=>{
+  const {env,node,metrics}=await failedCheck({retry:"Reintente"});
+  env.fetch=async()=>({ok:false,status:403});
+  await node("owner-read").onclick();
+  assert.equal(metrics.checked,0);
+  assert.equal(node("owner-read").hidden,true);
+  assert.match(node("owner-feedback").textContent,/10 minutos/);
 });
 
 test("el acceso HTTP señala el mismo HUD por HTTPS sin aceptar códigos ni abrir audio",async()=>{

@@ -16,7 +16,17 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from neo_core.config import Settings
 from neo_core.voice.pair import INVITATION_TTL, OwnerDevice, _write
-from neo_core.voice.verifier import MAX_BYTES, RATE, Retry, Verifier, challenge, matches, phrase
+from neo_core.voice.verifier import (
+    MAX_BYTES,
+    RATE,
+    Retry,
+    Verifier,
+    challenge,
+    consistent_trio,
+    isolated_reference,
+    matches,
+    phrase,
+)
 
 if TYPE_CHECKING:
     from neo_core.core.approvals import Approvals, Origin
@@ -27,6 +37,8 @@ RESPONSE = b"neo.owner.pcm.1.response"
 
 
 def decode(text: str) -> bytes:
+    if not isinstance(text, str):
+        raise ValueError("Invalid encoding")
     return base64.b64decode(text.encode("ascii"), altchars=b"-_", validate=True)
 
 
@@ -107,44 +119,83 @@ class OwnerAudio:
             raise Retry("Necesito una lectura completa de entre cuatro y doce segundos.")
         return value
 
+    def _next_reading(self):
+        stage = self.stage
+        code = challenge()
+        while code in stage["used"]:
+            code = challenge()
+        stage["used"].add(code)
+        stage["code"] = code
+        return self._progress()
+
     def _progress(self):
+        stage = self.stage
+        code = stage["code"]
         return {
-            "reading": len(self.stage["samples"]) + 1,
-            "phrase": phrase(self.stage["code"]),
-            "code": self.stage["code"],
+            "reading": stage.get("repair", len(stage["samples"])) + 1,
+            "repair": "repair" in stage,
+            "phrase": phrase(code),
+            "code": code,
         }
 
     async def _enroll(self, req, origin, invite):
+        enrollment = req.get("enrollment")
+        if enrollment is not None and (not isinstance(enrollment, str) or len(enrollment) != 32):
+            raise ValueError("Invalid enrollment ID")
         if req["action"] == "start":
             transport = secret(req["transport"])
             if transport == invite:
                 raise ValueError("Separate keys required")
             self.stage = {
                 "transport": transport,
-                "device": origin.device,
+                "origin": origin,
+                "enrollment": enrollment,
                 "invite": invite,
                 "samples": [],
-                "code": challenge(),
+                "used": set(),
             }
-            return self._progress()
+            return self._next_reading()
         stage = self.stage
         if (
-            req["action"] != "sample"
-            or not stage
-            or stage["device"] != origin.device
-            or stage["code"] != req["code"]
+            not stage
+            or stage["origin"] != origin
+            or stage["enrollment"] != enrollment
             or stage["invite"] != invite
         ):
             raise ValueError("Invalid enrollment")
+        # A dropped response must never cause the browser to resubmit audio.
+        # Legacy clients can still enroll, but cannot resume an unidentified session.
+        if req["action"] == "progress" and enrollment:
+            return self._progress()
+        if req["action"] != "sample" or stage["code"] != req["code"]:
+            raise ValueError("Invalid reading")
         sample = await asyncio.to_thread(self.verifier.extract, self._pcm(req), stage["code"])
         if self._invitation() != invite or self.identity or stage is not self.stage:
             raise ValueError("Invitation changed")
+        if "repair" in stage:
+            trial = stage["samples"].copy()
+            trial[stage["repair"]] = sample
+            if not consistent_trio(trial):
+                raise Retry(
+                    "Esta lectura sigue siendo distinta. Conservo las otras dos. "
+                    "Repita la misma frase a la distancia inicial o reinicie las cuatro lecturas."
+                )
+            stage["samples"] = trial
+            del stage["repair"]
+            return self._next_reading()
         if len(stage["samples"]) < 3:
             stage["samples"].append(sample)
-            stage["code"] = challenge()
-            return self._progress()
+            return self._next_reading()
         if not matches(sample, stage["samples"]):
-            raise Retry("No he podido confirmar el perfil. Repita la comprobación en silencio.")
+            # A failed check can flag a bad reference, but never becomes one itself.
+            index = isolated_reference(sample, stage["samples"])
+            if index is not None:
+                stage["repair"] = index
+                return self._next_reading()
+            raise Retry(
+                "He entendido la frase, pero la voz no coincide lo suficiente. "
+                "Conservo las tres muestras. Repita la cuarta a la misma distancia del micrófono."
+            )
         wrap = Fernet.generate_key()
         profile = {
             "samples": stage["samples"],

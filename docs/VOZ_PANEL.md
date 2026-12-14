@@ -25,8 +25,16 @@ El navegador necesita un [contexto seguro para usar el micrófono](https://devel
 1. Si activa el HTTPS integrado, copie a PowerShell las tres líneas que muestra la consola privada del servidor, empezando por `$f =`. Descargan solo el certificado público, comprueban su huella contra la procedente de la consola y abren el visor de certificados de Windows. No lo instalan. Si no coincide, deténgase. No copie instrucciones de confianza desde la página HTTP.
 2. Solo si reconoce su servidor y decide confiar en el emisor local, en el visor pulse **Instalar certificado → Usuario actual → Colocar todos los certificados en el siguiente almacén → Entidades de certificación raíz de confianza**. Verifique que el nombre corresponde a NEO y a la IP del servidor. Este cambio afecta a la confianza de ese usuario de Windows. [Información de Chromium sobre confianza local](https://chromium.googlesource.com/chromium/src/+/main/net/data/ssl/chrome_root_store/faq.md).
 3. Abra la URL HTTPS mostrada en la consola. Si aparece una advertencia, no la omita. Revise la IP, la fecha y el certificado. Guarde la página HTTPS como favorita. El acceso HTTP ofrece el enlace **Voz · Abrir HTTPS**. Las solicitudes iniciadas en una pestaña HTTP no se trasladan a la sesión HTTPS.
-4. Pulse **Vincular mi voz** e introduzca el código privado en su campo. No lo pegue en el chat. Lea tres frases y una cuarta de comprobación, esperando al indicador **Escuchando**. Tras el registro, **Mi voz** comprueba el vínculo sin abrir el micrófono. Si caduca el código, ejecute solo `docker compose exec -T neo-core python -m neo_core.voice.owner_audio` desde la consola.
+4. Pulse **Vincular mi voz** e introduzca el código privado en su campo. No lo pegue en el chat. Pulse **Leer la frase** y espere a que aparezca **Escuchando**. Lea cada frase completa en unos cinco a siete segundos. Mantenga la distancia al micrófono. Las tres primeras lecturas forman el perfil y la cuarta lo comprueba.
 5. Conserve el navegador y el perfil utilizados. Si ya había registrado su voz desde otro origen, debe revocar el vínculo anterior antes de registrar otro. Para avisos en Android consulte la [guía del móvil](VOZ_MOVIL.md).
+
+### Si se interrumpe el registro
+
+- Si NEO identifica una muestra inicial que difiere claramente de las otras, pedirá repetir solo esa muestra. Comprobará la repetición con las dos que conservó antes de pedir otra frase final. La lectura rechazada nunca se incorpora al perfil.
+- Si NEO no puede identificar una muestra concreta, conserva las tres y pide repetir la cuarta. Si cambió de micrófono o persiste el problema, pulse **Reiniciar las cuatro lecturas**. El plazo original de diez minutos sigue corriendo.
+- Si pierde la conexión, deje abierta esa pestaña. NEO intenta recuperar el paso pendiente. Si aparece **Recuperar registro**, púlselo al volver la red. Esta consulta mantiene el micrófono cerrado y no reenvía grabaciones. Si el servidor ya guardó el perfil, el HUD comprueba el vínculo con la clave del navegador.
+- Reiniciar el servidor, cerrar la pestaña o cambiar de sesión puede interrumpir un registro incompleto. Si el código caducó, pulse **Cancelar** y genere otro desde la consola del servidor con `docker compose exec -T neo-core python -m neo_core.voice.owner_audio --if-needed`. El comando conserva los perfiles ya registrados.
+- Tras completar el registro, pulse **Mi voz** para comprobar el vínculo de ese navegador. La prueba de una autorización real se hace por separado.
 
 ### Mantenimiento
 

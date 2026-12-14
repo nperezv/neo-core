@@ -286,7 +286,7 @@
         <select id="project-select" onchange="selectHudProject(this.value)" style="background:var(--bg);color:var(--accent);border:1px solid var(--border);border-radius:8px;padding:3px 8px;font-size:0.78rem;" title="Contexto de proyecto activo (historial, memoria y carpeta propios)">
           <option value="">Proyecto: General</option>
         </select>
-        <button type="button" id="owner-open" hidden>Vincular mi voz</button>
+        <button type="button" id="owner-open" aria-controls="owner-panel" hidden>Vincular mi voz</button>
         <button type="button" id="new-session-btn" onclick="startNewSession()" style="padding:3px 9px;font-size:0.74rem;" title="Iniciar conversación limpia">Nueva sesión</button>
       </div>
     </header>
@@ -305,8 +305,9 @@
       <div id="owner-action" dir="auto"></div>
       <div id="owner-phrase"></div>
       <div id="owner-feedback" role="status"></div>
+      <a id="owner-secure" hidden style="color:var(--accent); margin-right:12px">Abrir el HUD seguro</a>
       <div id="owner-pair" hidden>
-        <input type="password" id="owner-key" maxlength="44" placeholder="Código privado del servidor"
+        <input type="password" id="owner-key" maxlength="44" placeholder="Código privado de la consola de NEO"
                aria-label="Código privado del servidor" autocomplete="off" spellcheck="false">
         <button type="button" id="owner-start">Iniciar registro</button>
       </div>

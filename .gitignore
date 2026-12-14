@@ -17,6 +17,7 @@ env/
 
 # Environment and secrets
 .env
+docker-compose.override.yml
 .env.*
 !.env.example
 *.pem

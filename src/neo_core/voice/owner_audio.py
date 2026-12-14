@@ -239,12 +239,16 @@ class OwnerAudio:
 
 def main():
     parser = argparse.ArgumentParser(description="Voz del propietario en el servidor doméstico")
+    parser.add_argument("--if-needed", action="store_true", help="Conserve un perfil existente.")
     parser.add_argument("--revoke", action="store_true")
     parser.add_argument(
         "--assist", action="store_true", help="Solo el adaptador de audio de Assist"
     )
     args = parser.parse_args()
     owner = OwnerAudio(Settings())
+    if args.if_needed and owner.identity:
+        print("Ya existe un perfil del HUD. No se ha modificado.")
+        return
     if args.revoke:
         owner.revoke(args.assist)
         print("Vínculo de audio revocado. Android se conserva.")

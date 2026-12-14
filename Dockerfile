@@ -23,6 +23,6 @@ RUN pip install --upgrade pip && \
     elif [ "$NEO_FAMILY_VOICE" = "1" ]; then pip install '.[family]'; else pip install .; fi
 ENV NEO_OWNER_AUDIO_MODELS=/opt/neo-owner-models
 
-EXPOSE 8080
+EXPOSE 8080 8443
 
 CMD ["uvicorn", "neo_core.main:app", "--host", "0.0.0.0", "--port", "8080"]

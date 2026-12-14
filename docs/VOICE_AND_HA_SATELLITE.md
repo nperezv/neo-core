@@ -6,10 +6,8 @@
 
 ## 1. Probar hoy con micrófono y altavoces en el Web HUD
 
-1. Abre **`http://10.100.30.106:8080/`** en **Chrome** o **Edge**.
-2. Como Chrome bloquea el micrófono sobre `http://` en IPs de red local, habilítalo una sola vez en este navegador:
-   * Entra en `chrome://flags/#unsafely-treat-insecure-origin-as-secure` *(o `edge://flags/#unsafely-treat-insecure-origin-as-secure`)*.
-   * Añade **`http://10.100.30.106:8080`**, ponlo en **Enabled** y reinicia el navegador.
+1. Sigue la [configuración de voz en el HUD](VOZ_PANEL.md) para activar HTTPS en el servidor.
+2. Abre la dirección HTTPS verificada en Chrome o Edge y permite el micrófono cuando quieras usarlo. El puerto HTTP del altavoz se mantiene independiente.
 3. En el Web HUD:
    * Pulsa **`🎙️`** para hablarle a Neo.
    * Selecciona la salida en el desplegable: **`Voz en navegador`**, **`Altavoz`** o **`Navegador + Altavoz`**.

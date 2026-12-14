@@ -106,8 +106,29 @@ test("el registro cifra cuatro lecturas, la quinta usa el micrófono del panel s
   assert.equal(metrics.opened,5);
   assert.equal(metrics.closed,5);
   assert.equal(calls.length,7);
-  hud.update({waiting:false},"hud_main");
+  hud.update({waiting:false,audio_ready:true,audio_registered:true},"hud_main");
   assert.equal(hud.handleMic(),false);
+  assert.equal(node("owner-open").textContent,"Mi voz");
+  await node("owner-open").onclick();
+  assert.match(node("owner-feedback").textContent,/Vínculo comprobado/);
+  assert.equal(metrics.opened,5);
+});
+
+test("el acceso HTTP señala el mismo HUD por HTTPS sin aceptar códigos ni abrir audio",async()=>{
+  const {env,node,calls,metrics}=harness();
+  const hud=env.ownerMic;
+  const state={audio_ready:true,waiting:false,secure_hud:"https://10.20.30.40:8443"};
+  hud.update(state,"hud_main");
+  assert.equal(node("owner-open").hidden,false);
+  await node("owner-open").onclick();
+  assert.equal(node("owner-secure").href,"https://10.20.30.40:8443/");
+  assert.equal(node("owner-pair").hidden,true);
+  assert.equal(hud.handleMic(),false);
+  hud.update({...state,waiting:true,challenge_required:true,mobile:true},"hud_main");
+  assert.equal(hud.handleMic(),true);
+  assert.match(node("owner-feedback").textContent,/Android/);
+  assert.equal(metrics.opened,0);
+  assert.deepEqual(calls,[]);
 });
 
 test("sin alta o contexto protegido nunca convierte un sí dictado en una prueba de voz",()=>{

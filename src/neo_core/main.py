@@ -598,11 +598,12 @@ def create_app(
         # A shared HUD session name cannot be used as evidence of browser continuity.
         if session_id.startswith(("tg_", "bg_", "ha_assist")):
             raise HTTPException(status_code=400, detail="Reserved channel session")
-        raw = request.cookies.get("neo_conversation", "")
+        raw = request.cookies.get(_conversation_cookie(request), "")
         handle, _, signature = raw.partition(".")
 
         def sign(value: str) -> str:
-            return hmac.new(cookie_key, value.encode(), "sha256").hexdigest()
+            scope = _conversation_cookie(request) + "|" + value
+            return hmac.new(cookie_key, scope.encode(), "sha256").hexdigest()
 
         if not (
             re.fullmatch(r"[a-f0-9]{48}", handle)
@@ -612,9 +613,13 @@ def create_app(
             handle = secrets.token_hex(24)
         return handle + "." + sign(handle)
 
+    def _conversation_cookie(request: Request) -> str:
+        # Ports share a cookie jar. A LAN cookie must not supersede the secure HUD binding.
+        return "__Host-neo_conversation" if request.url.scheme == "https" else "neo_conversation"
+
     def _set_device(response: Response, request: Request, device: str) -> None:
         response.set_cookie(
-            "neo_conversation",
+            _conversation_cookie(request),
             device,
             httponly=True,
             samesite="strict",
@@ -628,11 +633,40 @@ def create_app(
         if not authorization or authorization.strip() != f"Bearer {expected}":
             raise HTTPException(status_code=401, detail="Invalid Assist Bearer token.")
 
+    def _secure_hud(request: Request) -> str:
+        if not cfg.hud_https_ip or request.url.scheme == "https":
+            return ""
+        from neo_core.hud_tls import origin
+
+        return origin(cfg)
+
+    @app.get("/hud/neo.cer", include_in_schema=False)
+    async def hud_certificate() -> Response:
+        if not cfg.hud_https_ip:
+            raise HTTPException(404)
+        from neo_core.hud_tls import public_certificate
+
+        return Response(
+            public_certificate(cfg),
+            media_type="application/pkix-cert",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'attachment; filename="NEO-HUD.cer"',
+            },
+        )
+
     @app.get("/", response_class=HTMLResponse)
     async def hud() -> HTMLResponse:
         html_path = _PACKAGE_ROOT / "ui" / "index.html"
         return HTMLResponse(
-            html_path.read_text(encoding="utf-8"), headers={"Cache-Control": "no-store"}
+            html_path.read_text(encoding="utf-8"),
+            headers={
+                "Cache-Control": "no-store",
+                "Permissions-Policy": "microphone=(self), camera=()",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
         )
 
     @app.get("/owner-mic.js")
@@ -663,6 +697,8 @@ def create_app(
 
     @app.post("/v1/approvals/voice")
     async def hud_voice(request: Request, session_id: str, pairing: bool = False) -> Response:
+        if _secure_hud(request):
+            raise HTTPException(403, "Abra el HUD HTTPS para verificar su voz.")
         device = _conversation_device(request, session_id)
         response = await _voice_exchange(request, Origin("web", session_id, device), pairing)
         _set_device(response, request, device)
@@ -712,7 +748,7 @@ def create_app(
     async def approval_status(session_id: str, request: Request, response: Response) -> dict:
         response.headers["Cache-Control"] = "no-store"
         origin = Origin("web", session_id, _conversation_device(request, session_id))
-        return container.agent.approvals.status(origin)
+        return {**container.agent.approvals.status(origin), "secure_hud": _secure_hud(request)}
 
     @app.get("/v1/status")
     async def status() -> dict[str, object]:

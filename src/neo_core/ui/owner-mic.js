@@ -11,7 +11,7 @@
   const keyFor = raw => crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
   const usable = () => window.isSecureContext && crypto.subtle && navigator.mediaDevices?.getUserMedia
     && window.AudioWorkletNode && window.indexedDB;
-  const secureHint = "Abra el panel por HTTPS o desde localhost para usar el micrófono protegido.";
+  const secureHint = "Abra el HUD por HTTPS de confianza para verificar la voz con este navegador.";
   let pending = false, enrolling = false, running = false, inspecting = false;
   let proposal = null, reading = null, invitation = null, candidate = null, cancel = null;
   let generation = 0, currentSession = "", lastStatus = {};
@@ -119,7 +119,7 @@
     pending=enrolling=running=inspecting=false;
     reading=invitation=candidate=proposal=null;
     el("key").value="";
-    for (const id of ["panel","pair","read","close"]) el(id).hidden=true;
+    for (const id of ["panel","pair","read","close","secure"]) el(id).hidden=true;
     for (const id of ["start","read"]) el(id).disabled=false;
     for (const id of ["feedback","phrase","action","notice"]) el(id).textContent="";
   }
@@ -133,13 +133,44 @@
     el("feedback").textContent="Pulse el micrófono. Cuando vea «Escuchando», lea despacio la frase.";
   }
 
-  el("open").onclick=()=>{
+  function secureLink() {
+    if (!lastStatus.secure_hud) return false;
+    const url=new URL(lastStatus.secure_hud);
+    if (url.protocol!=="https:" || url.username || url.password) return true;
+    el("secure").href=url.href;
+    el("secure").hidden=false;
+    return true;
+  }
+
+  el("open").onclick=async()=>{
     if (pending || running || listening) return;
     reset();
-    enrolling=true;
     el("panel").hidden=el("close").hidden=false;
+    if (secureLink()) {
+      el("title").textContent="Voz en el HUD";
+      el("notice").textContent="Use la dirección HTTPS de NEO para registrar su voz y hacer las peticiones desde esa misma pestaña.";
+      el("feedback").textContent="Si el navegador no reconoce el certificado, compruebe su huella en la consola del servidor antes de continuar.";
+      return;
+    }
+    if (lastStatus.audio_registered) {
+      const epoch=generation;
+      el("title").textContent="Identidad de voz";
+      if (!usable()) { el("feedback").textContent=secureHint; return; }
+      try {
+        const key=await keyStore();
+        if (epoch!==generation) return;
+        if (!key) throw new Error("Vínculo ausente");
+        await exchange(key,{action:"inspect"});
+        if (epoch===generation) el("feedback").textContent="Vínculo comprobado. El micrófono está cerrado. Cuando NEO pida autorización, púlselo para leer la frase.";
+      } catch {
+        if (epoch===generation) el("feedback").textContent="No se ha podido validar el vínculo de este navegador. Compruebe la conexión y use la misma dirección y perfil con los que registró su voz.";
+      }
+      return;
+    }
+    enrolling=true;
     el("title").textContent="Vincular la voz de este navegador";
-    el("notice").textContent="El audio se enviará cifrado a su servidor NEO. Ahí se guardarán tres muestras numéricas de su voz. La cuarta lectura las comprueba.";
+    el("notice").textContent="NEO guardará en su servidor tres muestras numéricas de su voz. Una cuarta lectura las comprobará. El audio viaja cifrado.";
+    el("feedback").textContent="Introduzca aquí el código de diez minutos que muestra la consola del servidor. Mantenga esta pestaña abierta.";
     if (!usable()) { el("feedback").textContent=secureHint; return; }
     el("pair").hidden=false;
     el("key").focus();
@@ -176,6 +207,7 @@
     const epoch=generation;
     inspecting=true;
     try {
+      if (secureLink()) throw new Error("Complete esta solicitud en Android. Para la próxima petición por voz, abra primero el HUD seguro.");
       if (!lastStatus.audio_ready || !lastStatus.audio_registered)
         throw new Error("Este panel aún no verifica la voz. La autorización sigue pendiente en su dispositivo vinculado.");
       if (!usable()) throw new Error(secureHint);
@@ -262,12 +294,14 @@
       if (currentSession!==sid || (pending && lastStatus.request_id!==status.request_id)) reset();
       currentSession=sid;
       lastStatus=status;
-      el("open").hidden=!status.audio_ready || status.audio_registered || status.waiting;
+      el("open").hidden=!status.audio_ready || status.waiting;
+      el("open").textContent=status.secure_hud ? "Voz · Abrir HTTPS" :
+        (status.audio_registered ? "Mi voz" : "Vincular mi voz");
       if (!status.challenge_required) {
         if (pending) reset();
         return;
       }
-      if (enrolling) reset();
+      if (enrolling || (!pending && !el("panel").hidden)) reset();
       pending=true;
       el("panel").hidden=false;
       el("title").textContent="Autorización pendiente";

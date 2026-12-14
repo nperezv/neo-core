@@ -4,27 +4,36 @@ En una conversación normal, el botón de micrófono dicta texto. Cuando hay una
 
 Un «sí, adelante» escrito o dictado carece de prueba vocal y deja pendiente la operación. La frase de verificación no se envía al chat. El panel consulta el recibo para mostrar qué canal resolvió la operación.
 
-## Primera configuración del PC
+## Activar la voz en el HUD del servidor
 
-1. Actualice el servidor desde su consola privada.
+Use el mismo HUD de NEO desde el navegador. No hace falta ejecutar ningún programa de NEO en Windows. El servidor mantiene una sola aplicación, una cola de autorizaciones y una sola instancia de Telegram y del programador. El acceso HTTPS del HUD escucha en el puerto 8443 de la dirección privada indicada. El puerto 8080 se conserva para los clientes existentes, incluidos Android y Cast.
+
+Desde la consola privada del servidor, sustituya `IP_PRIVADA_DEL_SERVIDOR` por la IPv4 privada estable que ya usa para acceder a NEO. Espere a que terminen las tareas activas. Al reiniciar se pierden las solicitudes pendientes.
 
 ```sh
 cd /opt/neo-core &&
 git pull --ff-only &&
-sh deploy/activar-voz.sh
+sh deploy/activar-hud.sh IP_PRIVADA_DEL_SERVIDOR
 ```
 
-El programa construye la imagen de NEO con las dependencias opcionales y dos modelos públicos cuyas huellas SHA-256 están fijadas. Si la compilación termina correctamente, añade `NEO_OWNER_AUDIO=1` a `.env` cuando faltaba, actualiza solamente el contenedor `neo-core`, espera su comprobación de salud y genera un código de alta de diez minutos. Requiere que sus servicios auxiliares ya estén en marcha. El reinicio descarta las peticiones pendientes. El móvil sigue vinculado.
+El asistente de instalación usa la configuración habitual de Docker Compose de este repositorio. Descarga y comprueba los modelos públicos al construir la imagen. Solo actualiza el contenedor `neo-core`, conservando el volumen privado y el emparejamiento de Android. Verifica los dos puertos antes de mostrar la dirección HTTPS, la huella SHA-256 del certificado y el código privado de diez minutos para registrar la voz. El código solo se genera si todavía no hay un perfil del HUD.
 
-2. Abra el panel en un origen seguro, por ejemplo HTTPS de confianza o el lanzador de bucle local descrito abajo. Si no ve **Vincular mi voz**, cierre cualquier autorización anterior y compruebe que esté usando la versión actual del panel. Desde la aplicación de Android compruebe que NEO sigue conectado.
-3. Pulse **Vincular mi voz** e introduzca el código en el campo privado. Mantenga la misma pestaña abierta y use el mismo navegador y perfil. Lea tres frases y una cuarta de comprobación. Espere a ver **Escuchando** antes de cada lectura. Si caduca el código, repita únicamente `docker compose exec -T neo-core python -m neo_core.voice.owner_audio` desde la consola del servidor.
-4. Si va a usar las notificaciones, actualice el APK de Android a 2.0.1 conservando los datos. Abra la app y pulse **Activar avisos** si aparece. El estado debe indicar **Avisos activos**. [Guía del móvil](VOZ_MOVIL.md).
+### Confiar en este HUD en Windows
 
-## Lanzador local para Windows
+El navegador necesita un [contexto seguro para usar el micrófono](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia). Si la red ya dispone de un proxy HTTPS de confianza que dirige el HUD completo a NEO, puede seguir usando ese origen y `sh deploy/activar-voz.sh` en lugar de crear una segunda dirección. Elija una sola dirección antes de vincular el navegador.
 
-El lanzador personal incluye `NEO.pyw`, `server.txt`, `index.html` y `owner-mic.js` en la misma carpeta. Se inicia con doble clic en `NEO.pyw` o con Python 3.12 o posterior. Minimice la ventana mientras usa el panel y ciérrela para detenerlo. Solo escucha en `127.0.0.1:18437` y no necesita abrir puertos en Windows. Para preparar otra copia, guarde `desktop/neo_panel.pyw` junto a los dos archivos de `src/neo_core/ui` y escriba en `server.txt` la dirección privada de NEO con su puerto.
+1. Si activa el HTTPS integrado, copie a PowerShell las tres líneas que muestra la consola privada del servidor, empezando por `$f =`. Descargan solo el certificado público, comprueban su huella contra la procedente de la consola y abren el visor de certificados de Windows. No lo instalan. Si no coincide, deténgase. No copie instrucciones de confianza desde la página HTTP.
+2. Solo si reconoce su servidor y decide confiar en el emisor local, en el visor pulse **Instalar certificado → Usuario actual → Colocar todos los certificados en el siguiente almacén → Entidades de certificación raíz de confianza**. Verifique que el nombre corresponde a NEO y a la IP del servidor. Este cambio afecta a la confianza de ese usuario de Windows. [Información de Chromium sobre confianza local](https://chromium.googlesource.com/chromium/src/+/main/net/data/ssl/chrome_root_store/faq.md).
+3. Abra la URL HTTPS mostrada en la consola. Si aparece una advertencia, no la omita. Revise la IP, la fecha y el certificado. Guarde la página HTTPS como favorita. El acceso HTTP ofrece el enlace **Voz · Abrir HTTPS**. Las solicitudes iniciadas en una pestaña HTTP no se trasladan a la sesión HTTPS.
+4. Pulse **Vincular mi voz** e introduzca el código privado en su campo. No lo pegue en el chat. Lea tres frases y una cuarta de comprobación, esperando al indicador **Escuchando**. Tras el registro, **Mi voz** comprueba el vínculo sin abrir el micrófono. Si caduca el código, ejecute solo `docker compose exec -T neo-core python -m neo_core.voice.owner_audio` desde la consola.
+5. Conserve el navegador y el perfil utilizados. Si ya había registrado su voz desde otro origen, debe revocar el vínculo anterior antes de registrar otro. Para avisos en Android consulte la [guía del móvil](VOZ_MOVIL.md).
 
-El panel local sirve su propia copia de la interfaz. Actualice los dos archivos de interfaz cuando cambien en Git. La conexión con el servidor usa la dirección de `server.txt`. El cifrado específico del canal de voz protege las lecturas, pero el resto de peticiones HTTP del panel requiere una red doméstica de confianza o HTTPS. No exponga el servicio a Internet.
+### Mantenimiento
+
+- La clave de firma del emisor se genera en memoria para emitir un único certificado y no se guarda. El volumen `neo_secrets` conserva el certificado público, el del servidor y su clave privada en `hud-https`. No los comparta. El certificado del servidor dura 365 días. Para consultar la fecha de caducidad y repetir la comprobación de la huella use `docker compose exec -T neo-core python -m neo_core.hud_tls --info`.
+- Antes de que caduque el certificado, o si cambia la IP, retire la configuración HTTPS generada, conserve una copia privada del directorio `hud-https` fuera de la ruta activa y repita la activación. Compruebe la huella nueva y retire el emisor anterior de la confianza local. Mantenga privados los puertos de NEO. HTTPS protege el transporte y no sustituye al control de acceso de la red.
+- El instalador conserva su configuración en `docker-compose.override.yml`. Si tiene una configuración Compose propia, no la sobrescribe. Integre en `neo-core` el argumento de compilación `NEO_OWNER_AUDIO=1`, la variable `NEO_HUD_HTTPS_IP` con su IP privada, el puerto `IP_PRIVADA_DEL_SERVIDOR:8443:8443` y el comando `python -m neo_core.hud_tls`. Antes del primer inicio ejecute `docker compose build neo-core` y `docker compose run --rm --no-deps -T neo-core python -m neo_core.hud_tls --prepare` con esa configuración.
+- Para regresar al modo anterior, aparte únicamente el archivo de Compose creado por el instalador y ejecute `docker compose up -d --no-deps neo-core`. El perfil del HUD sigue asociado al origen HTTPS. Android conserva sus claves.
 
 ## Pruebas que no modifican la casa
 

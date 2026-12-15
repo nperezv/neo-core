@@ -301,6 +301,19 @@ test("al cancelar durante la recuperación una respuesta tardía no reabre el pa
   assert.equal(metrics.closed,metrics.opened);
 });
 
+test("si las referencias son incompatibles no insiste con la cuarta lectura",async()=>{
+  const {node,env,metrics}=await failedCheck({restart_required:true});
+  assert.match(node("owner-title").textContent,/muestras iniciales/);
+  assert.equal(node("owner-phrase").textContent,"");
+  assert.equal(node("owner-read").hidden,true);
+  assert.equal(env.ownerMic.handleMic(),true);
+  assert.equal(metrics.opened,4);
+  await node("owner-restart").onclick();
+  assert.equal(node("owner-phrase").textContent,"Lectura 1");
+  assert.equal(node("owner-read").hidden,false);
+  assert.equal(metrics.checked,0);
+});
+
 test("un código caducado al leer la cuarta nunca equivale a un alta",async()=>{
   const {env,node,metrics}=await failedCheck({retry:"Reintente"});
   env.fetch=async()=>({ok:false,status:403});

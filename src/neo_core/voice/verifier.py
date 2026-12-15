@@ -17,8 +17,14 @@ LEXICON = (
 ).split()
 RATE = 16_000
 MAX_BYTES = 12 * RATE * 2
+# Do not reinterpret existing profiles when changing the HUD enrollment method.
+LEGACY_MATCHER = "pairwise-v1"
+HUD_MATCHER = "centroid-v2"
 MIN_SIMILARITY = 0.75
 MEAN_SIMILARITY = 0.85
+CENTROID_MIN = 0.80
+SUPPORT_MIN = 0.70
+REFERENCE_FLOOR = 0.60
 
 
 class Retry(ValueError):
@@ -42,6 +48,7 @@ def unit(vector):
 
 
 def matches(sample, references):
+    """Original rule for unversioned profiles and Assist."""
     if len(references) != 3:
         return False
     sample = unit(sample)
@@ -50,33 +57,42 @@ def matches(sample, references):
 
 
 def consistent_trio(vectors):
-    """Every reference must agree with the other two before a repair can advance."""
+    """Reject mixed reference sets before computing their center."""
     if len(vectors) != 3:
         return False
     vectors = [unit(row) for row in vectors]
     for i, vector in enumerate(vectors):
         scores = [math.sumprod(vector, other) for j, other in enumerate(vectors) if j != i]
-        if min(scores) < MIN_SIMILARITY or sum(scores) / len(scores) < MEAN_SIMILARITY:
+        if min(scores) < REFERENCE_FLOOR or sum(scores) / len(scores) < SUPPORT_MIN:
             return False
     return True
 
 
+def matches_centroid(sample, references):
+    """Compare a separate reading to the normalized sum and check individual support."""
+    if not consistent_trio(references):
+        return False
+    rows = [unit(row) for row in references]
+    center = unit([math.fsum(column) for column in zip(*rows, strict=True)])
+    sample = unit(sample)
+    scores = sorted(math.sumprod(sample, row) for row in rows)
+    return (
+        math.sumprod(sample, center) >= CENTROID_MIN
+        and scores[1] >= SUPPORT_MIN
+        and scores[0] >= REFERENCE_FLOOR
+    )
+
+
 def isolated_reference(sample, references):
-    """Only during enrollment, locate a single clearly inconsistent reference."""
-    if len(references) != 3:
+    """Suggest a repair only when exactly one exclusion restores consistency."""
+    if len(references) != 3 or consistent_trio(references):
         return None
-    rows = [unit(row) for row in references] + [unit(sample)]
-    isolation_limit = (MIN_SIMILARITY + MEAN_SIMILARITY) / 2
-    for i, row in enumerate(rows[:3]):
-        others = rows[:i] + rows[i + 1 :]
-        scores = [math.sumprod(row, x) for x in others]
-        if (
-            sum(scores) / len(scores) < isolation_limit
-            and max(scores) < MEAN_SIMILARITY
-            and consistent_trio(others)
-        ):
-            return i
-    return None
+    candidates = [
+        i
+        for i in range(3)
+        if consistent_trio([sample, *(row for j, row in enumerate(references) if j != i)])
+    ]
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def check_words(result, code):

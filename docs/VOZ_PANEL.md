@@ -31,10 +31,27 @@ El navegador necesita un [contexto seguro para usar el micrófono](https://devel
 ### Si se interrumpe el registro
 
 - Si NEO identifica una muestra inicial que difiere claramente de las otras, pedirá repetir solo esa muestra. Comprobará la repetición con las dos que conservó antes de pedir otra frase final. La lectura rechazada nunca se incorpora al perfil.
-- Si NEO no puede identificar una muestra concreta, conserva las tres y pide repetir la cuarta. Si cambió de micrófono o persiste el problema, pulse **Reiniciar las cuatro lecturas**. El plazo original de diez minutos sigue corriendo.
+- Si las tres muestras son coherentes y falla la comprobación, puede repetir solo la cuarta frase. Si las tres primeras son incompatibles y NEO no puede aislar una sola, pulse **Reiniciar las cuatro lecturas**. El plazo original de diez minutos sigue corriendo.
 - Si pierde la conexión, deje abierta esa pestaña. NEO intenta recuperar el paso pendiente. Si aparece **Recuperar registro**, púlselo al volver la red. Esta consulta mantiene el micrófono cerrado y no reenvía grabaciones. Si el servidor ya guardó el perfil, el HUD comprueba el vínculo con la clave del navegador.
 - Reiniciar el servidor, cerrar la pestaña o cambiar de sesión puede interrumpir un registro incompleto. Si el código caducó, pulse **Cancelar** y genere otro desde la consola del servidor con `docker compose exec -T neo-core python -m neo_core.voice.owner_audio --if-needed`. El comando conserva los perfiles ya registrados.
 - Tras completar el registro, pulse **Mi voz** para comprobar el vínculo de ese navegador. La prueba de una autorización real se hace por separado.
+
+### Cómo se compara la voz
+
+Las altas nuevas del HUD guardan el identificador `centroid-v2` en el perfil cifrado. NEO comprueba la frase completa y compara la voz de la cuarta lectura con el centro de las tres muestras normalizadas. La misma regla se aplica al autorizar desde el HUD. La cuarta lectura nunca pasa a formar parte del perfil. Las autorizaciones tampoco lo modifican.
+
+- Entre las tres referencias, cada par necesita una similitud coseno de al menos 0,60. La media de cada referencia frente a las otras dos debe alcanzar 0,70.
+- La lectura nueva debe alcanzar 0,80 frente al centro, 0,70 frente a dos muestras como mínimo y 0,60 frente a cada una. Estos valores son umbrales experimentales, no probabilidades.
+- Los perfiles sin identificador conservan la regla original de mínimo 0,75 y media 0,85. Un identificador desconocido bloquea la autorización. Android conserva su propio perfil y el adaptador de Assist mantiene su criterio anterior.
+
+Se evaluó solo la comparación de voz con el modelo WeSpeaker del servidor, sin transcribir las frases de los corpus. Se usaron las tres primeras grabaciones de cada grupo como referencias y el resto como consultas, con 0,35 s de silencio previo y 1,25 s posterior. Los recuentos se refieren a comparaciones, sin reintentos ni reparación.
+
+| Prueba local | Misma voz aceptada antes | Misma voz aceptada ahora | Otra voz aceptada antes y ahora |
+|---|---:|---:|---:|
+| [Mini LibriSpeech, SLR31](https://www.openslr.org/31/), 26 voces, 8 fragmentos de 5 s por voz | 15/130 | 108/130 | 0/3250 |
+| [Español de Argentina, SLR61](https://www.openslr.org/61/), 23 grupos de voz, 6 grabaciones por grupo | 8/69 | 54/69 | 0/1518 |
+
+SLR31 se utilizó para explorar los umbrales. El contraste con SLR61 de Google (Guevara-Rukoz y colaboradores, 2020) usó audios de 48 kHz convertidos a 16 kHz como en el HUD. Los dos conjuntos contienen lecturas de textos distintos. Las pruebas no miden el rendimiento con el micrófono del propietario, con las frases exactas del HUD ni frente a imitaciones. No se distribuyen audios ni perfiles de los corpus.
 
 ### Mantenimiento
 

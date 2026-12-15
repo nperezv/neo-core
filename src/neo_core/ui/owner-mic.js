@@ -165,6 +165,15 @@
     recovering=false;
     reading=value;
     el("pair").hidden=true;
+    if (value.restart_required) {
+      reading=null;
+      el("read").hidden=true;
+      el("restart").hidden=false;
+      el("phrase").textContent="";
+      el("title").textContent="Las muestras iniciales no coinciden entre sí";
+      el("feedback").textContent="No he podido aislar una sola muestra. Reinicie las cuatro lecturas con el mismo micrófono y tono. Si el código sigue vigente, puede reutilizarlo.";
+      return;
+    }
     el("read").textContent="Leer la frase";
     el("read").hidden=false;
     el("restart").hidden=!value.repair;
@@ -197,7 +206,7 @@
       if (epoch!==generation) return;
       const unchanged=reading?.code===state.code;
       showReading(state);
-      if (unchanged) {
+      if (unchanged && !state.restart_required) {
         el("feedback").textContent="NEO sigue esperando esta lectura. Pulse «Leer la frase» y repítala.";
         if (state.reading===4) el("restart").hidden=false;
       }
@@ -261,7 +270,7 @@
     }
     enrolling=true;
     el("title").textContent="Vincular la voz de este navegador";
-    el("notice").textContent="NEO guardará en su servidor tres muestras numéricas de su voz. Una cuarta lectura las comprobará. El audio viaja cifrado.";
+    el("notice").textContent="NEO formará un perfil con tres muestras de su voz y lo comprobará con una cuarta frase. El audio viaja cifrado al servidor. Solo se guardan las muestras numéricas.";
     el("feedback").textContent="Introduzca aquí el código de diez minutos que muestra la consola del servidor. Mantenga esta pestaña abierta.";
     if (!usable()) { el("feedback").textContent=secureHint; return; }
     el("pair").hidden=false;

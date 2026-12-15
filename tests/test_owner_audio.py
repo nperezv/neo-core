@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi.testclient import TestClient
 
@@ -18,7 +19,16 @@ from neo_core.llm.router import ToolCall
 from neo_core.main import create_app
 from neo_core.voice.assist_bridge import AssistAudioBridge
 from neo_core.voice.models import ES
-from neo_core.voice.verifier import Retry, check_words, isolated_reference, matches, phrase
+from neo_core.voice.verifier import (
+    HUD_MATCHER,
+    Retry,
+    check_words,
+    consistent_trio,
+    isolated_reference,
+    matches,
+    matches_centroid,
+    phrase,
+)
 
 VOICE = [1.0] + [0] * 255
 OTHER = [0, 1.0] + [0] * 254
@@ -134,7 +144,11 @@ def test_unclear_mismatch_keeps_all_references_and_allows_restart(browser, incon
     samples = list(audio.stage["samples"])
     pcm = PCM if inconsistent else b"x" * len(PCM)
     reply = browser.send("sample", True, code=code, pcm=encode(pcm))
-    assert "tres muestras" in reply["retry"]
+    if inconsistent:
+        assert reply == {"restart_required": True}
+        assert browser.send("sample", True, code=code, pcm=encode(PCM)) == reply
+    else:
+        assert "tres muestras" in reply["retry"]
     assert not audio.identity and audio.stage["samples"] == samples
     assert audio.stage["code"] == code and "repair" not in audio.stage
     first = browser.send("start", True, transport=encode(os.urandom(32)))
@@ -155,6 +169,46 @@ def test_inconsistent_repair_stays_on_same_reading_until_consistent(browser):
     final = browser.send("sample", True, code=repair["code"], pcm=encode(PCM))
     assert final["reading"] == 4 and not final["repair"] and not audio.identity
     assert browser.send("sample", True, code=final["code"], pcm=encode(PCM))["paired"]
+
+
+def test_centroid_enrollment_and_verification_agree(browser):
+    audio = browser.gate.audio
+    varied = [0.82, math.sqrt(1 - 0.82**2)] + [0.0] * 254
+    assert not matches(varied, [VOICE] * 3)
+    assert matches_centroid(varied, [VOICE] * 3)
+    code = start_fourth_reading(browser)
+    audio.verifier.extract = lambda pcm, code: varied
+    assert browser.send("sample", True, code=code, pcm=encode(PCM))["paired"]
+    assert audio._profile()["matcher"] == HUD_MATCHER
+    browser.origin = Origin("web", "hud_main", browser.client.cookies["neo_conversation"])
+    row = browser.propose()
+    assert browser.send("verify", digest=row["digest"], pcm=encode(PCM))["settled"]
+    browser.gate.tools.execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize("version", [None, "future-version"])
+def test_unversioned_profiles_keep_old_rule_and_unknown_versions_fail_closed(browser, version):
+    browser.enroll()
+    audio = browser.gate.audio
+    profile = audio._profile()
+    del profile["matcher"]
+    if version:
+        profile["matcher"] = version
+    original = Fernet(audio._read("hud-wrap")).encrypt(json.dumps(profile).encode())
+    audio.store._file("hud-owner").write_bytes(original)
+    row = browser.propose()
+    audio.verifier.extract = lambda pcm, code: [0.82, math.sqrt(1 - 0.82**2)] + [0.0] * 254
+    assert "retry" in browser.send("verify", digest=row["digest"], pcm=encode(PCM))
+    browser.gate.tools.execute.assert_not_called()
+    audio.verifier.extract = lambda pcm, code: VOICE
+    result = browser.send("verify", digest=row["digest"], pcm=encode(PCM))
+    assert audio._read("hud-owner") == original
+    if version:
+        assert "retry" in result
+        browser.gate.tools.execute.assert_not_called()
+    else:
+        assert result["settled"]
+        browser.gate.tools.execute.assert_awaited_once()
 
 
 def test_recover_enrollment_without_replaying_samples_or_consuming_requests(browser):
@@ -340,9 +394,29 @@ def test_isolated_reference_handles_realistic_cosine_clusters():
     p = (0.76 - 0.74 * 0.88) / x
     r0 = vec(0.74, p, 0.0, 0.0, math.sqrt(1 - 0.74**2 - p**2))
     assert not matches(s, [r0, r1, r2])
-    assert isolated_reference(s, [r0, r1, r2]) == 0
+    assert matches_centroid(s, [r0, r1, r2])
+    assert isolated_reference(s, [r0, r1, r2]) is None
     assert isolated_reference(r0, [r1, r2, s]) is None
     b1 = (0.70 - 0.85 * 0.88) / x
     borderline = vec(0.85, b1, 0.0, 0.0, math.sqrt(1 - 0.85**2 - b1**2))
     assert isolated_reference(s, [borderline, r1, r2]) is None
     assert isolated_reference(VOICE, [OTHER, OTHER, VOICE]) is None
+    assert isolated_reference(s, [OTHER, r1, r2]) == 0
+
+
+def test_a_strong_center_cannot_mask_inconsistent_individual_support():
+    def at(angle):
+        x = math.radians(angle)
+        return [math.cos(x), math.sin(x)] + [0.0] * 254
+
+    # The center passes in each case. The individual minimum and majority still apply.
+    for angles in [(2, 20, 54), (6, 46, 46)]:
+        refs = [at(angle) for angle in angles]
+        assert consistent_trio(refs)
+        x, y = sum(r[0] for r in refs), sum(r[1] for r in refs)
+        assert x / math.hypot(x, y) > 0.80
+        assert not matches_centroid(VOICE, refs)
+    assert not matches_centroid(VOICE, [VOICE, VOICE, OTHER])
+    assert not matches_centroid(VOICE, [VOICE, VOICE])
+    with pytest.raises(Retry):
+        matches_centroid(VOICE, [VOICE, VOICE, [float("nan")] * 256])

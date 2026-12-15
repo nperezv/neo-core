@@ -17,6 +17,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from neo_core.config import Settings
 from neo_core.voice.pair import INVITATION_TTL, OwnerDevice, _write
 from neo_core.voice.verifier import (
+    HUD_MATCHER,
+    LEGACY_MATCHER,
     MAX_BYTES,
     RATE,
     Retry,
@@ -25,6 +27,7 @@ from neo_core.voice.verifier import (
     consistent_trio,
     isolated_reference,
     matches,
+    matches_centroid,
     phrase,
 )
 
@@ -130,6 +133,8 @@ class OwnerAudio:
 
     def _progress(self):
         stage = self.stage
+        if stage.get("restart_required"):
+            return {"restart_required": True}
         code = stage["code"]
         return {
             "reading": stage.get("repair", len(stage["samples"])) + 1,
@@ -167,6 +172,8 @@ class OwnerAudio:
         # Legacy clients can still enroll, but cannot resume an unidentified session.
         if req["action"] == "progress" and enrollment:
             return self._progress()
+        if req["action"] == "sample" and stage.get("restart_required"):
+            return self._progress()
         if req["action"] != "sample" or stage["code"] != req["code"]:
             raise ValueError("Invalid reading")
         sample = await asyncio.to_thread(self.verifier.extract, self._pcm(req), stage["code"])
@@ -186,18 +193,24 @@ class OwnerAudio:
         if len(stage["samples"]) < 3:
             stage["samples"].append(sample)
             return self._next_reading()
-        if not matches(sample, stage["samples"]):
+        if not matches_centroid(sample, stage["samples"]):
             # A failed check can flag a bad reference, but never becomes one itself.
             index = isolated_reference(sample, stage["samples"])
             if index is not None:
                 stage["repair"] = index
                 return self._next_reading()
+            if not consistent_trio(stage["samples"]):
+                # Another fourth reading alone cannot make these references consistent.
+                stage["restart_required"] = True
+                return self._progress()
             raise Retry(
-                "He entendido la frase, pero la voz no coincide lo suficiente. "
-                "Conservo las tres muestras. Repita la cuarta a la misma distancia del micrófono."
+                "La frase es correcta y las tres muestras iniciales son coherentes. "
+                "La cuarta no ha coincidido. Conservo las tres muestras. "
+                "Repita solo esta frase con su tono habitual."
             )
         wrap = Fernet.generate_key()
         profile = {
+            "matcher": HUD_MATCHER,
             "samples": stage["samples"],
             "key": base64.b64encode(stage["transport"]).decode(),
         }
@@ -229,7 +242,13 @@ class OwnerAudio:
             )
         self.failures[p.key] = self.failures.get(p.key, 0) + 1
         sample = await asyncio.to_thread(self.verifier.extract, self._pcm(req), p.challenge)
-        if not matches(sample, profile["samples"]):
+        matcher = profile.get("matcher", LEGACY_MATCHER)
+        if matcher not in (LEGACY_MATCHER, HUD_MATCHER):
+            raise Retry("No reconozco el formato del perfil. No he autorizado la operación.")
+        compare = (
+            matches_centroid if matcher == HUD_MATCHER and origin.channel == "web" else matches
+        )
+        if not compare(sample, profile["samples"]):
             raise Retry("La voz no coincide lo suficiente. No he autorizado la operación.")
         if self.identity != identity or self._pending(gate, origin) is not p:
             raise Retry("Solicitud cerrada durante la lectura. Consulte el resultado en NEO.")

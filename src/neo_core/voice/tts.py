@@ -44,9 +44,12 @@ def strip_id3v2(mp3_bytes: bytes) -> bytes:
 def clean_text_for_speech(text: str) -> str:
     """Strip Markdown code blocks and formatting symbols so speech sounds natural."""
     cleaned = _CODE_BLOCK_RE.sub(" He dejado el código en pantalla. ", text)
+    cleaned = re.sub(r"([.:!?])\s*\n+\s*•\s*", r"\1 ", cleaned)
+    cleaned = re.sub(r"\n+\s*•\s*", ", ", cleaned)
+    cleaned = cleaned.replace("•", "")
     cleaned = _INLINE_MD_RE.sub("", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:2000]
+    return cleaned[:6000]
 
 
 def split_ready_sentences(

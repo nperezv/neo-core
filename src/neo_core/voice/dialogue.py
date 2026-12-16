@@ -9,6 +9,7 @@ from neo_core.core.conversation import Intent, daypart, words
 
 ACK_DELAY_SECONDS = 3.2
 SPOKEN_BLOCK_CHARS = 1100
+_TECH_HEADING_RE = re.compile(r"\r?\n+#{2,3}\s+Detalles técnicos\b[^\r\n]*(?:\r?\n|$)")
 
 
 def _should_emit_early_tool_ack(tool_name: str, args: dict[str, Any] | None = None) -> bool:
@@ -127,12 +128,15 @@ class VoiceTurn:
         if self.automatic:
             return (
                 "The voice channel delivers your answer itself. Reply with the actual spoken "
-                "words. Never call speak_on_speaker or narrate dispatch, receipt or playback."
-                " Aim for at most two short, connected sentences for everyday questions. "
-                "Allow more when explicitly asked for details or for an important warning. "
-                "Keep all decisions, risks and dates in those sentences. If the HUD needs "
-                "optional technical details put them below a separate '### Detalles técnicos' "
-                "heading. Avoid reading lists and internal IDs."
+                "words. Never call speak_on_speaker or narrate dispatch, receipt or playback. "
+                "Aim for at most two short, connected sentences for routine status updates or "
+                "simple questions, keeping all decisions, risks and dates in those sentences. "
+                "Whenever the user explicitly asks for details, recipes, ingredients, lists, "
+                "step-by-step instructions or full explanations, deliver the complete requested "
+                "content right in the main answer so it is read aloud in full—never hide "
+                "requested user content under '### Detalles técnicos'. Reserve "
+                "'### Detalles técnicos' strictly for optional unrequested diagnostics (entity "
+                "IDs, commands, logs, raw metrics) on technical queries, and omit it otherwise."
             )
         if self.intent.speaker_request:
             return (
@@ -142,9 +146,14 @@ class VoiceTurn:
             )
         if self.browser:
             return (
-                "Write for the ear. For routine answers prefer at most two short, connected "
-                "sentences, without lists. Keep all dates, risks and permission requests "
-                "audible. Put optional details below a '### Detalles técnicos' heading."
+                "Write for the ear. For routine status updates or simple questions prefer at most "
+                "two short, connected sentences, keeping dates, risks and permission requests "
+                "audible. Whenever the user explicitly asks for details, recipes, ingredients, "
+                "lists, step-by-step instructions or full explanations, deliver the complete "
+                "requested content right in the main answer so it is read aloud in full—never "
+                "hide requested user content under '### Detalles técnicos'. Reserve "
+                "'### Detalles técnicos' strictly for optional unrequested diagnostics (entity "
+                "IDs, commands, logs, raw metrics) on technical queries, and omit it otherwise."
             )
         return ""
 
@@ -237,8 +246,10 @@ class VoiceTurn:
 
     @staticmethod
     def spoken(text: str) -> str:
-        lead, marker, _ = text.partition("\n### Detalles técnicos\n")
-        return lead.rstrip() if marker and lead.strip() else text
+        parts = _TECH_HEADING_RE.split(text, maxsplit=1)
+        if len(parts) > 1 and parts[0].strip():
+            return parts[0].rstrip()
+        return text
 
     def unspoken(self, text: str) -> str:
         text = self.spoken(text)

@@ -182,3 +182,21 @@ test("playing mide un único inicio y el micrófono corta la reproducción anter
   t.env.timingMark(timing, "answer");
   assert.equal(timing.answer, undefined);
 });
+
+test("el dictado continuo conserva tramos ya cerrados aunque haya pausas y otro tramo interino", async () => {
+  const t = setup();
+  const r = t.start();
+  assert.equal(r.continuous, true);
+  r.stop = () => r.onend();
+  const seg1 = Object.assign([{ transcript: "sí me gustaría" }], { isFinal: true });
+  const seg2 = Object.assign([{ transcript: "la receta completa" }], { isFinal: true });
+  const seg3 = Object.assign([{ transcript: "y los" }], { isFinal: false });
+  r.onresult({ results: [seg1, seg2] });
+  assert.equal(t.node("voice-status").textContent, "sí me gustaría la receta completa");
+  // Resuming speech cancels any pause cutoff; trailing interim text never wipes earlier finalized speech.
+  r.onspeechstart();
+  r.onresult({ results: [seg1, seg2, seg3] });
+  assert.equal(t.node("voice-status").textContent, "sí me gustaría la receta completa y los");
+  r.onend();
+  assert.deepEqual(t.events, ["sí me gustaría la receta completa"]);
+});

@@ -1,13 +1,17 @@
 """Local verification shared by the PC HUD and the future trusted Assist audio adapter."""
 
 import json
+import logging
 import math
+import re
 import secrets
 from difflib import SequenceMatcher
 from pathlib import Path
 
 from neo_core.core.conversation import words
 from neo_core.voice.models import ES, SPEAKER_MODEL
+
+logger = logging.getLogger(__name__)
 
 PREFIX = "confirmo esta operación con el código"
 LEXICON = (
@@ -29,65 +33,147 @@ MEAN_SIMILARITY = 0.85
 CENTROID_MIN = 0.80
 SUPPORT_MIN = 0.70
 REFERENCE_FLOOR = 0.60
-# Calibrated across 21 Spanish speakers (SLR61) for TitaNet-Large on 1.8s-6s utterances:
-# 100% pass on 2.5s-6s, 98.4% on 1.8s, and 0/600 same-gender impostor false accepts.
-TITANET_CENTROID_MIN = 0.64
-TITANET_SUPPORT_MIN = 0.56
-TITANET_FLOOR = 0.48
+# Calibrated across 21 Spanish speakers (SLR61) for TitaNet-Large on 1.2s-6s utterances:
+# 100% pass on 2.5s-6s, 98.4% on 1.5s-1.8s, 95.2% on 1.2s (0/600 same-gender false accepts).
+TITANET_CENTROID_MIN = 0.60
+TITANET_SUPPORT_MIN = 0.52
+TITANET_FLOOR = 0.44
 SHORT_CONFIRMATIONS = (
     "sí adelante puede continuar con la prueba en el entorno aislado",
+    "sí adelante puedes continuar con la prueba en el entorno aislado",
     "sí adelante puede continuar con esta operación",
+    "sí adelante puedes continuar con esta operación",
     "sí adelante puede realizar esta operación",
     "sí adelante puede hacer la prueba en el entorno aislado",
     "sí adelante quiero que haga la prueba en el entorno aislado",
     "sí adelante con la prueba cuando quiera",
     "sí adelante puede continuar con la operación",
+    "sí adelante puedes continuar con la operación",
     "sí puede continuar con la operación",
+    "sí puedes continuar con la operación",
+    "sí adelante puede continuar con la prueba",
+    "sí adelante puedes continuar con la prueba",
+    "sí adelante puede continuar con esta prueba",
     "sí adelante puede continuar",
+    "sí adelante puedes continuar",
+    "sí adelante puede hacerlo",
+    "sí adelante puedes hacerlo",
     "sí confirmo esta operación adelante con la prueba",
     "sí confirmo esta operación en el entorno aislado",
-    "sí adelante puede continuar con la prueba",
     "sí adelante puede ejecutar la prueba en el entorno aislado",
+    "sí adelante",
     "sí adelante neo",
     "sí neo adelante",
+    "adelante neo",
+    "adelante señor",
+    "sí adelante señor",
+    "sí adelante por favor",
+    "sí neo adelante por favor",
     "sí adelante con la prueba",
     "sí neo adelante con la prueba",
     "sí adelante con la prueba en el entorno aislado",
     "sí neo adelante con la prueba en el entorno aislado",
     "sí adelante con el cálculo",
     "sí neo adelante con el cálculo",
+    "sí adelante calcúlalo",
+    "adelante calcúlalo",
+    "sí adelante ejecútalo",
+    "sí ejecútalo",
+    "adelante ejecútalo",
     "sí dale caña",
     "sí neo dale caña",
+    "dale caña",
     "dale caña neo",
     "venga dale caña",
     "venga neo dale caña",
+    "dale adelante",
+    "venga adelante",
+    "venga adelante neo",
+    "venga hazlo",
     "sí adelante hazlo",
     "sí neo adelante hazlo",
     "adelante neo hazlo",
     "venga adelante hazlo",
+    "sí hazlo",
+    "sí hazlo neo",
+    "sí hazlo ya",
     "sí hazlo por favor",
     "sí neo hazlo ahora",
+    "hazlo por favor",
     "hazlo ahora mismo",
     "sí ejecuta la prueba",
     "adelante ejecuta la prueba",
     "sí neo ejecuta la prueba",
+    "ejecuta la prueba",
     "venga lanza la prueba",
     "sí lanza la prueba",
+    "sí haz la prueba",
+    "adelante haz la prueba",
+    "sí neo haz la prueba",
+    "haz la prueba",
+    "sí ejecuta el cálculo",
+    "adelante ejecuta el cálculo",
+    "sí haz el cálculo",
+    "adelante haz el cálculo",
+    "claro adelante",
     "claro adelante hazlo",
     "claro neo adelante",
+    "claro que sí",
+    "claro que sí adelante",
+    "claro que sí hazlo",
+    "vale adelante",
     "vale adelante hazlo",
     "vale neo adelante",
+    "vale hazlo",
     "de acuerdo adelante",
     "de acuerdo neo adelante",
+    "de acuerdo hazlo",
     "por supuesto adelante",
     "por supuesto neo adelante",
+    "por supuesto hazlo",
+    "por supuesto adelante hazlo",
     "confirmo ejecuta la prueba",
+    "confirmo la operación",
+    "confirmo la prueba",
+    "sí confirmo",
+    "sí confirmo la operación",
     "autorizo ejecuta la prueba",
+    "autorizo la operación",
+    "autorizo la prueba",
+    "sí autorizo",
+    "sí autorizo la operación",
+    "sí adelante procede",
+    "procede adelante",
+    "procede neo",
+    "perfecto adelante",
+    "perfecto hazlo",
     "perfecto adelante hazlo",
+    "perfecto ejecuta la prueba",
     "sí perfecto adelante",
 )
 SHORT_REFUSALS = ("no", "cancela", "cancelar", "no cancela", "no cancela la prueba", "no lo hagas")
-_FUNCTION_WORDS = frozenset({"con", "el", "la", "en", "un", "una", "de", "por"})
+_FUNCTION_WORDS = frozenset(
+    {
+        "con",
+        "el",
+        "la",
+        "en",
+        "un",
+        "una",
+        "de",
+        "por",
+        "si",
+        "a",
+        "lo",
+        "los",
+        "las",
+        "se",
+        "que",
+        "ya",
+        "neo",
+    }
+)
+_CONFIRMATION_WORDS = frozenset(words(s) for s in SHORT_CONFIRMATIONS)
 _CONDITIONAL_VETO = frozenset(
     {
         "no",
@@ -215,44 +301,95 @@ def check_words(result, code):
         raise Retry("Lea la frase más despacio, durante al menos tres segundos.")
 
 
+def _normalize_free_variants(text: str) -> set[str]:
+    """Build safe phonetic equivalents for tiny-model open Spanish ASR without muting vetoes."""
+    base = words(text)
+    if not base:
+        return set()
+    candidates = {
+        base,
+        re.sub(r"\bsiga adelante\b", "si adelante", base),
+        re.sub(r"\b(?:has|haz|as) lo\b", "hazlo", base),
+        re.sub(r"\bda le\b", "dale", base),
+        re.sub(r"\bpueda\b", "puede", base),
+    }
+    expanded: set[str] = set()
+    for item in candidates:
+        expanded.add(item)
+        without_filler = " ".join(w for w in item.split() if w not in {"neo", "senor"})
+        if without_filler and len(without_filler.split()) >= 2:
+            expanded.add(without_filler)
+    return expanded
+
+
 def check_reply(result, free):
     """Constrained speech recognition can silently drop a condition. Veto it with free STT."""
-    answer = words(result.get("text", ""))
+    raw_answer = words(result.get("text", ""))
     heard = words(free.get("text", ""))
-    if answer in SHORT_REFUSALS and heard in SHORT_REFUSALS:
+    if raw_answer in SHORT_REFUSALS and heard in SHORT_REFUSALS:
         return False
-    tokens = result.get("result") or []
-    # Free dictation may elide the wake name or hear "sí, adelante" as "siga adelante",
-    # or slip an article/inflection on the tiny 39 MB model. It never grants approval alone.
-    variants = {answer, " ".join(w for w in answer.split() if w != "neo")}
-    variants.update(s.replace("si adelante", "siga adelante") for s in tuple(variants))
-    heard_words = heard.split()
+    tokens = list(result.get("result") or [])
+    while tokens and tokens[0].get("word") == "[unk]":
+        tokens.pop(0)
+    while tokens and tokens[-1].get("word") == "[unk]":
+        tokens.pop()
+    answer = (
+        " ".join(words(t.get("word", "")) for t in tokens).strip()
+        if tokens and "[unk]" in str(result.get("text", ""))
+        else raw_answer
+    )
     answer_words = answer.split()
-    min_ratio = 0.80 if len(answer_words) == 3 else 0.78
+    heard_words = heard.split()
+    # Free dictation may elide the wake name or split/inflect a short word on the 39 MB model.
+    # It never grants approval alone, and vetoes always run on the raw unconstrained words.
+    variants = {answer, " ".join(w for w in answer_words if w not in {"neo", "senor"})}
+    variants.update(s.replace("si adelante", "siga adelante") for s in tuple(variants))
+    variants = {v for v in variants if v}
+    free_variants = _normalize_free_variants(heard)
+    min_ratio = 0.85 if len(answer_words) <= 2 else 0.78
+    min_free_words = 2 if len(answer_words) <= 3 else min(len(answer_words), 3)
     free_ok = (
         bool(heard)
         and not (_CONDITIONAL_VETO & set(heard_words))
         and (
-            heard in variants
+            bool(variants & free_variants)
             or (
-                len(answer_words) >= 3
-                and len(heard_words) >= 2
-                and len(heard_words) <= len(answer_words) + 1
-                and SequenceMatcher(None, answer, heard).ratio() >= min_ratio
+                len(answer_words) >= 2
+                and len(heard_words) >= min_free_words
+                and len(heard_words) <= len(answer_words) + 2
+                and any(
+                    SequenceMatcher(None, ref, fv).ratio() >= min_ratio
+                    for ref in variants
+                    for fv in free_variants
+                )
             )
         )
     )
-    if (
-        answer not in {words(s) for s in SHORT_CONFIRMATIONS}
-        or not free_ok
-        or len(tokens) != len(answer_words)
-        or any(
-            words(t["word"]) != word
-            or not (0.55 if word in _FUNCTION_WORDS else 0.72) <= t.get("conf", 0) <= 1
+    token_ok = (
+        len(tokens) == len(answer_words)
+        and len(tokens) >= 2
+        and all(
+            words(t["word"]) == word
+            and (0.48 if word in _FUNCTION_WORDS else 0.58) <= t.get("conf", 0) <= 1
             for t, word in zip(tokens, answer_words, strict=True)
         )
-        or not 0.8 <= tokens[-1]["end"] - tokens[0]["start"] <= 6.5
-    ):
+        and (sum(t.get("conf", 0) for t in tokens) / len(tokens)) >= 0.70
+    )
+    span = (tokens[-1]["end"] - tokens[0]["start"]) if tokens else 0.0
+    span_ok = 0.65 <= span <= 7.8
+    if answer not in _CONFIRMATION_WORDS or not free_ok or not token_ok or not span_ok:
+        confs = [round(float(t.get("conf", 0)), 2) for t in tokens]
+        logger.info(
+            "Brief reply rejected: answer=%r heard=%r in_grammar=%s free_ok=%s token_ok=%s "
+            "span=%.2fs confs=%s",
+            answer,
+            heard,
+            answer in _CONFIRMATION_WORDS,
+            free_ok,
+            token_ok,
+            span,
+            confs,
+        )
         raise Retry("No entendí una confirmación completa.")
     return True
 

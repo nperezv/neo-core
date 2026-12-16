@@ -7,6 +7,8 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
+import math
 import secrets
 import time
 from collections.abc import Awaitable, Callable
@@ -268,6 +270,12 @@ class OwnerAudio:
             raise Retry("El motor de voz cambió a TitaNet. Re-registre su voz una sola vez en NEO.")
         compare = matches_centroid if matcher in (HUD_MATCHER, TITANET_MATCHER) and hud else matches
         if not compare(sample, samples):
+            sims = [
+                round(math.sumprod(sample, row), 3) for row in samples if len(row) == len(sample)
+            ]
+            logging.getLogger(__name__).info(
+                "Owner speaker mismatch: matcher=%s hud=%s sims=%s", matcher, hud, sims
+            )
             raise Retry(
                 "Entendí la frase, pero no pude verificar su voz. No he autorizado la operación."
             )

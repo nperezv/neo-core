@@ -57,6 +57,23 @@ def test_preserve_default_provider_and_deny_invalid_azure_config():
         with pytest.raises(ValueError):
             build_synthesizer(bad)
     assert VoiceTurn.spoken("Buenos días.\n### Detalles técnicos\nID 42") == "Buenos días."
+    assert (
+        VoiceTurn.spoken("Estado correcto.\r\n## Detalles técnicos  \r\nLogs") == "Estado correcto."
+    )
+
+    from datetime import datetime
+
+    from neo_core.core.conversation import Intent
+
+    for mode in ("browser", "both"):
+        vt = VoiceTurn(
+            mode=mode,
+            intent=Intent.read("dame la receta del lomo saltado"),
+            now=datetime.now().astimezone(),
+            title="señor",
+        )
+        guide = vt.guidance()
+        assert "recipes" in guide and "never hide" in guide
 
 
 async def test_prewarm_does_not_play_and_reuses_clips():

@@ -431,9 +431,13 @@ def test_chat_stream_sse_joins_multi_sentence_audio_and_casts_early(monkeypatch)
         cb = kwargs.get("on_text_delta")
         parts = [
             "Buenas noches, señor. He terminado la revisión de los equipos del laboratorio "
-            + "y ya tengo el informe de esta noche " + "con todos los datos " * 25 + ". ",
+            + "y ya tengo el informe de esta noche "
+            + "con todos los datos " * 25
+            + ". ",
             "Todos los sistemas están listos y los servicios que quería comprobar "
-            + "han respondido durante la última prueba " + "en el laboratorio " * 25 + ". ",
+            + "han respondido durante la última prueba "
+            + "en el laboratorio " * 25
+            + ". ",
             "Luces comprobadas.",
         ]
         for p in parts:
@@ -456,9 +460,7 @@ def test_chat_stream_sse_joins_multi_sentence_audio_and_casts_early(monkeypatch)
         ) as resp:
             assert resp.status_code == 200
             events = [
-                json.loads(line[6:])
-                for line in resp.iter_lines()
-                if line.startswith("data: ")
+                json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
             ]
 
         types = [ev["type"] for ev in events]
@@ -552,9 +554,7 @@ def test_chat_stream_sse_emits_early_voice_ack_on_tool_turns(monkeypatch) -> Non
         ) as resp:
             assert resp.status_code == 200
             events = [
-                json.loads(line[6:])
-                for line in resp.iter_lines()
-                if line.startswith("data: ")
+                json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
             ]
 
         audio_events = [ev for ev in events if ev["type"] == "audio"]
@@ -611,15 +611,11 @@ def test_voice_ack_is_selective_and_non_repetitive(monkeypatch) -> None:
     assert second != first
 
     assert (
-        _should_emit_early_tool_ack(
-            "awx_manage", {"action": "launch_job", "confirmed": False}
-        )
+        _should_emit_early_tool_ack("awx_manage", {"action": "launch_job", "confirmed": False})
         is False
     )
     assert (
-        _should_emit_early_tool_ack(
-            "awx_manage", {"action": "launch_job", "confirmed": True}
-        )
+        _should_emit_early_tool_ack("awx_manage", {"action": "launch_job", "confirmed": True})
         is True
     )
     assert _should_emit_early_tool_ack("open_project", {"name": "Atlas"}) is False
@@ -672,11 +668,63 @@ def test_voice_ack_is_selective_and_non_repetitive(monkeypatch) -> None:
         ) as resp:
             assert resp.status_code == 200
             events = [
-                json.loads(line[6:])
-                for line in resp.iter_lines()
-                if line.startswith("data: ")
+                json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
             ]
 
     types = [ev["type"] for ev in events]
     assert "ack" not in types
     assert types[-1] == "done"
+
+
+def test_long_recipe_and_bullets_are_spoken_in_full(monkeypatch) -> None:
+    recipe_bullets = "Ingredientes:\n• 500 g de lomo de ternera\n• 1 kg de papas\nPreparación:\n"
+    cleaned_bullets = clean_text_for_speech(recipe_bullets)
+    assert "•" not in cleaned_bullets
+    assert "500 g de lomo de ternera, 1 kg de papas" in cleaned_bullets
+    long_tail = " ".join(f"Paso {i}: saltear y mezclar bien." for i in range(1, 95))
+    assert len(long_tail) > 2200
+    assert clean_text_for_speech(long_tail).endswith("Paso 94: saltear y mezclar bien.")
+
+    full_recipe = (
+        "Señor, aquí tiene la receta completa del lomo saltado para cuatro personas.\n\n"
+        + recipe_bullets
+        + "\n".join(
+            f"{i}. Saltee la carne en tandas muy caliente y sirva al momento con arroz."
+            for i in range(1, 20)
+        )
+    )
+    assert len(full_recipe) > 1100
+
+    cfg = Settings(llm_api_key="sk-ant-test", ha_token="", tts_enabled=True)
+    app = create_app(cfg, synthesizer=DummySynthesizer(), enable_background=False)
+
+    async def fake_stream(messages, **kwargs):
+        cb = kwargs.get("on_text_delta")
+        if cb:
+            for i in range(0, len(full_recipe), 80):
+                await cb(full_recipe[i : i + 80])
+        return LLMResponse(
+            text=full_recipe,
+            tool_calls=[],
+            model="claude-haiku-5-5",
+            provider="anthropic",
+            usage=TokenUsage(),
+        )
+
+    with TestClient(app) as client:
+        monkeypatch.setattr(client.app.state.container.router, "complete_stream", fake_stream)
+        prompt = "Pásame la receta completa del lomo saltado con ingredientes y preparación"
+        with client.stream(
+            "POST",
+            "/v1/chat/stream",
+            json={"message": prompt, "speak_mode": "browser"},
+        ) as resp:
+            events = [
+                json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
+            ]
+        urls = [ev["url"] for ev in events if ev["type"] == "audio"]
+        assert len(urls) == 1
+        spoken = client.get(urls[0]).content.decode("utf-8")
+
+    assert "500 g de lomo de ternera" in spoken
+    assert "19. Saltee la carne en tandas muy caliente" in spoken

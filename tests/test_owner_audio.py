@@ -753,6 +753,20 @@ def test_strict_python_subset_and_free_transcript_veto():
             },
             {"text": "si dale"},
         )
+    # Tolerate leading/trailing noise ([unk]), slight short-word conf dip (si=0.62), and free split.
+    natural = "sí adelante hazlo"
+    natural_res = {
+        "text": f"[unk] {natural}",
+        "result": [
+            {"word": "[unk]", "conf": 0.4, "start": 0.0, "end": 0.1},
+            {"word": "sí", "conf": 0.62, "start": 0.15, "end": 0.35},
+            {"word": "adelante", "conf": 0.84, "start": 0.36, "end": 0.78},
+            {"word": "hazlo", "conf": 0.81, "start": 0.79, "end": 1.15},
+        ],
+    }
+    assert check_reply(natural_res, {"text": "siga adelante haz lo"})
+    with pytest.raises(Retry):
+        check_reply(natural_res, {"text": "si [unk] adelante pero no"})
 
 
 def test_titanet_enrollment_symmetric_trim_and_realistic_short_reply(tmp_path):
@@ -763,8 +777,8 @@ def test_titanet_enrollment_symmetric_trim_and_realistic_short_reply(tmp_path):
     ref_b = tvec(0.95, math.sqrt(1 - 0.95**2))
     ref_c = tvec(0.94, 0.0, math.sqrt(1 - 0.94**2))
     assert consistent_trio([ref_a, ref_b, ref_c])
-    # Realistic ~0.66 TitaNet cosine similarity on a brief 1.8s-2.5s human confirmation passes.
-    brief_ok = tvec(0.66, 0.1, 0.1, math.sqrt(1 - 0.66**2 - 0.02))
+    # Realistic ~0.61-0.66 TitaNet cosine similarity on brief 1.2s-2.5s confirmations passes.
+    brief_ok = tvec(0.615, 0.1, 0.1, math.sqrt(1 - 0.615**2 - 0.02))
     impostor = tvec(0.55, 0.0, 0.0, math.sqrt(1 - 0.55**2))
     assert matches_centroid(brief_ok, [ref_a, ref_b, ref_c])
     assert not matches_centroid(impostor, [ref_a, ref_b, ref_c])

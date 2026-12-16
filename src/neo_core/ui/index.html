@@ -369,7 +369,16 @@
     const notifMetadata = new Map();
     let localTimeZone;
     let recognition = null;
+    let speechSilenceTimer = null;
+    const SPEECH_PAUSE_MS = 2200;
+    const SPEECH_INTERIM_PAUSE_MS = 3200;
     let listening = false;
+    function clearSpeechTimer() {
+      if (speechSilenceTimer != null && typeof clearTimeout === "function") {
+        clearTimeout(speechSilenceTimer);
+      }
+      speechSilenceTimer = null;
+    }
     let speechTiming = null;
     let audioGeneration = 0;
     let currentAudio = null;
@@ -582,6 +591,7 @@
 
     function startNewSession() {
       window.ownerMic?.reset();
+      clearSpeechTimer();
       if (recognition) recognition.abort();
       recognition = null;
       listening = false;
@@ -630,14 +640,18 @@
       }
 
       if (recognition) {
+        clearSpeechTimer();
         recognition.stop();
         return;
       }
 
       const busy = document.getElementById("send-btn").disabled;
       resetAudioQueue();
+      clearSpeechTimer();
       const run = recognition = new SpeechRec();
       run.lang = "es-ES";
+      // Keep recognition open across natural breathing pauses; submit only after sustained quiet.
+      run.continuous = true;
       run.interimResults = true;
       run.maxAlternatives = 1;
       listening = true;
@@ -646,7 +660,10 @@
       let transcript = "";
       const original = inputEl.value;
       voiceNote("Escuchando…");
-      run.onspeechstart = () => { endOfSpeech = null; };
+      run.onspeechstart = () => {
+        endOfSpeech = null;
+        clearSpeechTimer();
+      };
       run.onspeechend = () => { endOfSpeech = performance.now(); };
       run.onstart = () => {
         if (run !== recognition) return;
@@ -657,6 +674,7 @@
       };
       run.onend = () => {
         if (run !== recognition) return;
+        clearSpeechTimer();
         recognition = null;
         listening = false;
         micBtn.classList.remove("recording");
@@ -681,6 +699,12 @@
       };
       run.onerror = (ev) => {
         if (run !== recognition) return;
+        if (ev?.error === "no-speech" && transcript) {
+          clearSpeechTimer();
+          try { run.stop(); } catch { run.onend(); }
+          return;
+        }
+        clearSpeechTimer();
         failed = true;
         voiceNote(ev.error === "not-allowed"
           ? "Compruebe el permiso del micrófono y la conexión HTTPS."
@@ -689,9 +713,23 @@
       run.onresult = (ev) => {
         if (run !== recognition || failed) return;
         const parts = Array.from(ev.results);
-        const heard = parts.map(p => p[0].transcript.trim()).join(" ").trim();
-        transcript = parts.length && parts.every(p => p.isFinal) ? heard : "";
+        const heard = parts.map(p => p[0].transcript.trim()).filter(Boolean).join(" ").trim();
+        const finalized = parts
+          .filter(p => p.isFinal)
+          .map(p => p[0].transcript.trim())
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        if (finalized) transcript = finalized;
         voiceNote(heard || "Escuchando…");
+        clearSpeechTimer();
+        if (heard && typeof setTimeout === "function") {
+          const allFinal = parts.length > 0 && parts.every(p => p.isFinal);
+          speechSilenceTimer = setTimeout(() => {
+            if (run !== recognition || failed) return;
+            try { run.stop(); } catch { run.onend(); }
+          }, allFinal ? SPEECH_PAUSE_MS : SPEECH_INTERIM_PAUSE_MS);
+        }
       };
       try { run.start(); } catch {
         run.onerror({error: "start"});

@@ -547,7 +547,7 @@
     el("follow").checked=enabled();
     el("strong").hidden=!short;
     el("read").textContent=short ? "Responder con voz" : "Leer la frase";
-    el("phrase").textContent=short ? "Sí, adelante, puede continuar con la prueba en el entorno aislado." :
+    el("phrase").textContent=short ? "«Sí, dale caña», «Sí, adelante, hazlo» o «Por supuesto, adelante»." :
       (proposal.attempts ? proposal.phrase : "");
     el("feedback").textContent=!proposal.attempts ? "Intentos de voz agotados." :
       short ? briefHint() : "Revise la operación. Pulse «Leer la frase» y léala completa.";

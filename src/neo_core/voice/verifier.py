@@ -56,9 +56,38 @@ SHORT_CONFIRMATIONS = (
     "sí neo adelante con la prueba en el entorno aislado",
     "sí adelante con el cálculo",
     "sí neo adelante con el cálculo",
+    "sí dale caña",
+    "sí neo dale caña",
+    "dale caña neo",
+    "venga dale caña",
+    "venga neo dale caña",
+    "sí adelante hazlo",
+    "sí neo adelante hazlo",
+    "adelante neo hazlo",
+    "venga adelante hazlo",
+    "sí hazlo por favor",
+    "sí neo hazlo ahora",
+    "hazlo ahora mismo",
+    "sí ejecuta la prueba",
+    "adelante ejecuta la prueba",
+    "sí neo ejecuta la prueba",
+    "venga lanza la prueba",
+    "sí lanza la prueba",
+    "claro adelante hazlo",
+    "claro neo adelante",
+    "vale adelante hazlo",
+    "vale neo adelante",
+    "de acuerdo adelante",
+    "de acuerdo neo adelante",
+    "por supuesto adelante",
+    "por supuesto neo adelante",
+    "confirmo ejecuta la prueba",
+    "autorizo ejecuta la prueba",
+    "perfecto adelante hazlo",
+    "sí perfecto adelante",
 )
 SHORT_REFUSALS = ("no", "cancela", "cancelar", "no cancela", "no cancela la prueba", "no lo hagas")
-_FUNCTION_WORDS = frozenset({"con", "el", "la", "en", "un", "una", "de"})
+_FUNCTION_WORDS = frozenset({"con", "el", "la", "en", "un", "una", "de", "por"})
 _CONDITIONAL_VETO = frozenset(
     {
         "no",
@@ -73,7 +102,6 @@ _CONDITIONAL_VETO = frozenset(
         "aun",
         "manana",
         "luego",
-        "ahora",
         "mejor",
         "cancela",
         "cancelar",
@@ -200,15 +228,17 @@ def check_reply(result, free):
     variants.update(s.replace("si adelante", "siga adelante") for s in tuple(variants))
     heard_words = heard.split()
     answer_words = answer.split()
+    min_ratio = 0.80 if len(answer_words) == 3 else 0.78
     free_ok = (
         bool(heard)
         and not (_CONDITIONAL_VETO & set(heard_words))
         and (
             heard in variants
             or (
-                len(answer_words) >= 4
+                len(answer_words) >= 3
+                and len(heard_words) >= 2
                 and len(heard_words) <= len(answer_words) + 1
-                and SequenceMatcher(None, answer, heard).ratio() >= 0.78
+                and SequenceMatcher(None, answer, heard).ratio() >= min_ratio
             )
         )
     )

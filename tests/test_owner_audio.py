@@ -728,9 +728,31 @@ def test_strict_python_subset_and_free_transcript_veto():
         "si adelante puede continuar pero no",
         "si adelante puede continuar cuando vuelva",
         "si adelante puede continuar manana",
+        "si adelante puede continuar ahora no",
     ]:
         with pytest.raises(Retry):
             check_reply(long_result, {"text": veto})
+    # Natural JARVIS confirmations work with or without saying "Neo", while partials fail.
+    for jarvis in ("sí dale caña", "sí neo dale caña", "sí adelante hazlo", "hazlo ahora mismo"):
+        jarvis_res = {
+            "text": jarvis,
+            "result": [
+                dict(word=w, conf=0.85, start=i * 0.35, end=i * 0.35 + 0.3)
+                for i, w in enumerate(jarvis.split())
+            ],
+        }
+        assert check_reply(jarvis_res, {"text": jarvis.replace("ñ", "n")})
+    with pytest.raises(Retry):
+        check_reply(
+            {
+                "text": "sí dale caña",
+                "result": [
+                    dict(word=w, conf=0.9, start=i * 0.35, end=i * 0.35 + 0.3)
+                    for i, w in enumerate("sí dale caña".split())
+                ],
+            },
+            {"text": "si dale"},
+        )
 
 
 def test_titanet_enrollment_symmetric_trim_and_realistic_short_reply(tmp_path):

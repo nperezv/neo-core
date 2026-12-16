@@ -23,6 +23,7 @@ from neo_core.llm.router import ToolCall, ToolDefinition
 from neo_core.voice.mobile import MobileDevice
 from neo_core.voice.owner_audio import OwnerAudio
 from neo_core.voice.pair import OwnerDevice
+from neo_core.voice.verifier import SHORT_CONFIRMATIONS
 
 if TYPE_CHECKING:
     from neo_core.tools.registry import ToolRegistry
@@ -115,7 +116,7 @@ _ASK_FOR_PROOF = {
     "si adelante neo",
     "si neo adelante",
     "si adelante puede continuar con la operacion",
-}
+} | {words(s) for s in SHORT_CONFIRMATIONS}
 
 
 def protection(name: str, args: dict) -> str:

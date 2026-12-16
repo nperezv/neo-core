@@ -79,6 +79,7 @@ function harness(fourthReplies=[], options={}) {
       assert.equal(data.digest,"demo");
       assert.equal(Buffer.from(data.pcm,"base64").length,320000);
       result.settled=true;
+      if (data.speak) result.audio_url="/v1/voice/clips/number.mp3";
     }
     const iv=randomBytes(12);
     const out=await webcrypto.subtle.encrypt({name:"AES-GCM",iv,
@@ -159,8 +160,10 @@ test("el rechazo de voz breve ofrece la frase completa sin volver a escuchar",as
   assert.match(node("owner-feedback").textContent,/Intentos restantes · 2/);
   assert.match(node("owner-time").textContent,/Solicitud/);
   assert.equal(metrics.opened,5);
+  node("speak-select").value="browser";
   await node("owner-read").onclick();
   assert.equal(metrics.actions.at(-1),"verify");
+  assert.equal(metrics.clip,"/v1/voice/clips/number.mp3");
 });
 
 test("activar en la tarjeta solo arma la siguiente orden dictada, con Android desconectado",async()=>{

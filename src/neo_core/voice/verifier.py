@@ -3,6 +3,7 @@
 import json
 import math
 import secrets
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from neo_core.core.conversation import words
@@ -41,6 +42,8 @@ SHORT_CONFIRMATIONS = (
     "sí adelante quiero que haga la prueba en el entorno aislado",
     "sí adelante con la prueba cuando quiera",
     "sí adelante puede continuar con la operación",
+    "sí puede continuar con la operación",
+    "sí adelante puede continuar",
     "sí confirmo esta operación adelante con la prueba",
     "sí confirmo esta operación en el entorno aislado",
     "sí adelante puede continuar con la prueba",
@@ -55,6 +58,31 @@ SHORT_CONFIRMATIONS = (
     "sí neo adelante con el cálculo",
 )
 SHORT_REFUSALS = ("no", "cancela", "cancelar", "no cancela", "no cancela la prueba", "no lo hagas")
+_FUNCTION_WORDS = frozenset({"con", "el", "la", "en", "un", "una", "de"})
+_CONDITIONAL_VETO = frozenset(
+    {
+        "no",
+        "nunca",
+        "jamas",
+        "pero",
+        "aunque",
+        "espera",
+        "espere",
+        "despues",
+        "todavia",
+        "aun",
+        "manana",
+        "luego",
+        "ahora",
+        "mejor",
+        "cancela",
+        "cancelar",
+        "cancelo",
+        "rechazo",
+        "quizas",
+        "cuando",
+    }
+)
 
 
 class Retry(ValueError):
@@ -166,19 +194,34 @@ def check_reply(result, free):
     if answer in SHORT_REFUSALS and heard in SHORT_REFUSALS:
         return False
     tokens = result.get("result") or []
-    # Free dictation may elide the wake name or hear "sí, adelante" as "siga adelante".
-    # It never grants approval. The constrained decoder must independently hear all words.
+    # Free dictation may elide the wake name or hear "sí, adelante" as "siga adelante",
+    # or slip an article/inflection on the tiny 39 MB model. It never grants approval alone.
     variants = {answer, " ".join(w for w in answer.split() if w != "neo")}
     variants.update(s.replace("si adelante", "siga adelante") for s in tuple(variants))
+    heard_words = heard.split()
+    answer_words = answer.split()
+    free_ok = (
+        bool(heard)
+        and not (_CONDITIONAL_VETO & set(heard_words))
+        and (
+            heard in variants
+            or (
+                len(answer_words) >= 4
+                and len(heard_words) <= len(answer_words) + 1
+                and SequenceMatcher(None, answer, heard).ratio() >= 0.78
+            )
+        )
+    )
     if (
         answer not in {words(s) for s in SHORT_CONFIRMATIONS}
-        or heard not in variants
-        or len(tokens) != len(answer.split())
+        or not free_ok
+        or len(tokens) != len(answer_words)
         or any(
-            words(t["word"]) != word or not 0.8 <= t.get("conf", 0) <= 1
-            for t, word in zip(tokens, answer.split(), strict=True)
+            words(t["word"]) != word
+            or not (0.55 if word in _FUNCTION_WORDS else 0.72) <= t.get("conf", 0) <= 1
+            for t, word in zip(tokens, answer_words, strict=True)
         )
-        or not 0.9 <= tokens[-1]["end"] - tokens[0]["start"] <= 6
+        or not 0.8 <= tokens[-1]["end"] - tokens[0]["start"] <= 6.5
     ):
         raise Retry("No entendí una confirmación completa.")
     return True

@@ -405,7 +405,7 @@ class OwnerAudio:
             out = {"settled": True, "message": result.message}
             if (
                 feedback
-                and req["action"] == "reply"
+                and req["action"] in ("reply", "verify")
                 and req.get("speak") is True
                 and result.method == method
                 and result.executed == "sandbox_run"

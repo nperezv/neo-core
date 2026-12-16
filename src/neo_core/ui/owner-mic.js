@@ -618,8 +618,8 @@
       } else {
         const key=await keyStore();
         if (epoch!==generation || original!==proposal) return;
-        const speak=brief && (automatic===true || ["browser","both"].includes(
-          document.getElementById("speak-select").value));
+        const speak=(brief && automatic===true) || ["browser","both"].includes(
+          document.getElementById("speak-select").value);
         const play=speak ? window.receiptPlayer?.() : null;
         submitted=true;
         const result=await exchange(key,{action:brief?"reply":"verify",digest:original.digest,

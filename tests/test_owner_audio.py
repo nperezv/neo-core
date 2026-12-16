@@ -567,6 +567,13 @@ def test_spoken_feedback_only_announces_a_number_and_cannot_repeat_execution(bro
         "Prueba completada, señor.",
         "El resultado es 4, señor.",
     ]
+    # Strong-phrase verify also speaks the numeric sandbox receipt when requested.
+    render.side_effect = None
+    gate.tools.execute.return_value = (json.dumps({"stdout": "13200", "exit_code": 0}), False)
+    p = simple(browser)
+    verify_res = browser.send("verify", digest=p["digest"], pcm=encode(PCM), speak=True)
+    assert verify_res["settled"]
+    assert verify_res["audio_url"] == "/v1/voice/clips/test.mp3"
 
 
 def test_wrong_speaker_cannot_retry_brief_or_lose_strong_voice(browser):
@@ -702,6 +709,28 @@ def test_strict_python_subset_and_free_transcript_veto():
     result["result"][0]["conf"] = 0.3
     with pytest.raises(Retry):
         check_reply(result, {"text": text})
+    # Longer confirmation tolerates small-model free-STT inflection slips, still blocks vetoes.
+    long_text = "sí adelante puede continuar con la operación"
+    long_result = {
+        "text": long_text,
+        "result": [
+            dict(
+                word=w,
+                conf=0.65 if w in ("con", "la") else 0.78,
+                start=i * 0.45,
+                end=i * 0.45 + 0.38,
+            )
+            for i, w in enumerate(long_text.split())
+        ],
+    }
+    assert check_reply(long_result, {"text": "si adelante pueda continuar con operacion"})
+    for veto in [
+        "si adelante puede continuar pero no",
+        "si adelante puede continuar cuando vuelva",
+        "si adelante puede continuar manana",
+    ]:
+        with pytest.raises(Retry):
+            check_reply(long_result, {"text": veto})
 
 
 def test_titanet_enrollment_symmetric_trim_and_realistic_short_reply(tmp_path):

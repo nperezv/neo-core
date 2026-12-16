@@ -9,7 +9,8 @@ const source = readFileSync(path.join(__dirname, "../src/neo_core/ui/owner-mic.j
 
 function harness(fourthReplies=[], options={}) {
   const nodes = {}, calls = [];
-  const node = id => nodes[id] ??= {hidden:false, value:"", textContent:"", focus(){}};
+  const node = id => nodes[id] ??= {hidden:false, value:"", textContent:"", focus(){},
+    toggleAttribute(name,value){this[name]=value;}};
   const metrics={opened:0, closed:0, stored:null, details:0, checked:0,actions:[]};
   const code=randomBytes(32);
   let browserKey, enrollment, progress, paired=false;
@@ -60,13 +61,15 @@ function harness(fourthReplies=[], options={}) {
       Object.assign(result,progress,{nonce:data.nonce});
     } else if (data.action==="inspect") {
       if (!paired) return {ok:false,status:403};
-      Object.assign(result,{pending:true,digest:"demo",attempts:3,label:"echo 4",phrase:"FRASE"},
+      Object.assign(result,{pending:true,digest:"demo",attempts:3,label:"echo 4",phrase:"FRASE",
+        seconds:119,reply_seconds:35},
         options.proposal);
       metrics.details++;
     } else if (data.action==="reply") {
       assert.equal(data.digest,"demo");
-      assert.ok(Buffer.from(data.pcm,"base64").length < 8*32000);
-      if (options.retry) result.retry="No pude verificar la voz.";
+      metrics.replyBytes=Buffer.from(data.pcm,"base64").length;
+      assert.ok(metrics.replyBytes < 8*32000);
+      if (options.retry) Object.assign(result,{retry:"No pude verificar la voz.",attempts:2});
       else {
         result.settled=true;
         if (data.speak) result.audio_url="/v1/voice/clips/number.mp3";
@@ -96,12 +99,14 @@ function harness(fourthReplies=[], options={}) {
       async resume(){} async close(){}
       createMediaStreamSource(){return {connect(n){
         const reply=metrics.opened===5 && options.proposal?.short_reply;
+        if (options.capture && metrics.opened>=5) return options.capture(n);
         for(let i=0;i<(reply?44:100);i++)
           n.port.onmessage({data:new Float32Array(4800).fill(reply && i>=34?0:.25)});
       },disconnect(){}};}
     },
     AudioWorkletNode:class {constructor(){this.port={close(){}};}disconnect(){}},
-    setTimeout,clearTimeout,document:{getElementById:node,addEventListener(k,f){this[k]=f;}},
+    setTimeout(fn,ms){return setTimeout(fn,ms).unref();},clearTimeout,
+    document:{getElementById:node,addEventListener(k,f){this[k]=f;}},
     addEventListener(){},isSecureContext:true
   });
   env.window=env;
@@ -111,7 +116,8 @@ function harness(fourthReplies=[], options={}) {
 
 const delay = ms => new Promise(r=>setTimeout(r,ms));
 async function followHarness({spoken=true, follow=true, allowed=true, retry=false}={}) {
-  const options={follow,proposal:{request_id:"abc",short_reply:allowed},retry};
+  const options={follow,proposal:{request_id:"abc",short_reply:allowed,
+    summary:"calcular 275 por 48 en el entorno aislado"},retry};
   const h=harness([],options);
   const {env,node,metrics,code}=h;
   const hud=env.ownerMic;
@@ -149,9 +155,97 @@ test("el rechazo de voz breve ofrece la frase completa sin volver a escuchar",as
   hud.followup("abc",turn);
   for(let i=0;i<150 && node("owner-phrase").textContent!=="FRASE";i++) await delay(6);
   assert.equal(node("owner-phrase").textContent,"FRASE");
+  assert.match(node("owner-feedback").textContent,/Voz detectada ≈ 3,4 s/);
+  assert.match(node("owner-feedback").textContent,/Intentos restantes · 2/);
+  assert.match(node("owner-time").textContent,/Solicitud/);
   assert.equal(metrics.opened,5);
   await node("owner-read").onclick();
   assert.equal(metrics.actions.at(-1),"verify");
+});
+
+test("activar en la tarjeta solo arma la siguiente orden dictada, con Android desconectado",async()=>{
+  const {hud,turn,metrics,state,node,options}=await followHarness({follow:false});
+  hud.update({...state,mobile:true,mobile_received:false},"hud_main");
+  assert.equal(node("owner-settings").hidden,false);
+  assert.equal(node("owner-follow").checked,false);
+  assert.match(node("owner-feedback").textContent,/desactivada/);
+  assert.match(node("owner-time").textContent,/Respuesta breve/);
+  assert.equal(node("owner-notice").textContent,"");
+  assert.equal(node("owner-action").textContent,"Calcular 275 por 48 en el entorno aislado");
+  assert.equal(node("owner-details").hidden,false);
+  assert.equal(node("owner-command").textContent,"echo 4");
+  node("owner-follow").checked=true;
+  node("owner-follow").onchange();
+  assert.match(node("owner-feedback").textContent,/próxima/);
+  hud.followup("abc",turn);
+  assert.equal(metrics.opened,4);
+  hud.update({audio_ready:true,audio_registered:true},"hud_main");
+  options.proposal.request_id="new";
+  const next=hud.beginTurn(true,"browser");
+  hud.followup("new",next);
+  hud.update({...state,mobile:true,request_id:"new"},"hud_main");
+  for(let i=0;i<200 && metrics.checked<2;i++) await delay(6);
+  assert.equal(metrics.opened,5);
+  assert.equal(metrics.closed,5);
+  assert.equal(metrics.actions.at(-1),"reply");
+});
+
+test("un clic seguido de silencio no gasta el intento y queda disponible la respuesta manual",async()=>{
+  const {hud,turn,node,metrics,options,env}=await followHarness();
+  const packet=(n,amplitude,seconds)=>n.port.onmessage({data:new Float32Array(
+    Math.round(48000*seconds)).fill(amplitude)});
+  options.capture=n=>{
+    packet(n,.8,.01);
+    packet(n,0,4.1);
+  };
+  hud.followup("abc",turn);
+  for(let i=0;i<200 && metrics.closed<5;i++) await delay(6);
+  assert.equal(metrics.closed,5);
+  assert.equal(metrics.actions.includes("reply"),false);
+  assert.match(node("owner-feedback").textContent,/No se envió audio/);
+  assert.equal(node("owner-read").textContent,"Responder con voz");
+  assert.equal(node("owner-panel")["data-listening"],false);
+  options.capture=async n=>{
+    assert.match(node("owner-title").textContent,/Escuchando/);
+    assert.equal(node("owner-panel")["data-listening"],true);
+    packet(n,.8,.01);
+    packet(n,0,1.3);
+    await delay(1);
+    packet(n,.013,3.8);
+    packet(n,0,1.1);
+  };
+  node("speak-select").value="browser";
+  await node("owner-read").onclick();
+  assert.ok(metrics.replyBytes>6*32000);
+  assert.equal(metrics.actions.filter(action=>action==="reply").length,1);
+  assert.equal(metrics.clip,"/v1/voice/clips/number.mp3");
+  assert.equal(metrics.closed,6);
+  assert.equal(env.ownerMic.busy(),false);
+});
+
+test("el aviso explica un audio interrumpido y no deja armado el micrófono",async()=>{
+  const {hud,turn,node,metrics}=await followHarness();
+  hud.interrupted(turn);
+  hud.followup("abc",turn);
+  await delay(360);
+  assert.equal(metrics.opened,4);
+  assert.match(node("owner-feedback").textContent,/final del audio/);
+  assert.match(node("owner-feedback").textContent,/Responder con voz/);
+});
+
+test("un sondeo durante la escucha no borra el aviso ni impide detenerla",async()=>{
+  const {hud,turn,node,metrics,options,state}=await followHarness();
+  options.capture=()=>{};
+  hud.followup("abc",turn);
+  for(let i=0;i<200 && metrics.opened<5;i++) await delay(6);
+  hud.update(state,"hud_main");
+  assert.equal(node("owner-title").textContent,"Escuchando…");
+  node("owner-stop").onclick();
+  for(let i=0;i<100 && hud.busy();i++) await delay(5);
+  assert.equal(metrics.closed,5);
+  assert.equal(node("owner-title").textContent,"Autorización pendiente");
+  assert.equal(metrics.actions.includes("reply"),false);
+  assert.match(node("owner-feedback").textContent,/No se envió audio/);
 });
 
 test("sin permiso, petición nueva y visible y comprobación actualizada no hay escucha",async()=>{
@@ -428,4 +522,42 @@ test("sin alta o contexto protegido nunca convierte un sí dictado en una prueba
   assert.match(node("owner-feedback").textContent,/HTTPS/);
   assert.equal(metrics.opened,0);
   assert.deepEqual(calls,[]);
+});
+
+test("solicita audio limpio sin DSP del navegador y remuestrea 44.1 kHz sin aliasing",async()=>{
+  const {env,node,metrics,code}=harness();
+  let constraints=null;
+  env.navigator.mediaDevices.getUserMedia=async c=>{
+    constraints=c;
+    metrics.opened++;
+    return {getTracks:()=>[{stop(){metrics.closed++;}}]};
+  };
+  let capturedPcm="";
+  const BaseCtx=env.AudioContext;
+  env.AudioContext=class extends BaseCtx {
+    constructor(){super(); this.sampleRate=44100;}
+    createMediaStreamSource(){return {connect(n){
+      const total=44100*4;
+      const buf=new Float32Array(total);
+      for(let i=0;i<total;i++) buf[i]=0.4*Math.sin(2*Math.PI*400*i/44100);
+      n.port.onmessage({data:buf});
+      n.port.onmessage({data:new Float32Array(48510).fill(0)});
+    },disconnect(){}};}
+  };
+  const origBtoa=env.btoa;
+  env.btoa=s=>{if(s.length>1000)capturedPcm=s; return origBtoa(s);};
+  env.ownerMic.update({audio_ready:true},"hud_main");
+  await node("owner-open").onclick();
+  node("owner-key").value=code.toString("base64url");
+  await node("owner-start").onclick();
+  await node("owner-read").onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(constraints)),{
+    audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}
+  });
+  assert.equal(metrics.actions.at(-1),"sample");
+  const bytes=Buffer.from(capturedPcm,"latin1");
+  assert.equal(bytes.length,Math.floor((44100*4+48510)*16000/44100)*2);
+  let peak=0;
+  for(let i=0;i<400;i++) peak=Math.max(peak,Math.abs(bytes.readInt16LE(i*2)));
+  assert.ok(peak>10000 && peak<15000);
 });

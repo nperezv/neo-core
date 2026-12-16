@@ -222,6 +222,13 @@
       font-size: .9rem; line-height: 1.55; max-height: 48vh; overflow-y: auto;
     }
     #owner-panel strong { color: var(--accent); }
+    #owner-time { margin-left: .6em; color: var(--muted); font-size: .82rem; }
+    #owner-panel[data-listening] #owner-title { color: var(--ok); }
+    #owner-panel[data-listening] :is(#owner-read,#owner-strong,#owner-notice,#owner-details,#owner-time),
+    #owner-panel:not([hidden]) + #voice-status { display: none; }
+    #owner-details { color: var(--muted); font-size: .8rem; margin-top: 6px; }
+    #owner-details summary { cursor: pointer; }
+    #owner-command { overflow-wrap: anywhere; }
     #owner-phrase { font-size: 1.12rem; margin: 6px 0; font-weight: 600; }
     #owner-action { white-space: pre-wrap; overflow-wrap: anywhere; }
     #owner-feedback { color: #b6eeda; }
@@ -304,15 +311,10 @@
 
     <audio id="neo-audio" style="display:none"></audio>
     <section id="owner-panel" hidden aria-label="Autorización de NEO">
-      <strong id="owner-title"></strong>
-      <div id="owner-notice"></div>
+      <strong id="owner-title"></strong><span id="owner-time"></span>
       <div id="owner-action" dir="auto"></div>
       <div id="owner-phrase"></div>
       <div id="owner-feedback" role="status"></div>
-      <div id="owner-settings" hidden>
-        <label><input id="owner-follow" type="checkbox"> Escuchar mi respuesta tras una orden por voz</label>
-        <small>Solo en pruebas simples de Python. Al terminar la pregunta, el micrófono se abrirá una vez durante un máximo de 8 segundos. NEO podrá leer el resultado numérico en el navegador. Una grabación podría imitar su voz.</small>
-      </div>
       <a id="owner-secure" hidden style="color:var(--accent); margin-right:12px">Abrir el HUD seguro</a>
       <div id="owner-pair" hidden>
         <input type="password" id="owner-key" maxlength="44" placeholder="Código privado de la consola de NEO"
@@ -323,7 +325,16 @@
       <button type="button" id="owner-strong" hidden>Usar la frase de seguridad</button>
       <button type="button" id="owner-stop" hidden>Detener escucha</button>
       <button type="button" id="owner-restart" hidden>Reiniciar las cuatro lecturas</button>
+      <div id="owner-settings" hidden>
+        <label><input id="owner-follow" type="checkbox"> Escuchar mi respuesta tras una orden por voz</label>
+        <small>En las próximas pruebas sencillas de Python, el micrófono se abrirá una vez durante 8 segundos como máximo. Una grabación podría imitar su voz.</small>
+      </div>
       <button type="button" id="owner-close" hidden>Cancelar</button>
+      <div id="owner-notice"></div>
+      <details id="owner-details" hidden>
+        <summary>Ver comando</summary>
+        <code id="owner-command"></code>
+      </details>
     </section>
     <output id="voice-status" class="msg-meta" role="status" hidden></output>
 
@@ -489,6 +500,7 @@
       audioEl.src = item.url;
       audioEl.play().catch(() => {
         if (item !== currentAudio) return;
+        window.ownerMic?.interrupted?.(item.timing?.turn);
         audioPlaying = false;
         playNextQueuedAudio();
       });
@@ -514,11 +526,13 @@
       timing.followup = "";
     }
     audioEl.onerror = () => {
+      window.ownerMic?.interrupted?.(currentAudio?.timing?.turn);
       audioPlaying = false;
       playNextQueuedAudio();
     };
 
     function resetAudioQueue() {
+      if (audioPlaying) window.ownerMic?.interrupted?.(currentAudio?.timing?.turn);
       audioGeneration++;
       currentAudio = null;
       audioQueue.length = 0;
@@ -724,9 +738,12 @@
     }
 
     let checkingApproval = false;
+    let approvalRefreshNeeded = false;
     let watchedSession = null;
     async function checkApproval() {
-      if (checkingApproval) return;
+      // An older poll may have started before the proposal (or its receipt) existed.
+      // Never lose the refresh requested at the end of the spoken turn.
+      if (checkingApproval) { approvalRefreshNeeded = true; return; }
       const current = sessionId;
       checkingApproval = true;
       try {
@@ -736,7 +753,10 @@
         const status = await res.json();
         if (current !== sessionId) return;
         watchedSession = status.waiting ? current : null;
+        const messages = document.getElementById("messages");
+        const atEnd = messages.scrollHeight - messages.clientHeight - messages.scrollTop < 24;
         window.ownerMic?.update(status, current);
+        if (atEnd && status.challenge_required) messages.scrollTop = messages.scrollHeight;
         const key = "neo_receipt_" + current;
         if (status.receipt && status.receipt !== sessionStorage.getItem(key)) {
           sessionStorage.setItem(key, status.receipt);
@@ -747,6 +767,10 @@
         // A failed status read must never resubmit a tool or authorization.
       } finally {
         checkingApproval = false;
+        if (approvalRefreshNeeded) {
+          approvalRefreshNeeded = false;
+          void checkApproval();
+        }
       }
     }
 
@@ -921,7 +945,7 @@
       const generation = audioGeneration;
       const timing = speechTiming;
       speechTiming = null;
-      const turn = window.ownerMic?.beginTurn(Boolean(timing));
+      const turn = window.ownerMic?.beginTurn(Boolean(timing), payload.speak_mode);
       if (timing) Object.assign(timing, {generation, turn});
       else voiceNote("");
       const bubble = createLiveBubble("neo", "▌");
@@ -987,6 +1011,7 @@
         btn.disabled = false;
         document.getElementById("new-session-btn").disabled = false;
         if (timing) timing.complete = true;
+        if (timing?.followup && !currentAudio?.timing) window.ownerMic?.interrupted?.(turn);
         tryFollowup(timing);
         await refreshAll();
       }

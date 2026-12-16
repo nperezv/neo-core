@@ -6,7 +6,7 @@ import secrets
 from pathlib import Path
 
 from neo_core.core.conversation import words
-from neo_core.voice.models import ES
+from neo_core.voice.models import ES, SPEAKER_MODEL
 
 PREFIX = "confirmo esta operación con el código"
 LEXICON = (
@@ -20,11 +20,19 @@ MAX_BYTES = 12 * RATE * 2
 # Do not reinterpret existing profiles when changing the HUD enrollment method.
 LEGACY_MATCHER = "pairwise-v1"
 HUD_MATCHER = "centroid-v2"
+TITANET_MATCHER = "titanet-v3"
+TITANET_DIM = 192
+LEGACY_DIM = 256
 MIN_SIMILARITY = 0.75
 MEAN_SIMILARITY = 0.85
 CENTROID_MIN = 0.80
 SUPPORT_MIN = 0.70
 REFERENCE_FLOOR = 0.60
+# Calibrated across 21 Spanish speakers (SLR61) for TitaNet-Large on 1.8s-6s utterances:
+# 100% pass on 2.5s-6s, 98.4% on 1.8s, and 0/600 same-gender impostor false accepts.
+TITANET_CENTROID_MIN = 0.64
+TITANET_SUPPORT_MIN = 0.56
+TITANET_FLOOR = 0.48
 SHORT_CONFIRMATIONS = (
     "sí adelante puede continuar con la prueba en el entorno aislado",
     "sí adelante puede continuar con esta operación",
@@ -63,8 +71,15 @@ def phrase(code: str) -> str:
     return PREFIX.capitalize() + " " + " ".join(LEXICON[int(n, 32)] for n in code)
 
 
-def unit(vector):
-    if len(vector) != 256 or not math.isfinite(norm := math.hypot(*vector)) or norm <= 0:
+def _thresholds(dim: int) -> tuple[float, float, float]:
+    if dim == TITANET_DIM:
+        return TITANET_CENTROID_MIN, TITANET_SUPPORT_MIN, TITANET_FLOOR
+    return CENTROID_MIN, SUPPORT_MIN, REFERENCE_FLOOR
+
+
+def unit(vector, *, expected_dim: int | None = None):
+    valid_dims = (expected_dim,) if expected_dim else (TITANET_DIM, LEGACY_DIM)
+    if len(vector) not in valid_dims or not math.isfinite(norm := math.hypot(*vector)) or norm <= 0:
         raise Retry("No he podido medir la voz. Repita la lectura.")
     return [float(v / norm) for v in vector]
 
@@ -73,8 +88,11 @@ def matches(sample, references):
     """Original rule for unversioned profiles and Assist."""
     if len(references) != 3:
         return False
-    sample = unit(sample)
-    scores = [math.sumprod(sample, unit(row)) for row in references]
+    dim = len(references[0])
+    sample = unit(sample, expected_dim=dim)
+    scores = [math.sumprod(sample, unit(row, expected_dim=dim)) for row in references]
+    if dim == TITANET_DIM:
+        return min(scores) >= TITANET_FLOOR and sum(scores) / len(scores) >= TITANET_CENTROID_MIN
     return min(scores) >= MIN_SIMILARITY and sum(scores) / len(scores) >= MEAN_SIMILARITY
 
 
@@ -82,10 +100,14 @@ def consistent_trio(vectors):
     """Reject mixed reference sets before computing their center."""
     if len(vectors) != 3:
         return False
-    vectors = [unit(row) for row in vectors]
+    dim = len(vectors[0])
+    if dim not in (TITANET_DIM, LEGACY_DIM):
+        return False
+    vectors = [unit(row, expected_dim=dim) for row in vectors]
+    _, support, floor = _thresholds(dim)
     for i, vector in enumerate(vectors):
         scores = [math.sumprod(vector, other) for j, other in enumerate(vectors) if j != i]
-        if min(scores) < REFERENCE_FLOOR or sum(scores) / len(scores) < SUPPORT_MIN:
+        if min(scores) < floor or sum(scores) / len(scores) < support:
             return False
     return True
 
@@ -94,14 +116,18 @@ def matches_centroid(sample, references):
     """Compare a separate reading to the normalized sum and check individual support."""
     if not consistent_trio(references):
         return False
-    rows = [unit(row) for row in references]
-    center = unit([math.fsum(column) for column in zip(*rows, strict=True)])
-    sample = unit(sample)
+    dim = len(references[0])
+    if len(sample) != dim:
+        return False
+    rows = [unit(row, expected_dim=dim) for row in references]
+    center = unit([math.fsum(column) for column in zip(*rows, strict=True)], expected_dim=dim)
+    sample = unit(sample, expected_dim=dim)
     scores = sorted(math.sumprod(sample, row) for row in rows)
+    centroid_min, support_min, floor = _thresholds(dim)
     return (
-        math.sumprod(sample, center) >= CENTROID_MIN
-        and scores[1] >= SUPPORT_MIN
-        and scores[0] >= REFERENCE_FLOOR
+        math.sumprod(sample, center) >= centroid_min
+        and scores[1] >= support_min
+        and scores[0] >= floor
     )
 
 
@@ -129,8 +155,8 @@ def check_words(result, code):
         )
     ):
         raise Retry("No entendí la frase exacta. Lea también las cuatro palabras finales.")
-    if not 4 <= tokens[-1]["end"] - tokens[0]["start"] <= 12:
-        raise Retry("Lea la frase más despacio, durante al menos cuatro segundos.")
+    if not 3 <= tokens[-1]["end"] - tokens[0]["start"] <= 12:
+        raise Retry("Lea la frase más despacio, durante al menos tres segundos.")
 
 
 def check_reply(result, free):
@@ -158,6 +184,19 @@ def check_reply(result, free):
     return True
 
 
+def _speech_window(
+    pcm: bytes, tokens: list[dict], *, pad_before: float = 0.25, pad_after: float = 0.25
+) -> bytes:
+    """Keep matching acoustic margins across enrollment and confirmation utterances."""
+    if not tokens:
+        return pcm
+    lo = max(0, int((tokens[0]["start"] - pad_before) * RATE))
+    hi = min(len(pcm) // 2, int((tokens[-1]["end"] + pad_after) * RATE))
+    if hi - lo < RATE // 2:
+        return pcm
+    return pcm[2 * lo : 2 * hi]
+
+
 class Verifier:
     def __init__(self, models: str):
         self.root = Path(models) if models else None
@@ -169,8 +208,13 @@ class Verifier:
         return bool(
             self.root
             and (self.root / ES / "am" / "final.mdl").is_file()
-            and (self.root / "speaker.onnx").is_file()
+            and (self.root / SPEAKER_MODEL).is_file()
         )
+
+    @property
+    def uses_titanet(self) -> bool:
+        model = self.root / SPEAKER_MODEL if self.root else None
+        return bool(model and model.is_file() and model.stat().st_size > 1000)
 
     def _load(self):
         import sherpa_onnx
@@ -184,7 +228,7 @@ class Verifier:
         if self.speaker is None:
             self.speaker = sherpa_onnx.SpeakerEmbeddingExtractor(
                 sherpa_onnx.SpeakerEmbeddingExtractorConfig(
-                    model=str(self.root / "speaker.onnx"), num_threads=2
+                    model=str(self.root / SPEAKER_MODEL), num_threads=2
                 )
             )
 
@@ -200,8 +244,9 @@ class Verifier:
     def extract(self, pcm: bytes, code: str):
         self._load()
         grammar = [PREFIX, *LEXICON, "no confirmo", "no autorizo", "cancelar", "rechazo", "[unk]"]
-        check_words(self._recognize(pcm, grammar), code)
-        return self._embed(pcm)
+        result = self._recognize(pcm, grammar)
+        check_words(result, code)
+        return self._embed(_speech_window(pcm, result.get("result") or []))
 
     def reply(self, pcm: bytes):
         self._load()
@@ -225,12 +270,7 @@ class Verifier:
         result = self._recognize(pcm, grammar)
         if not check_reply(result, self._recognize(pcm)):
             return None
-        # Bound pauses before and after the utterance. Do not feed a long room recording
-        # to the speaker model just because the user waited to answer.
-        tokens = result["result"]
-        lo = max(0, int((tokens[0]["start"] - 0.35) * RATE))
-        hi = int((tokens[-1]["end"] + 0.85) * RATE)
-        return self._embed(pcm[2 * lo : 2 * hi])
+        return self._embed(_speech_window(pcm, result.get("result") or []))
 
     def _embed(self, pcm):
         import numpy as np

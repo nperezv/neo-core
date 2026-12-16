@@ -6,7 +6,7 @@ import json
 from cryptography.fernet import Fernet
 
 from neo_core.voice.pair import OwnerDevice, _write
-from neo_core.voice.verifier import HUD_MATCHER
+from neo_core.voice.verifier import HUD_MATCHER, TITANET_DIM, TITANET_MATCHER
 
 
 def decode(text: str) -> bytes:
@@ -46,9 +46,10 @@ class VoiceProfile:
         _write(self.store._file("hud-device"), self._cipher().encrypt(transport))
 
     def save(self, samples, transport: bytes):
+        matcher = TITANET_MATCHER if samples and len(samples[0]) == TITANET_DIM else HUD_MATCHER
         _write(self.store._file("hud-wrap"), Fernet.generate_key())
         self.bind(transport)
-        self._commit({"matcher": HUD_MATCHER, "samples": samples})
+        self._commit({"matcher": matcher, "samples": samples})
 
     def _commit(self, profile):
         data = self._cipher().encrypt(json.dumps(profile).encode())

@@ -24,6 +24,8 @@ from neo_core.voice.verifier import (
     LEGACY_MATCHER,
     MAX_BYTES,
     RATE,
+    TITANET_DIM,
+    TITANET_MATCHER,
     Retry,
     Verifier,
     challenge,
@@ -58,12 +60,29 @@ class OwnerAudio:
     def _read(self, name):
         return self.profile.read(name)
 
+    def profile_compatible(self, profile: dict | None = None) -> bool:
+        try:
+            loaded = self._profile() if profile is None else profile
+        except (InvalidToken, ValueError, TypeError, OSError):
+            return False
+        samples = loaded.get("samples") or []
+        if self.verifier.uses_titanet:
+            return loaded.get("matcher") == TITANET_MATCHER and all(
+                len(row) == TITANET_DIM for row in samples
+            )
+        return loaded.get("matcher", LEGACY_MATCHER) in (
+            LEGACY_MATCHER,
+            HUD_MATCHER,
+            TITANET_MATCHER,
+        )
+
     @property
     def hud_linked(self):
         if self._read("hud-owner") is None:
             return False
         try:
-            return bool(self.profile.hud_key(self._profile()))
+            loaded = self._profile()
+            return bool(self.profile.hud_key(loaded)) and self.profile_compatible(loaded)
         except (InvalidToken, ValueError, TypeError, OSError):
             return False
 
@@ -99,8 +118,8 @@ class OwnerAudio:
             self.store._file(name).unlink(missing_ok=True)
         self.stage = None
 
-    def revoke(self, assist=False):
-        names = ["assist-audio"]
+    def revoke(self, assist=False, *, keep_assist=False):
+        names = [] if keep_assist else ["assist-audio"]
         if not assist:
             names.extend(["hud-invitation", "hud-device", "hud-owner", "hud-wrap"])
         for name in names:
@@ -123,8 +142,8 @@ class OwnerAudio:
     @staticmethod
     def _pcm(req):
         value = decode(req["pcm"])
-        if len(value) > MAX_BYTES or len(value) % 2 or len(value) < RATE * 2 * 4:
-            raise Retry("Necesito una lectura completa de entre cuatro y doce segundos.")
+        if len(value) > MAX_BYTES or len(value) % 2 or len(value) < RATE * 2 * 3:
+            raise Retry("Necesito una lectura completa de entre tres y doce segundos.")
         return value
 
     def _next_reading(self):
@@ -242,11 +261,16 @@ class OwnerAudio:
     @staticmethod
     def _match(sample, profile, *, hud):
         matcher = profile.get("matcher", LEGACY_MATCHER)
-        if matcher not in (LEGACY_MATCHER, HUD_MATCHER):
+        if matcher not in (LEGACY_MATCHER, HUD_MATCHER, TITANET_MATCHER):
             raise Retry("No reconozco el formato del perfil. No he autorizado la operación.")
-        compare = matches_centroid if matcher == HUD_MATCHER and hud else matches
-        if not compare(sample, profile["samples"]):
-            raise Retry("La voz no coincide lo suficiente. No he autorizado la operación.")
+        samples = profile.get("samples") or []
+        if samples and len(sample) != len(samples[0]):
+            raise Retry("El motor de voz cambió a TitaNet. Re-registre su voz una sola vez en NEO.")
+        compare = matches_centroid if matcher in (HUD_MATCHER, TITANET_MATCHER) and hud else matches
+        if not compare(sample, samples):
+            raise Retry(
+                "Entendí la frase, pero no pude verificar su voz. No he autorizado la operación."
+            )
 
     def _reply_seconds(self, gate, p, profile):
         deadline = p.expires - max(0, gate.cfg.approval_ttl_seconds - REPLY_WINDOW)
@@ -255,7 +279,8 @@ class OwnerAudio:
             or not p.short_prompt
             or p.tool != "sandbox_run"
             or gate.cfg.sandbox_allow_local_fallback
-            or profile.get("matcher") != HUD_MATCHER
+            or profile.get("matcher") not in (HUD_MATCHER, TITANET_MATCHER)
+            or not self.profile_compatible(profile)
             or self.failures.get(p.key)
         ):
             return 0
@@ -278,6 +303,9 @@ class OwnerAudio:
                 "reply_seconds": seconds,
                 "digest": p.digest(),
                 "label": p.label,
+                # Only arithmetic has a complete human-readable summary. A literal
+                # print must still show the exact text the owner is authorizing.
+                "summary": p.short_prompt if p.short_prompt.startswith("calcular ") else "",
                 "phrase": phrase(p.challenge),
                 "attempts": max(0, 3 - self.failures.get(p.key, 0)),
                 "seconds": max(0, int(p.expires - gate.clock())),
@@ -363,6 +391,10 @@ class OwnerAudio:
                 )
             except Retry as exc:
                 out = {"retry": str(exc)}
+                if not pairing and not assist and req.get("action") in ("reply", "verify"):
+                    pending = self._pending(gate, origin)
+                    if pending and req.get("digest") == pending.digest():
+                        out["attempts"] = max(0, 3 - self.failures.get(pending.key, 0))
         if not isinstance(out, dict):
             # Leave the inference lock before execution. The gate consumes the ticket before I/O.
             proposal, accept = out
@@ -405,6 +437,12 @@ def main():
         return
     if args.if_needed and not args.assist:
         owner.profile.separate()
+        if owner.identity and not owner.profile_compatible():
+            print(
+                "El motor de voz cambió a NVIDIA TitaNet. "
+                "Android y Assist se conservan; registre su voz en 4 lecturas."
+            )
+            owner.revoke(assist=False, keep_assist=True)
     if args.if_needed and (owner._read("assist-audio") if args.assist else owner.hud_linked):
         print("El dispositivo ya está vinculado. Se conserva el perfil de voz de NEO.")
         return

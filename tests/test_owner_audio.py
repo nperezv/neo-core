@@ -18,10 +18,14 @@ from neo_core.db.store import InMemoryStore
 from neo_core.llm.router import ToolCall
 from neo_core.main import create_app
 from neo_core.voice.assist_bridge import AssistAudioBridge
-from neo_core.voice.models import ES
+from neo_core.voice.models import ES, SPEAKER_MODEL
 from neo_core.voice.verifier import (
     HUD_MATCHER,
+    TITANET_DIM,
+    TITANET_MATCHER,
     Retry,
+    Verifier,
+    _speech_window,
     check_words,
     consistent_trio,
     isolated_reference,
@@ -86,7 +90,7 @@ def browser(tmp_path):
     root = tmp_path / "models"
     (root / ES / "am").mkdir(parents=True)
     (root / ES / "am" / "final.mdl").touch()
-    (root / "speaker.onnx").touch()
+    (root / SPEAKER_MODEL).touch()
     cfg = Settings(
         _env_file=None,
         ha_token="",
@@ -519,6 +523,8 @@ def test_brief_reply_requires_real_pcm_bound_to_one_exact_operation(browser):
     gate = browser.gate
     gate.audio.verifier.reply = lambda pcm: VOICE if pcm == PCM else OTHER
     row = simple(browser)
+    assert row["summary"] == "calcular 275 por 48 en el entorno aislado"
+    assert "print(275 * 48)" in row["label"]
     for msg in ("sí adelante", "sí, adelante con la prueba", "sí adelante neo"):
         browser.client.portal.call(gate.reply, browser.origin, msg)
         gate.tools.execute.assert_not_called()
@@ -568,9 +574,12 @@ def test_wrong_speaker_cannot_retry_brief_or_lose_strong_voice(browser):
     gate = browser.gate
     row = simple(browser)
     gate.audio.verifier.reply = lambda pcm: OTHER
-    assert "retry" in browser.send("reply", digest=row["digest"], pcm=encode(PCM))
+    rejected = browser.send("reply", digest=row["digest"], pcm=encode(PCM))
+    assert "Entendí la frase" in rejected["retry"]
+    assert rejected["attempts"] == 2
     gate.audio.verifier.reply = lambda pcm: VOICE
-    assert "retry" in browser.send("reply", digest=row["digest"], pcm=encode(PCM))
+    repeated = browser.send("reply", digest=row["digest"], pcm=encode(PCM))
+    assert "retry" in repeated and repeated["attempts"] == 2
     gate.tools.execute.assert_not_called()
     assert not browser.send("inspect")["short_reply"]
     assert browser.send("verify", digest=row["digest"], pcm=encode(PCM))["settled"]
@@ -693,3 +702,101 @@ def test_strict_python_subset_and_free_transcript_veto():
     result["result"][0]["conf"] = 0.3
     with pytest.raises(Retry):
         check_reply(result, {"text": text})
+
+
+def test_titanet_enrollment_symmetric_trim_and_realistic_short_reply(tmp_path):
+    def tvec(*coords):
+        return list(coords) + [0.0] * (TITANET_DIM - len(coords))
+
+    ref_a = tvec(1.0)
+    ref_b = tvec(0.95, math.sqrt(1 - 0.95**2))
+    ref_c = tvec(0.94, 0.0, math.sqrt(1 - 0.94**2))
+    assert consistent_trio([ref_a, ref_b, ref_c])
+    # Realistic ~0.66 TitaNet cosine similarity on a brief 1.8s-2.5s human confirmation passes.
+    brief_ok = tvec(0.66, 0.1, 0.1, math.sqrt(1 - 0.66**2 - 0.02))
+    impostor = tvec(0.55, 0.0, 0.0, math.sqrt(1 - 0.55**2))
+    assert matches_centroid(brief_ok, [ref_a, ref_b, ref_c])
+    assert not matches_centroid(impostor, [ref_a, ref_b, ref_c])
+
+    # Symmetric speech window crops silence identically in extract() and reply().
+    raw_pcm = bytes(16_000 * 2 * 6)
+    tokens = [
+        {"word": "confirmo", "conf": 0.95, "start": 1.5, "end": 1.9},
+        {"word": "código", "conf": 0.95, "start": 3.5, "end": 4.1},
+    ]
+    cropped = _speech_window(raw_pcm, tokens)
+    assert len(cropped) == (int(4.35 * 16_000) - int(1.25 * 16_000)) * 2
+
+    root = tmp_path / "models"
+    (root / ES / "am").mkdir(parents=True)
+    (root / ES / "am" / "final.mdl").touch()
+    (root / SPEAKER_MODEL).touch()
+    v = Verifier(str(root))
+    v._load = lambda: None
+    seen = []
+    v._recognize = lambda pcm, grammar=None: {
+        "text": phrase("0123"),
+        "result": [
+            dict(word=w, conf=0.95, start=1.2 + i * 0.35, end=1.2 + i * 0.35 + 0.3)
+            for i, w in enumerate(phrase("0123").split())
+        ],
+    }
+    v._embed = lambda pcm: seen.append(len(pcm)) or ref_a
+    v.extract(bytes(16_000 * 2 * 8), "0123")
+    assert seen[-1] < 16_000 * 2 * 5
+
+    # Short reply uses the exact same symmetric crop window without long silence tail.
+    short_text = "sí adelante neo"
+    v._recognize = lambda pcm, grammar=None: {
+        "text": short_text,
+        "result": [
+            dict(word=w, conf=0.95, start=1.0 + i * 0.4, end=1.0 + i * 0.4 + 0.33)
+            for i, w in enumerate(short_text.split())
+        ],
+    }
+    v.reply(bytes(16_000 * 2 * 6))
+    expected_lo = int((1.0 - 0.25) * 16_000)
+    expected_hi = int((1.0 + 2 * 0.4 + 0.33 + 0.25) * 16_000)
+    assert seen[-1] == (expected_hi - expected_lo) * 2
+
+
+def test_titanet_profile_migration_preserves_assist_and_blocks_dim_mismatch(
+    browser, monkeypatch, capsys
+):
+    from neo_core.voice.owner_audio import main as owner_audio_main
+
+    browser.enroll()
+    gate = browser.gate
+    audio = gate.audio
+    assist_key = audio.invite(assist=True)
+    # Simulate an existing server upgraded to real 101 MB titanet.onnx while disk has 256-D profile.
+    (audio.verifier.root / SPEAKER_MODEL).write_bytes(b"onnx" * 400)
+    assert audio.verifier.uses_titanet
+    assert not audio.profile_compatible()
+    assert not audio.hud_linked
+
+    # Direct verification fails cleanly with upgrade guidance instead of vector-size confusion.
+    audio._match_sample_192 = [1.0] + [0.0] * (TITANET_DIM - 1)
+    with pytest.raises(Retry, match="TitaNet"):
+        audio._match(audio._match_sample_192, audio._profile(), hud=True)
+
+    # CLI --if-needed migrates old non-TitaNet HUD profile while keeping Assist & printing code.
+    monkeypatch.setenv("NEO_OWNER_AUDIO_MODELS", str(audio.verifier.root))
+    monkeypatch.setenv("NEO_OWNER_VOICE_DIR", str(audio.store.root.parent))
+    monkeypatch.setattr("sys.argv", ["owner_audio", "--if-needed"])
+    owner_audio_main()
+    out = capsys.readouterr().out
+    assert "NVIDIA TitaNet" in out
+    assert audio._read("assist-audio") == base64.urlsafe_b64decode(assist_key)
+    assert not audio.identity and audio.store._file("hud-invitation").exists()
+
+    # Enrolling with 192-D vectors saves titanent-v3 and enables short_reply.
+    fresh = Browser(browser.client, gate)
+    tvec = [1.0] + [0.0] * (TITANET_DIM - 1)
+    gate.audio.verifier.extract = lambda pcm, code: tvec
+    gate.audio.verifier.reply = lambda pcm: tvec
+    fresh.enroll()
+    assert audio._profile()["matcher"] == TITANET_MATCHER
+    assert audio.hud_linked and audio.profile_compatible()
+    row = simple(fresh)
+    assert fresh.send("reply", digest=row["digest"], pcm=encode(PCM))["settled"]

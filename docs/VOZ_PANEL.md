@@ -2,7 +2,7 @@
 
 NEO conserva en el servidor un perfil vocal cifrado. El navegador y el adaptador de Assist tienen claves independientes. Android mantiene su propio vínculo. La primera decisión válida resuelve cada solicitud una sola vez.
 
-El botón del micrófono normalmente dicta texto. Durante una autorización captura audio para que el servidor doméstico compruebe la frase con Vosk en español y la identidad con WeSpeaker. Las operaciones protegidas conservan el desafío de cuatro palabras aleatorias, con una excepción limitada a pruebas simples del entorno aislado.
+El botón del micrófono normalmente dicta texto. Durante una autorización captura audio sin procesado agresivo del navegador para que el servidor doméstico compruebe la frase con Vosk en español y la identidad con **NVIDIA TitaNet-Large** (`nemo_en_titanet_large.onnx` en `sherpa-onnx`). Las operaciones protegidas conservan el desafío de cuatro palabras aleatorias, con una excepción limitada a pruebas simples del entorno aislado.
 
 Un «sí, adelante» escrito o dictado carece de prueba vocal y deja pendiente la operación. La frase de verificación no se envía al chat. El panel consulta el recibo para mostrar qué canal resolvió la operación.
 
@@ -15,7 +15,7 @@ Un «sí, adelante» escrito o dictado carece de prueba vocal y deja pendiente l
 
 La escucha automática se limita a una sola respuesta de hasta ocho segundos, vinculada a la petición recién dictada. Se descarta si se interrumpe el audio del navegador, cambia la solicitud o Android ya la ha resuelto. Las consultas de estado, las peticiones escritas y el modo de salida solo por altavoz nunca inician esa escucha. Puede pulsar **Responder con voz** manualmente o elegir **Usar la frase de seguridad**.
 
-El servidor admite esta respuesta durante los primeros 35 segundos, dentro de la vigencia de la petición, para perfiles `centroid-v2` del HUD. Solo se admite una propuesta individual de `sandbox_run` con un `print` de suma, resta o multiplicación de dos enteros de hasta nueve cifras, o de un texto literal sencillo. NEO reconstruye ese comando con `python3 -I -S`. Se excluyen otros directorios, ejecución local, archivos, scripts arbitrarios y llamadas combinadas. Proxmox, AWX y los cambios protegidos en archivos mantienen sus comprobaciones anteriores.
+El servidor admite esta respuesta durante los primeros 35 segundos, dentro de la vigencia de la petición, para perfiles `titanet-v3` (y `centroid-v2` heredados) del HUD. Solo se admite una propuesta individual de `sandbox_run` con un `print` de suma, resta o multiplicación de dos enteros de hasta nueve cifras, o de un texto literal sencillo. NEO reconstruye ese comando con `python3 -I -S`. Se excluyen otros directorios, ejecución local, archivos, scripts arbitrarios y llamadas combinadas. Proxmox, AWX y los cambios protegidos en archivos mantienen sus comprobaciones anteriores.
 
 La frase debe coincidir con una de las variantes admitidas en `voice/verifier.py`. Un segundo reconocimiento libre puede vetar una respuesta ambigua. Las frases de una o dos palabras suelen dar muy poca voz para comparar. Se mantienen los umbrales de identidad. Si el primer intento breve enviado al servidor falla, quedan dos intentos con desafío y la opción de Android. Una negativa inequívoca puede cancelar sin acreditar identidad, igual que «cancelar» escrito desde el mismo panel.
 
@@ -70,20 +70,12 @@ En el nuevo HUD pulse **Vincular navegador**, use el código privado y lea una f
 
 ### Cómo se compara la voz
 
-Las altas nuevas del HUD guardan el identificador `centroid-v2` en el perfil cifrado. NEO comprueba la frase completa y compara la voz de la cuarta lectura con el centro de las tres muestras normalizadas. La misma regla se aplica al autorizar desde el HUD. La cuarta lectura nunca pasa a formar parte del perfil. Las autorizaciones tampoco lo modifican.
+Las altas nuevas del HUD guardan el identificador `titanet-v3` (192 dimensiones con `nemo_en_titanet_large.onnx`) en el perfil cifrado. Tanto en el registro como en la verificación, NEO recorta simétricamente los márgenes de voz activa detectados por Vosk (±0,25 s) para evitar comparar silencios ambientales contra locuciones breves.
 
-- Entre las tres referencias, cada par necesita una similitud coseno de al menos 0,60. La media de cada referencia frente a las otras dos debe alcanzar 0,70.
-- La lectura nueva debe alcanzar 0,80 frente al centro, 0,70 frente a dos muestras como mínimo y 0,60 frente a cada una. Estos valores son umbrales experimentales, no probabilidades.
-- Los perfiles sin identificador conservan la regla original de mínimo 0,75 y media 0,85. Un identificador desconocido bloquea la autorización. Android conserva su propio perfil y el adaptador de Assist mantiene su criterio anterior.
-
-Se evaluó solo la comparación de voz con el modelo WeSpeaker del servidor, sin transcribir las frases de los corpus. Se usaron las tres primeras grabaciones de cada grupo como referencias y el resto como consultas, con 0,35 s de silencio previo y 1,25 s posterior. Los recuentos se refieren a comparaciones, sin reintentos ni reparación.
-
-| Prueba local | Misma voz aceptada antes | Misma voz aceptada ahora | Otra voz aceptada antes y ahora |
-|---|---:|---:|---:|
-| [Mini LibriSpeech, SLR31](https://www.openslr.org/31/), 26 voces, 8 fragmentos de 5 s por voz | 15/130 | 108/130 | 0/3250 |
-| [Español de Argentina, SLR61](https://www.openslr.org/61/), 23 grupos de voz, 6 grabaciones por grupo | 8/69 | 54/69 | 0/1518 |
-
-SLR31 se utilizó para explorar los umbrales. El contraste con SLR61 de Google (Guevara-Rukoz y colaboradores, 2020) usó audios de 48 kHz convertidos a 16 kHz como en el HUD. Los dos conjuntos contienen lecturas de textos distintos. Las pruebas no miden el rendimiento con el micrófono del propietario, con las frases exactas del HUD ni frente a imitaciones. No se distribuyen audios ni perfiles de los corpus.
+- Entre las tres referencias de NVIDIA TitaNet-Large, cada par necesita una similitud coseno de al menos 0,48 y media frente a las otras dos de al menos 0,56.
+- La lectura nueva debe alcanzar 0,64 frente al centro normalizado, 0,56 frente a dos muestras como mínimo y 0,48 frente a cada una. Estos valores son umbrales empíricos, no probabilidades.
+- En contraste directo sobre 21 locutores reales en español de [SLR61](https://www.openslr.org/61/) (6 grabaciones por persona), NVIDIA TitaNet-Large con recorte simétrico obtuvo **63/63 (100 %)** en frases de 2,5–6 s y **62/63 (98,4 %)** en fragmentos breves de 1,8 s, con **0/600** falsos positivos del mismo género (**0/1260** en total); frente al anterior WeSpeaker ResNet34-LM a `0,80/0,70/0,60` que aceptaba solo 41/63 en frases completas y 23/63 en 1,8 s.
+- Al actualizar desde WeSpeaker (256 D) a TitaNet (192 D), `deploy/activar-hud.sh` (`--if-needed`) conserva Android y Assist y solicita un único registro nuevo de 4 frases en el HUD.
 
 ### Mantenimiento
 

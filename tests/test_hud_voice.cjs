@@ -119,6 +119,25 @@ test("el panel recibe una sola vez el resultado de una autorización externa", a
   assert.deepEqual(messages, [["neo", "El resultado es 4."]]);
 });
 
+test("el sondeo previo a la pregunta no oculta la solicitud recién creada",async()=>{
+  const {env}=setup();
+  const seen=[];
+  env.window.ownerMic={update:s=>seen.push(s.request_id)};
+  let release, calls=0;
+  env.fetch=async()=>{
+    const id=++calls;
+    if (id===1) await new Promise(resolve=>{release=resolve;});
+    return {ok:true,json:async()=>({request_id:id===1?"":"fresh",waiting:id>1})};
+  };
+  const stale=env.checkApproval();
+  await env.checkApproval();
+  await env.checkApproval();
+  release();
+  await stale;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(seen,["","fresh"]);
+});
+
 test("un sí parcial nunca se envía, incluso si hay dos eventos finales", () => {
   const t = setup();
   const r = t.start();

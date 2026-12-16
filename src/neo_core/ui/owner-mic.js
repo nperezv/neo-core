@@ -18,6 +18,7 @@
   let generation = 0, currentSession = "", lastStatus = {};
   const preference = "neo_owner_follow_v1";
   let turn = null, autoTimer = null, expiryTimer = null, short = false;
+  let manualReason = "";
   const enabled = () => {
     try { return window.localStorage?.getItem(preference)==="on"; }
     catch { return false; }
@@ -26,13 +27,31 @@
     clearTimeout(autoTimer);
     autoTimer=turn=null;
   }
+  function briefHint() {
+    if (!enabled()) return "Escucha automática desactivada. Pulse «Responder con voz» y espere a «Escuchando».";
+    if (manualReason) return manualReason + " Pulse «Responder con voz».";
+    if (!turn) return "Micrófono cerrado. Pulse «Responder con voz» para esta solicitud.";
+    return turn.id ? "Preparando la escucha automática…" :
+      "El micrófono se abrirá al terminar la pregunta. Espere a «Escuchando».";
+  }
+  function manualOnly(reason) {
+    disarm();
+    manualReason=reason;
+    if (short && !running) el("feedback").textContent=briefHint();
+  }
   el("follow").onchange=()=>{
     disarm();
     try { window.localStorage.setItem(preference,el("follow").checked ? "on" : "off"); }
     catch {
       el("follow").checked=false;
       el("feedback").textContent="No se ha podido guardar la preferencia del navegador.";
+      return;
     }
+    // This click changes future turns. It is never consent to record a pending one.
+    if (short) manualOnly("Escucha automática activada para la próxima orden por voz.");
+    else el("feedback").textContent=enabled() ?
+      "Escucha automática activada para la próxima prueba por voz. Micrófono cerrado." :
+      "Escucha automática desactivada. Micrófono cerrado.";
   };
   function maybeListen() {
     if (!turn?.id || !proposal || autoTimer) return;
@@ -44,14 +63,29 @@
         // Android may already have approved while the prompt was playing.
         if (turn!==active || document.hidden) return;
         const key=await keyStore();
-        if (turn!==active || !key) return;
+        if (turn!==active) return;
+        if (!key) throw new Error("Missing browser key");
         const fresh=await exchange(key,{action:"inspect"});
-        if (turn===active && fresh.short_reply && fresh.request_id===active.id &&
-            fresh.digest===proposal?.digest && !document.hidden && enabled() &&
-            !running && !listening && Date.now()-active.ended<3000 && short &&
-            !document.getElementById("prompt-input").value.trim()) void read(true);
+        if (turn!==active) return;
+        if (!fresh.pending || fresh.request_id!==active.id || fresh.digest!==proposal?.digest) {
+          manualOnly("La solicitud ha cambiado.");
+          void checkApproval();
+          return;
+        }
+        if (!fresh.short_reply || !fresh.attempts) {
+          proposal.attempts=fresh.attempts;
+          displayPrompt(false);
+          return;
+        }
+        if (document.hidden || !enabled() || running || listening || !short ||
+            document.getElementById("send-btn").disabled || Date.now()-active.ended>=3000 ||
+            document.getElementById("prompt-input").value.trim()) {
+          manualOnly("Se canceló la escucha automática.");
+          return;
+        }
+        void read(true);
       } catch {
-        // Keep manual approval available. Never retry a microphone opening.
+        if (turn===active) manualOnly("No pude volver a comprobar la solicitud.");
       } finally {
         if (turn===active) disarm();
       }
@@ -130,8 +164,89 @@
     }
     const value = JSON.parse(new TextDecoder().decode(clear));
     if (value.nonce!==nonce || sid!==currentSession) throw new Error("Respuesta fuera de sesión.");
-    if (value.retry) throw new Error(value.retry);
+    if (value.retry) throw Object.assign(new Error(value.retry),{attempts:value.attempts});
     return value;
+  }
+
+  // Measure sustained energy in 10 ms frames. A single click must not end the
+  // turn before the person starts answering. Retain the full PCM for both decoders.
+  function speechActivity(rate) {
+    const size=Math.round(rate/100);
+    let energy=0, samples=0, frames=0, first=0, last=0, voiced=0;
+    let floor=Infinity;
+    return data=>{
+      for (const x of data) {
+        energy+=x*x;
+        if (++samples<size) continue;
+        frames++;
+        const rms=Math.sqrt(energy/samples);
+        samples=energy=0;
+        floor=Math.min(floor,rms);
+        if (rms<Math.max(.006,Math.min(.018,3*floor))) continue;
+        if (voiced<8 && frames-last>18) { voiced=0; first=0; }
+        if (!voiced) first=frames;
+        voiced++;
+        last=frames;
+      }
+      return {started:voiced>=8, quiet:(frames-last)/100, span:(last-first+1)/100};
+    };
+  }
+
+  function downsample16k(floats, rate) {
+    const outLen = Math.floor(floats.length * 16000 / rate);
+    const pcm = new Uint8Array(outLen * 2);
+    const view = new DataView(pcm.buffer);
+    if (rate <= 16000) {
+      for (let i = 0; i < outLen; i++) {
+        const src = Math.min(floats.length - 1, Math.floor(i * rate / 16000));
+        view.setInt16(2 * i, Math.round(Math.max(-1, Math.min(1, floats[src])) * 32767), true);
+      }
+      return pcm;
+    }
+    const step = rate / 16000;
+    const cutoff = 7200 / (rate / 2);
+    const half = Math.ceil(4 * step);
+    const width = 2 * half + 1;
+    const phases = 64;
+    const table = new Float32Array(phases * width);
+    for (let p = 0; p < phases; p++) {
+      const frac = p / phases;
+      let wsum = 0;
+      const base = p * width;
+      for (let j = 0; j < width; j++) {
+        const d = (j - half) - frac;
+        if (Math.abs(d) >= half) continue;
+        const win = 0.5 * (1 + Math.cos(Math.PI * d / half));
+        const x = Math.PI * cutoff * d;
+        const w = win * (Math.abs(x) < 1e-6 ? 1 : Math.sin(x) / x);
+        table[base + j] = w;
+        wsum += w;
+      }
+      if (wsum) for (let j = 0; j < width; j++) table[base + j] /= wsum;
+    }
+    for (let i = 0; i < outLen; i++) {
+      const center = i * step;
+      const baseIdx = Math.floor(center);
+      const p = Math.min(phases - 1, Math.floor((center - baseIdx) * phases));
+      const tOff = p * width;
+      let val = 0;
+      if (baseIdx >= half && baseIdx + half < floats.length) {
+        for (let j = 0; j < width; j++) val += floats[baseIdx - half + j] * table[tOff + j];
+      } else {
+        let wsum = 0;
+        for (let j = 0; j < width; j++) {
+          const idx = baseIdx - half + j;
+          if (idx >= 0 && idx < floats.length) {
+            const w = table[tOff + j];
+            val += floats[idx] * w;
+            wsum += w;
+          }
+        }
+        if (wsum) val /= wsum;
+      }
+      view.setInt16(2 * i, Math.round(Math.max(-1, Math.min(1, val)) * 32767), true);
+    }
+    return pcm;
   }
 
   async function capture(epoch,brief) {
@@ -141,7 +256,9 @@
     try {
       await ctx.resume();
       if (epoch!==generation || document.hidden) throw new Error("Lectura cancelada.");
-      stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true}});
+      stream=await navigator.mediaDevices.getUserMedia({
+        audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}
+      });
       if (epoch!==generation || document.hidden) throw new Error("Lectura cancelada.");
       const code="class NeoPCM extends AudioWorkletProcessor { process(inputs) { "+
         "const x=inputs[0]?.[0]; if(x) this.port.postMessage(x.slice()); return true; }}"+
@@ -151,46 +268,50 @@
       if (epoch!==generation || document.hidden) throw new Error("Lectura cancelada.");
       source=ctx.createMediaStreamSource(stream);
       node=new AudioWorkletNode(ctx,"neo-pcm",{numberOfOutputs:0});
-      let total=0, lastSound=0;
+      let total=0, lastSound=0, span=0;
       const rate=ctx.sampleRate;
+      const activity=speechActivity(rate);
       await new Promise((resolve,reject)=>{
         cancel=()=>reject(new Error("Lectura cancelada."));
         timeout=setTimeout(()=>reject(new Error("No he recibido audio continuo.")),brief?8000:13000);
         node.port.onmessage=({data})=>{
           parts.push(data);
           total+=data.length;
-          if (data.some(x=>Math.abs(x)>0.025)) lastSound=total;
           if (brief) {
-            if (total>=rate*7.9 || (!lastSound && total>=rate*4))
-              reject(new Error("Se cerró la escucha. La autorización sigue pendiente."));
-            else if (lastSound && total-lastSound>rate*0.9) resolve();
-          } else if (total>=rate*10 || (lastSound>=rate*4 && total-lastSound>rate*1.25)) resolve();
+            const state=activity(data);
+            span=state.span;
+            if (state.started && state.quiet>=1) resolve();
+            else if (!state.started && total>=rate*4)
+              reject(new Error("No detecté voz suficiente al abrir el micrófono."));
+            else if (total>=rate*7.9)
+              reject(new Error("No detecté el final de la respuesta en ocho segundos."));
+          } else {
+            if (data.some(x=>Math.abs(x)>0.025)) lastSound=total;
+            if (total>=rate*10 || (lastSound>=rate*3 && total-lastSound>rate*1.0)) resolve();
+          }
         };
-        el("feedback").textContent=brief ? "Escuchando… Puede confirmar o cancelar." :
+        el("feedback").textContent=brief ? "Diga la frase sin prisa. Para cancelar, diga «No lo hagas»." :
           "Escuchando… Lea ahora la frase completa.";
         el("stop").hidden=!brief;
-        if (brief) document.getElementById("mic-btn").classList?.add("recording");
+        if (brief) {
+          el("title").textContent="Escuchando…";
+          el("panel").toggleAttribute("data-listening",true);
+          document.getElementById("mic-btn").classList?.add("recording");
+        }
         source.connect(node);
       });
       const floats=new Float32Array(total);
       let offset=0;
       for (const part of parts) { floats.set(part,offset); offset+=part.length; }
-      // Average source frames to 16 kHz, signed mono little-endian PCM.
-      const pcm=new Uint8Array(Math.floor(total*16000/rate)*2);
-      const view=new DataView(pcm.buffer);
-      for (let i=0; i<pcm.length/2; i++) {
-        const a=Math.floor(i*rate/16000), b=Math.max(a+1,Math.floor((i+1)*rate/16000));
-        let v=0;
-        for (let k=a;k<b;k++) v+=floats[k];
-        view.setInt16(2*i,Math.round(Math.max(-1,Math.min(1,v/(b-a)))*32767),true);
-      }
+      const pcm = downsample16k(floats, rate);
       floats.fill(0);
-      return pcm;
+      return {pcm,span};
     } finally {
       clearTimeout(timeout);
-      if (epoch===generation) el("stop").hidden=true;
-      if (brief) document.getElementById("mic-btn").classList?.remove("recording");
-      cancel=null;
+      if (epoch===generation) {
+        if (brief) closeIndicator();
+        cancel=null;
+      }
       stream?.getTracks().forEach(t=>t.stop());
       source?.disconnect(); node?.disconnect(); node?.port.close();
       if (url) URL.revokeObjectURL(url);
@@ -199,20 +320,33 @@
     }
   }
 
+  function closeIndicator() {
+    el("stop").hidden=true;
+    el("panel").toggleAttribute("data-listening",false);
+    if (pending) el("title").textContent="Autorización pendiente";
+    document.getElementById("mic-btn").classList?.remove("recording");
+  }
+
   function reset() {
     disarm();
     clearTimeout(expiryTimer);
+    manualReason="";
     short=false;
     generation++;
     cancel?.();
+    cancel=null;
+    if (running && short) closeIndicator();
     pending=enrolling=running=inspecting=false;
     reading=invitation=candidate=proposal=enrollment=null;
     recovering=false;
     el("read").textContent="Leer la frase";
     el("key").value="";
+    el("details").hidden=true;
+    el("details").open=false;
+    el("command").textContent="";
     for (const id of ["panel","pair","read","restart","close","secure","settings","strong","stop"]) el(id).hidden=true;
     for (const id of ["start","read","restart","strong"]) el(id).disabled=false;
-    for (const id of ["feedback","phrase","action","notice"]) el(id).textContent="";
+    for (const id of ["feedback","phrase","action","notice","time"]) el(id).textContent="";
   }
 
   function showReading(value) {
@@ -237,7 +371,7 @@
       "Registrar mi voz · Lectura "+value.reading+" de 4";
     el("feedback").textContent=value.repair ?
       "La muestra "+value.reading+" difiere de las demás. Conservo las otras dos. Lea la nueva frase y después haremos otra comprobación." :
-      "Pulse «Leer la frase». Cuando vea «Escuchando», lea en 5 a 7 segundos, con el mismo tono y distancia al micrófono.";
+      "Pulse «Leer la frase». Cuando vea «Escuchando», lea en 4 a 7 segundos, con su tono habitual.";
   }
 
   function finishEnrollment() {
@@ -386,22 +520,39 @@
     }
   };
 
-  function displayPrompt(brief) {
+  function showTime() {
     clearTimeout(expiryTimer);
-    short=brief;
-    if (short && proposal.reply_seconds) {
-      expiryTimer=setTimeout(()=>{
-        if (!running && proposal && short) displayPrompt(false);
-      },proposal.reply_seconds*1000);
+    if (!pending || !proposal) return;
+    const now=Date.now();
+    const seconds=Math.max(0,Math.ceil((proposal.deadline-now)/1000));
+    const left=Math.max(0,Math.ceil((proposal.briefDeadline-now)/1000));
+    if (short && !left && !running) {
+      displayPrompt(false);
+      el("feedback").textContent="Terminó el plazo breve. Pulse «Leer la frase» para usar la frase de seguridad.";
+      return;
     }
+    el("time").textContent=seconds ? (short ? "Respuesta breve · "+left+" s" :
+      "Solicitud · "+seconds+" s") : "Comprobando vigencia…";
+    if (!seconds) {
+      if (!running) el("read").disabled=true;
+      void checkApproval();
+      return;
+    }
+    expiryTimer=setTimeout(showTime,1000);
+  }
+  function displayPrompt(brief) {
+    short=brief;
+    if (!brief) disarm();
+    el("settings").hidden=!short || window.location?.protocol!=="https:";
+    el("follow").checked=enabled();
     el("strong").hidden=!short;
     el("read").textContent=short ? "Responder con voz" : "Leer la frase";
-    el("phrase").textContent=short ? "Sí, adelante, puede continuar con la operación." :
+    el("phrase").textContent=short ? "Sí, adelante, puede continuar con la prueba en el entorno aislado." :
       (proposal.attempts ? proposal.phrase : "");
-    el("feedback").textContent=!proposal.attempts ? "Intentos de voz agotados. Sigue disponible la huella." :
-      short ? "Puede responder con una frase como esta. Espere a ver «Escuchando» o pulse el micrófono." :
-      "Revise la operación. Pulse el micrófono y lea la frase.";
+    el("feedback").textContent=!proposal.attempts ? "Intentos de voz agotados." :
+      short ? briefHint() : "Revise la operación. Pulse «Leer la frase» y léala completa.";
     el("read").hidden=!proposal.attempts;
+    showTime();
   }
   el("strong").onclick=()=>{ if (!running && proposal) { disarm(); displayPrompt(false); } };
   el("stop").onclick=()=>cancel?.();
@@ -420,9 +571,17 @@
       const p=await exchange(key,{action:"inspect"});
       if (epoch!==generation || !p.pending) return;
       if (p.request_id && p.request_id!==lastStatus.request_id) return;
-      proposal=p;
-      el("action").textContent=p.label;
+      const now=Date.now();
+      proposal={...p,deadline:now+(p.seconds ?? 0)*1000,briefDeadline:now+(p.reply_seconds ?? 0)*1000};
+      const messages=document.getElementById("messages");
+      const atEnd=messages.scrollHeight-messages.clientHeight-messages.scrollTop<24;
+      el("action").textContent=p.summary ? p.summary[0].toUpperCase()+p.summary.slice(1) : p.label;
+      if (p.summary) {
+        el("command").textContent=p.label;
+        el("details").hidden=false;
+      }
       displayPrompt(Boolean(p.attempts && p.short_reply));
+      if (atEnd) messages.scrollTop=messages.scrollHeight;
       maybeListen();
     } catch (e) {
       if (epoch===generation) el("feedback").textContent=e.message;
@@ -438,13 +597,15 @@
     const epoch=generation;
     const original=proposal;
     const brief=short;
+    let submitted=false;
     running=el("read").disabled=el("restart").disabled=el("strong").disabled=true;
-    let pcm;
+    let pcm,span;
     try {
       if (recovering) { await recoverEnrollment(epoch); return; }
       resetAudioQueue();
+      el("settings").hidden=true;
       el("feedback").textContent="Preparando el micrófono…";
-      pcm=await capture(epoch,brief);
+      ({pcm,span}=await capture(epoch,brief));
       if (epoch!==generation || document.hidden) return;
       el("feedback").textContent="Comprobando frase e identidad en NEO…";
       if (reading) {
@@ -457,8 +618,10 @@
       } else {
         const key=await keyStore();
         if (epoch!==generation || original!==proposal) return;
-        const speak=brief && automatic===true && enabled();
+        const speak=brief && (automatic===true || ["browser","both"].includes(
+          document.getElementById("speak-select").value));
         const play=speak ? window.receiptPlayer?.() : null;
+        submitted=true;
         const result=await exchange(key,{action:brief?"reply":"verify",digest:original.digest,
           pcm:b64(pcm),speak});
         if (result.audio_url && !document.hidden) play?.(result.audio_url);
@@ -473,16 +636,22 @@
           await recoverEnrollment(epoch);
           return;
         }
-        if (brief && original===proposal) displayPrompt(false);
+        if (original && original===proposal) {
+          if (Number.isInteger(e.attempts)) original.attempts=e.attempts;
+          displayPrompt(brief && !submitted && Date.now()<original.briefDeadline);
+        }
         el("feedback").textContent=e.name==="NotAllowedError" ? "Permita el micrófono en este navegador." : e.message;
-        if (brief && !(e instanceof ConnectionError))
-          el("feedback").textContent+=" Puede usar la frase de seguridad o la huella.";
+        if (brief && !submitted && short)
+          el("feedback").textContent+=" No se envió audio. Pulse «Responder con voz» para reintentar.";
+        else if (original && submitted && Number.isInteger(e.attempts)) {
+          if (brief && span) el("feedback").textContent+=" Voz detectada ≈ "+span.toFixed(1).replace(".",",")+" s.";
+          el("feedback").textContent+=e.attempts ?
+            " Pulse «Leer la frase» y lea la frase de seguridad con su tono habitual. Intentos restantes · "+e.attempts :
+            " Intentos de voz agotados.";
+        }
         if (reading?.relink && e.message.includes("Genere otro código")) el("read").hidden=true;
         if (reading?.reading===4) el("restart").hidden=false;
-        if (original && !reading && e.message.includes("agotaron")) {
-          proposal.attempts=0;
-          el("read").hidden=true;
-        }
+        if (original && submitted) void checkApproval();
       }
     } finally {
       pcm?.fill(0);
@@ -499,8 +668,13 @@
   window.addEventListener("pagehide",reset);
   window.ownerMic={
     reset,
-    beginTurn(spoken) {
+    beginTurn(spoken,mode="browser") {
       disarm();
+      manualReason="";
+      if (spoken && !["both","browser"].includes(mode)) {
+        manualReason="Para abrir el micrófono tras la pregunta, seleccione «Voz en navegador» en la próxima prueba.";
+        return;
+      }
       if (spoken && !pending && !enrolling && !document.hidden && enabled() &&
           window.location?.protocol==="https:") {
         if (!el("panel").hidden) reset();
@@ -512,6 +686,9 @@
       if (!active || active!==turn || !id || document.hidden || !enabled()) return;
       Object.assign(turn,{id,ended:Date.now()});
       maybeListen();
+    },
+    interrupted(active) {
+      if (active && active===turn) manualOnly("No pude confirmar el final del audio del navegador.");
     },
     busy:()=>running,
     handleMic(){
@@ -535,9 +712,9 @@
       if (enrolling || (!pending && !el("panel").hidden)) reset();
       pending=true;
       el("panel").hidden=false;
-      el("title").textContent="Autorización pendiente";
-      el("notice").textContent=status.mobile ?
-        (status.mobile_received ? "Solicitud recibida por Android" : "Esperando conexión con la app de Android…") : "";
+      if (!running) el("title").textContent="Autorización pendiente";
+      el("notice").textContent=status.mobile && status.mobile_received ?
+        "Solicitud recibida por Android" : "";
       void inspect();
     }
   };

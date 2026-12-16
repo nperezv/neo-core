@@ -16,6 +16,47 @@
   let proposal = null, reading = null, invitation = null, candidate = null, cancel = null;
   let enrollment = null, recovering = false;
   let generation = 0, currentSession = "", lastStatus = {};
+  const preference = "neo_owner_follow_v1";
+  let turn = null, autoTimer = null, expiryTimer = null, short = false;
+  const enabled = () => {
+    try { return window.localStorage?.getItem(preference)==="on"; }
+    catch { return false; }
+  };
+  function disarm() {
+    clearTimeout(autoTimer);
+    autoTimer=turn=null;
+  }
+  el("follow").onchange=()=>{
+    disarm();
+    try { window.localStorage.setItem(preference,el("follow").checked ? "on" : "off"); }
+    catch {
+      el("follow").checked=false;
+      el("feedback").textContent="No se ha podido guardar la preferencia del navegador.";
+    }
+  };
+  function maybeListen() {
+    if (!turn?.id || !proposal || autoTimer) return;
+    const active=turn;
+    if (proposal.request_id!==active.id || lastStatus.request_id!==active.id ||
+        !short || !proposal.attempts || !pending) { disarm(); return; }
+    autoTimer=setTimeout(async()=>{
+      try {
+        // Android may already have approved while the prompt was playing.
+        if (turn!==active || document.hidden) return;
+        const key=await keyStore();
+        if (turn!==active || !key) return;
+        const fresh=await exchange(key,{action:"inspect"});
+        if (turn===active && fresh.short_reply && fresh.request_id===active.id &&
+            fresh.digest===proposal?.digest && !document.hidden && enabled() &&
+            !running && !listening && Date.now()-active.ended<3000 && short &&
+            !document.getElementById("prompt-input").value.trim()) void read(true);
+      } catch {
+        // Keep manual approval available. Never retry a microphone opening.
+      } finally {
+        if (turn===active) disarm();
+      }
+    },300);
+  }
   const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
     n => n.toString(16).padStart(2,"0")).join("");
 
@@ -93,12 +134,13 @@
     return value;
   }
 
-  async function capture(epoch) {
+  async function capture(epoch,brief) {
     const ctx = new AudioContext();
     let stream, source, node, timeout, url;
     const parts=[];
     try {
       await ctx.resume();
+      if (epoch!==generation || document.hidden) throw new Error("Lectura cancelada.");
       stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true}});
       if (epoch!==generation || document.hidden) throw new Error("Lectura cancelada.");
       const code="class NeoPCM extends AudioWorkletProcessor { process(inputs) { "+
@@ -113,14 +155,21 @@
       const rate=ctx.sampleRate;
       await new Promise((resolve,reject)=>{
         cancel=()=>reject(new Error("Lectura cancelada."));
-        timeout=setTimeout(()=>reject(new Error("No he recibido audio continuo.")),13000);
+        timeout=setTimeout(()=>reject(new Error("No he recibido audio continuo.")),brief?8000:13000);
         node.port.onmessage=({data})=>{
           parts.push(data);
           total+=data.length;
           if (data.some(x=>Math.abs(x)>0.025)) lastSound=total;
-          if (total>=rate*10 || (lastSound>=rate*4 && total-lastSound>rate*1.25)) resolve();
+          if (brief) {
+            if (total>=rate*7.9 || (!lastSound && total>=rate*4))
+              reject(new Error("Se cerró la escucha. La autorización sigue pendiente."));
+            else if (lastSound && total-lastSound>rate*0.9) resolve();
+          } else if (total>=rate*10 || (lastSound>=rate*4 && total-lastSound>rate*1.25)) resolve();
         };
-        el("feedback").textContent="Escuchando… Lea ahora la frase completa.";
+        el("feedback").textContent=brief ? "Escuchando… Puede confirmar o cancelar." :
+          "Escuchando… Lea ahora la frase completa.";
+        el("stop").hidden=!brief;
+        if (brief) document.getElementById("mic-btn").classList?.add("recording");
         source.connect(node);
       });
       const floats=new Float32Array(total);
@@ -139,6 +188,8 @@
       return pcm;
     } finally {
       clearTimeout(timeout);
+      if (epoch===generation) el("stop").hidden=true;
+      if (brief) document.getElementById("mic-btn").classList?.remove("recording");
       cancel=null;
       stream?.getTracks().forEach(t=>t.stop());
       source?.disconnect(); node?.disconnect(); node?.port.close();
@@ -149,6 +200,9 @@
   }
 
   function reset() {
+    disarm();
+    clearTimeout(expiryTimer);
+    short=false;
     generation++;
     cancel?.();
     pending=enrolling=running=inspecting=false;
@@ -156,8 +210,8 @@
     recovering=false;
     el("read").textContent="Leer la frase";
     el("key").value="";
-    for (const id of ["panel","pair","read","restart","close","secure"]) el(id).hidden=true;
-    for (const id of ["start","read","restart"]) el(id).disabled=false;
+    for (const id of ["panel","pair","read","restart","close","secure","settings","strong","stop"]) el(id).hidden=true;
+    for (const id of ["start","read","restart","strong"]) el(id).disabled=false;
     for (const id of ["feedback","phrase","action","notice"]) el(id).textContent="";
   }
 
@@ -178,7 +232,8 @@
     el("read").hidden=false;
     el("restart").hidden=!value.repair;
     el("phrase").textContent=value.phrase;
-    el("title").textContent=value.repair ? "Repetir la muestra "+value.reading :
+    el("title").textContent=value.relink ? "Verificar mi voz en este navegador" :
+      value.repair ? "Repetir la muestra "+value.reading :
       "Registrar mi voz · Lectura "+value.reading+" de 4";
     el("feedback").textContent=value.repair ?
       "La muestra "+value.reading+" difiere de las demás. Conservo las otras dos. Lea la nueva frase y después haremos otra comprobación." :
@@ -188,7 +243,7 @@
   function finishEnrollment() {
     reset();
     el("open").hidden=true;
-    voiceNote("Voz vinculada a este navegador, señor.");
+    voiceNote("NEO reconoce su perfil de voz, señor. Navegador vinculado.");
     void checkApproval();
   }
 
@@ -214,7 +269,7 @@
       if (epoch!==generation) return;
       // The final sample may have committed the profile and consumed the invitation.
       // Only a reply authenticated with this browser's saved key proves that outcome.
-      if (e.status===403 && reading?.reading===4) {
+      if (e.status===403 && (reading?.reading===4 || reading?.relink)) {
         try {
           const proof=await exchange(candidate,{action:"inspect"});
           if (epoch!==generation) return;
@@ -253,7 +308,7 @@
       el("feedback").textContent="Si el navegador no reconoce el certificado, compruebe su huella en la consola del servidor antes de continuar.";
       return;
     }
-    if (lastStatus.audio_registered) {
+    if (lastStatus.audio_registered && lastStatus.hud_linked!==false) {
       const epoch=generation;
       el("title").textContent="Identidad de voz";
       if (!usable()) { el("feedback").textContent=secureHint; return; }
@@ -262,15 +317,23 @@
         if (epoch!==generation) return;
         if (!key) throw new Error("Vínculo ausente");
         await exchange(key,{action:"inspect"});
-        if (epoch===generation) el("feedback").textContent="Vínculo comprobado. El micrófono está cerrado. Cuando NEO pida autorización, púlselo para leer la frase.";
+        if (epoch===generation) {
+          el("feedback").textContent="Vínculo comprobado. NEO conserva su perfil de voz cifrado en el servidor. El micrófono está cerrado.";
+          el("follow").checked=enabled();
+          el("settings").hidden=window.location?.protocol!=="https:";
+          el("close").textContent="Cerrar";
+        }
       } catch {
         if (epoch===generation) el("feedback").textContent="No se ha podido validar el vínculo de este navegador. Compruebe la conexión y use la misma dirección y perfil con los que registró su voz.";
       }
       return;
     }
     enrolling=true;
-    el("title").textContent="Vincular la voz de este navegador";
-    el("notice").textContent="NEO formará un perfil con tres muestras de su voz y lo comprobará con una cuarta frase. El audio viaja cifrado al servidor. Solo se guardan las muestras numéricas.";
+    el("close").textContent="Cancelar";
+    el("title").textContent=lastStatus.audio_registered ? "Vincular este navegador" : "Registrar mi voz en NEO";
+    el("notice").textContent=lastStatus.audio_registered ?
+      "NEO conserva su perfil. Una lectura de seguridad permitirá vincular este navegador." :
+      "NEO formará un perfil con tres muestras de su voz y lo comprobará con una cuarta frase. El audio viaja cifrado al servidor. Solo se guardan las muestras numéricas.";
     el("feedback").textContent="Introduzca aquí el código de diez minutos que muestra la consola del servidor. Mantenga esta pestaña abierta.";
     if (!usable()) { el("feedback").textContent=secureHint; return; }
     el("pair").hidden=false;
@@ -323,25 +386,44 @@
     }
   };
 
+  function displayPrompt(brief) {
+    clearTimeout(expiryTimer);
+    short=brief;
+    if (short && proposal.reply_seconds) {
+      expiryTimer=setTimeout(()=>{
+        if (!running && proposal && short) displayPrompt(false);
+      },proposal.reply_seconds*1000);
+    }
+    el("strong").hidden=!short;
+    el("read").textContent=short ? "Responder con voz" : "Leer la frase";
+    el("phrase").textContent=short ? "Sí, adelante, puede continuar con la operación." :
+      (proposal.attempts ? proposal.phrase : "");
+    el("feedback").textContent=!proposal.attempts ? "Intentos de voz agotados. Sigue disponible la huella." :
+      short ? "Puede responder con una frase como esta. Espere a ver «Escuchando» o pulse el micrófono." :
+      "Revise la operación. Pulse el micrófono y lea la frase.";
+    el("read").hidden=!proposal.attempts;
+  }
+  el("strong").onclick=()=>{ if (!running && proposal) { disarm(); displayPrompt(false); } };
+  el("stop").onclick=()=>cancel?.();
+
   async function inspect() {
     if (inspecting || running || !pending || proposal) return;
     const epoch=generation;
     inspecting=true;
     try {
       if (secureLink()) throw new Error("Complete esta solicitud en Android. Para la próxima petición por voz, abra primero el HUD seguro.");
-      if (!lastStatus.audio_ready || !lastStatus.audio_registered)
+      if (!lastStatus.audio_ready || !lastStatus.audio_registered || lastStatus.hud_linked===false)
         throw new Error("Este panel aún no verifica la voz. La autorización sigue pendiente en su dispositivo vinculado.");
       if (!usable()) throw new Error(secureHint);
       const key=await keyStore();
       if (!key) throw new Error("Este navegador no tiene la clave del perfil de voz.");
       const p=await exchange(key,{action:"inspect"});
       if (epoch!==generation || !p.pending) return;
+      if (p.request_id && p.request_id!==lastStatus.request_id) return;
       proposal=p;
       el("action").textContent=p.label;
-      el("phrase").textContent=p.attempts ? p.phrase : "";
-      el("feedback").textContent=p.attempts ? "Revise la operación. Pulse el micrófono y lea la frase." :
-        "Intentos de voz agotados. Sigue disponible la huella.";
-      el("read").hidden=!p.attempts;
+      displayPrompt(Boolean(p.attempts && p.short_reply));
+      maybeListen();
     } catch (e) {
       if (epoch===generation) el("feedback").textContent=e.message;
     } finally {
@@ -349,22 +431,24 @@
     }
   }
 
-  async function read() {
+  async function read(automatic=false) {
     if (running || listening || document.getElementById("send-btn").disabled) return;
+    disarm();
     if (!recovering && !reading && !proposal?.attempts) { await inspect(); return; }
     const epoch=generation;
     const original=proposal;
-    running=el("read").disabled=el("restart").disabled=true;
+    const brief=short;
+    running=el("read").disabled=el("restart").disabled=el("strong").disabled=true;
     let pcm;
     try {
       if (recovering) { await recoverEnrollment(epoch); return; }
       resetAudioQueue();
       el("feedback").textContent="Preparando el micrófono…";
-      pcm=await capture(epoch);
+      pcm=await capture(epoch,brief);
       if (epoch!==generation || document.hidden) return;
       el("feedback").textContent="Comprobando frase e identidad en NEO…";
       if (reading) {
-        if (reading.reading===4) await keyStore(candidate);
+        if (reading.reading===4 || reading.relink) await keyStore(candidate);
         if (epoch!==generation) return;
         const value=await exchange(invitation,{action:"sample",code:reading.code,pcm:b64(pcm)},true);
         if (epoch!==generation) return;
@@ -373,7 +457,11 @@
       } else {
         const key=await keyStore();
         if (epoch!==generation || original!==proposal) return;
-        await exchange(key,{action:"verify",digest:original.digest,pcm:b64(pcm)});
+        const speak=brief && automatic===true && enabled();
+        const play=speak ? window.receiptPlayer?.() : null;
+        const result=await exchange(key,{action:brief?"reply":"verify",digest:original.digest,
+          pcm:b64(pcm),speak});
+        if (result.audio_url && !document.hidden) play?.(result.audio_url);
         if (epoch===generation) {
           el("feedback").textContent="Comprobando el resultado de la operación…";
           void checkApproval();
@@ -385,7 +473,11 @@
           await recoverEnrollment(epoch);
           return;
         }
+        if (brief && original===proposal) displayPrompt(false);
         el("feedback").textContent=e.name==="NotAllowedError" ? "Permita el micrófono en este navegador." : e.message;
+        if (brief && !(e instanceof ConnectionError))
+          el("feedback").textContent+=" Puede usar la frase de seguridad o la huella.";
+        if (reading?.relink && e.message.includes("Genere otro código")) el("read").hidden=true;
         if (reading?.reading===4) el("restart").hidden=false;
         if (original && !reading && e.message.includes("agotaron")) {
           proposal.attempts=0;
@@ -394,18 +486,33 @@
       }
     } finally {
       pcm?.fill(0);
-      if (epoch===generation) running=el("read").disabled=el("restart").disabled=false;
+      if (epoch===generation) running=el("read").disabled=el("restart").disabled=el("strong").disabled=false;
     }
   }
 
   el("read").onclick=read;
   document.addEventListener("visibilitychange",()=>{
+    if (document.hidden) disarm();
     if (document.hidden && running) reset();
     if (!document.hidden) void checkApproval();
   });
   window.addEventListener("pagehide",reset);
   window.ownerMic={
     reset,
+    beginTurn(spoken) {
+      disarm();
+      if (spoken && !pending && !enrolling && !document.hidden && enabled() &&
+          window.location?.protocol==="https:") {
+        if (!el("panel").hidden) reset();
+        turn={};
+        return turn;
+      }
+    },
+    followup(id,active) {
+      if (!active || active!==turn || !id || document.hidden || !enabled()) return;
+      Object.assign(turn,{id,ended:Date.now()});
+      maybeListen();
+    },
     busy:()=>running,
     handleMic(){
       if (!pending && !enrolling) return false;
@@ -419,7 +526,8 @@
       lastStatus=status;
       el("open").hidden=!status.audio_ready || status.waiting;
       el("open").textContent=status.secure_hud ? "Voz · Abrir HTTPS" :
-        (status.audio_registered ? "Mi voz" : "Vincular mi voz");
+        (status.hud_linked===false && status.audio_registered ? "Vincular navegador" :
+          status.audio_registered ? "Mi voz" : "Vincular mi voz");
       if (!status.challenge_required) {
         if (pending) reset();
         return;

@@ -360,6 +360,45 @@ def test_assist_pre_stt_adapter_cannot_approve_pc(browser):
     browser.client.portal.call(run)
 
 
+def test_assist_with_detached_hud_and_stale_or_foreign_session(browser):
+    browser.enroll()
+    gate = browser.gate
+    key = gate.audio.invite(assist=True)
+    gate.audio.revoke_hud()
+    assert gate.audio.identity and not gate.audio.hud_linked
+    browser.send("inspect", fail=True)
+    opened = []
+
+    async def stream():
+        opened.append(True)
+        yield PCM
+
+    async def run():
+        transport = httpx.ASGITransport(app=browser.client.app)
+        spec = dict(rate=16000, width=2, channels=1)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+
+            def bridge(user):
+                return AssistAudioBridge(client, gate.cfg.assist_api_token, key, user)
+
+            salon = bridge("salon")
+            origin = Origin("ha_assist", "ha_assist:salon", "assist")
+            await gate.propose(origin, [SIMPLE])
+            row = await salon.inspect()
+            assert row["pending"] and not row["short_reply"]
+            with pytest.raises(ValueError):
+                await bridge("cocina").verify(row, stream(), **spec)
+            assert not opened
+            assert (await salon.verify(row, stream(), **spec))["settled"]
+            with pytest.raises(ValueError):
+                await salon.verify(row, stream(), **spec)
+            assert len(opened) == 1
+            gate.tools.execute.assert_awaited_once()
+            assert gate.status(origin)["method"] == "Assist · voz"
+
+    browser.client.portal.call(run)
+
+
 def test_check_words_and_vector_reject_bad_evidence():
     text = phrase("0123")
     result = {
@@ -420,3 +459,237 @@ def test_a_strong_center_cannot_mask_inconsistent_individual_support():
     assert not matches_centroid(VOICE, [VOICE, VOICE])
     with pytest.raises(Retry):
         matches_centroid(VOICE, [VOICE, VOICE, [float("nan")] * 256])
+
+
+SIMPLE = ToolCall("calc", "sandbox_run", {"command": 'python -c "print(275 * 48)"'})
+
+
+def simple(browser):
+    gate = browser.gate
+    ask = browser.client.portal.call(gate.propose, browser.origin, [SIMPLE])
+    row = browser.send("inspect")
+    assert row["request_id"] == ask.followup_id and row["short_reply"]
+    assert "275 por 48" in ask.message
+    return row
+
+
+def test_separate_legacy_browser_without_losing_assist_or_reenrolling(browser):
+    browser.enroll()
+    gate = browser.gate
+    audio = gate.audio
+    key = audio.invite(assist=True)
+    original = audio._profile()
+    assert "key" not in original
+    # Reconstruct the existing hud-owner format, including its original key.
+    legacy = {**original, "key": encode(browser.secret)}
+    audio.store._file("hud-device").unlink()
+    audio.store._file("hud-owner").write_bytes(
+        Fernet(audio._read("hud-wrap")).encrypt(json.dumps(legacy).encode())
+    )
+    assert audio.hud_linked and not browser.send("inspect")["pending"]
+    audio.profile.separate()
+    profile = audio._read("hud-owner")
+    audio.profile.separate()
+    assert audio._profile() == original and profile == audio._read("hud-owner")
+    assert not browser.send("inspect")["pending"]
+    browser.propose()
+    audio.revoke_hud()
+    assert audio.identity and not audio.hud_linked
+    status = gate.status(browser.origin)
+    assert status["audio_registered"] and not status["hud_linked"] and not status["waiting"]
+    browser.send("inspect", fail=True)
+    replacement = Browser(browser.client, gate)
+    step = replacement.send("start", True, transport=encode(replacement.secret))
+    assert step["relink"]
+    bad = replacement.send("sample", True, code=step["code"], pcm=encode(b"x" * len(PCM)))
+    assert "retry" in bad and not audio.hud_linked
+    replacement.send("start", True, True, transport=encode(replacement.secret))
+    valid = Browser(browser.client, gate)
+    step = valid.send("start", True, transport=encode(valid.secret))
+    assert valid.send("sample", True, code=step["code"], pcm=encode(PCM))["paired"]
+    assert audio._read("hud-owner") == profile
+    assert audio._read("assist-audio") == base64.urlsafe_b64decode(key)
+    assert not valid.send("inspect")["pending"]
+    browser.send("inspect", fail=True)
+    gate.tools.execute.assert_not_called()
+
+
+def test_brief_reply_requires_real_pcm_bound_to_one_exact_operation(browser):
+    browser.enroll()
+    gate = browser.gate
+    gate.audio.verifier.reply = lambda pcm: VOICE if pcm == PCM else OTHER
+    row = simple(browser)
+    for msg in ("sí adelante", "sí, adelante con la prueba", "sí adelante neo"):
+        browser.client.portal.call(gate.reply, browser.origin, msg)
+        gate.tools.execute.assert_not_called()
+    browser.send("reply", fail=True, digest="another", pcm=encode(PCM))
+    assert browser.send("reply", digest=row["digest"], pcm=encode(PCM))["settled"]
+    assert gate.status(browser.origin)["method"] == "Panel PC · voz breve"
+    gate.tools.execute.assert_awaited_once()
+    assert gate.tools.execute.await_args.args[1]["command"] == "python3 -I -S -c 'print(275 * 48)'"
+    packet = browser.packet
+    again = simple(browser)
+    assert row["digest"] != again["digest"]
+    assert browser.client.post(URL, content=packet, headers=HEADER).status_code == 403
+    assert "retry" in browser.send("reply", digest=again["digest"], pcm=encode(PCM))
+    gate.tools.execute.assert_awaited_once()
+
+
+def test_spoken_feedback_only_announces_a_number_and_cannot_repeat_execution(browser):
+    browser.enroll()
+    gate = browser.gate
+    gate.audio.verifier.reply = lambda pcm: VOICE
+    broadcaster = browser.client.app.state.container.broadcaster
+    render = broadcaster.render_clip_url = AsyncMock(return_value="/v1/voice/clips/test.mp3")
+    for i, stdout in enumerate(["13200", "private arbitrary text", "4"]):
+        if i == 2:
+            render.side_effect = RuntimeError("no audio")
+        gate.tools.execute.return_value = (json.dumps({"stdout": stdout, "exit_code": 0}), False)
+        p = simple(browser)
+        response = browser.send(
+            "reply", digest=p["digest"], pcm=encode(bytes([i]) * len(PCM)), speak=True
+        )
+        assert response["settled"]
+        if i == 2:
+            assert response["audio_url"] is None
+            assert "4" in gate.status(browser.origin)["message"]
+        else:
+            assert response["audio_url"] == "/v1/voice/clips/test.mp3"
+        assert gate.tools.execute.await_count == i + 1
+    assert [c.args[0] for c in render.await_args_list] == [
+        "El resultado es 13200, señor.",
+        "Prueba completada, señor.",
+        "El resultado es 4, señor.",
+    ]
+
+
+def test_wrong_speaker_cannot_retry_brief_or_lose_strong_voice(browser):
+    browser.enroll()
+    gate = browser.gate
+    row = simple(browser)
+    gate.audio.verifier.reply = lambda pcm: OTHER
+    assert "retry" in browser.send("reply", digest=row["digest"], pcm=encode(PCM))
+    gate.audio.verifier.reply = lambda pcm: VOICE
+    assert "retry" in browser.send("reply", digest=row["digest"], pcm=encode(PCM))
+    gate.tools.execute.assert_not_called()
+    assert not browser.send("inspect")["short_reply"]
+    assert browser.send("verify", digest=row["digest"], pcm=encode(PCM))["settled"]
+    gate.tools.execute.assert_awaited_once()
+
+
+def test_brief_never_accepted_for_general_code_batch_or_local_fallback(browser):
+    browser.enroll()
+    gate = browser.gate
+    gate.audio.verifier.reply = lambda pcm: pytest.fail("Short reply reached recognizer")
+    for calls in ([CALL], [SIMPLE, SIMPLE], [SIMPLE]):
+        gate.cfg.sandbox_allow_local_fallback = calls == [SIMPLE]
+        answer = browser.client.portal.call(gate.propose, browser.origin, calls)
+        assert not answer.followup_id
+        row = browser.send("inspect")
+        assert not row["short_reply"]
+        assert "retry" in browser.send("reply", digest=row["digest"], pcm=encode(PCM))
+        browser.client.portal.call(gate.reply, browser.origin, "cancelar")
+    gate.tools.execute.assert_not_called()
+
+
+def test_short_expiry_and_cancel(browser):
+    browser.enroll()
+    gate = browser.gate
+    gate.clock = lambda: 10
+    row = simple(browser)
+    gate.clock = lambda: 46
+    assert not browser.send("inspect")["short_reply"]
+    assert "retry" in browser.send("reply", digest=row["digest"], pcm=encode(PCM))
+    browser.client.portal.call(gate.reply, browser.origin, "cancelar")
+    row = simple(browser)
+    gate.audio.verifier.reply = lambda pcm: None
+    assert browser.send("reply", digest=row["digest"], pcm=encode(PCM))["settled"]
+    assert not gate.status(browser.origin)["waiting"]
+    gate.tools.execute.assert_not_called()
+
+
+def test_android_settles_before_voice_and_voice_before_android(browser):
+    from test_mobile import Phone
+
+    browser.enroll()
+    gate = browser.gate
+    phone = Phone(browser.client, gate)
+    phone.pair()
+    gate.audio.verifier.reply = lambda pcm: VOICE
+    row = simple(browser)
+    (p,) = phone.send(phone.packet("poll"))["pending"]
+    phone.send(phone.approve(p))
+    browser.send("reply", fail=True, digest=row["digest"], pcm=encode(PCM))
+    gate.tools.execute.assert_awaited_once()
+    row = simple(browser)
+    (p,) = phone.send(phone.packet("poll"))["pending"]
+    assert browser.send("reply", digest=row["digest"], pcm=encode(PCM))["settled"]
+    phone.send(phone.approve(p), fail=True)
+    assert gate.tools.execute.await_count == 2
+
+
+def test_response_has_turn_id_only_on_first_proposal(browser):
+    from neo_core.llm.router import LLMResponse, TokenUsage
+
+    browser.enroll()
+    router = browser.client.app.state.container.router
+    router.complete_stream = AsyncMock(
+        return_value=LLMResponse(
+            text="", tool_calls=[SIMPLE], model="mock", provider="mock", usage=TokenUsage()
+        )
+    )
+
+    def request():
+        r = browser.client.post(
+            "/v1/chat/stream",
+            json={
+                "session_id": "hud_main",
+                "message": "Ejecuta la prueba en Python",
+                "speak_mode": "none",
+            },
+        )
+        return [json.loads(s[6:]) for s in r.text.splitlines() if s.startswith("data: ")][-1]
+
+    result = request()
+    assert result["type"] == "done"
+    assert result["followup_id"] == browser.send("inspect")["request_id"]
+    assert not request()["followup_id"]
+
+
+def test_strict_python_subset_and_free_transcript_veto():
+    from neo_core.core.voice_policy import simple_python
+    from neo_core.voice.verifier import check_reply
+
+    for command in [
+        'python -c "print(1+2)" && echo more',
+        'python -c "print(1+2)"\n',
+        'python -c "print(2**9)"',
+        'python -c "print(1+2); print(3)"',
+        'python -c "print(my_variable)"',
+        "python -c \"print('$HOME')\"",
+        'python -c "print(42)"',
+        "echo 4",
+        None,
+    ]:
+        assert simple_python({"command": command}) is None
+    assert simple_python({"command": "python3 -c \"print('Hola señor Pérez')\""})
+    assert not simple_python({**SIMPLE.arguments, "cwd": "test"})
+    assert not simple_python({**SIMPLE.arguments, "more": True})
+    text = "sí adelante neo"
+    result = {
+        "text": text,
+        "result": [
+            dict(word=w, conf=0.98, start=i * 0.4, end=i * 0.4 + 0.33)
+            for i, w in enumerate(text.split())
+        ],
+    }
+    assert check_reply(result, {"text": text})
+    assert not check_reply({"text": "no"}, {"text": "no"})
+    for bad in ["sí", "no adelante", "sí adelante neo pero no", text + " mañana", ""]:
+        with pytest.raises(Retry):
+            check_reply(result, {"text": bad})
+        with pytest.raises(Retry):
+            check_reply({**result, "text": bad}, {"text": text})
+    result["result"][0]["conf"] = 0.3
+    with pytest.raises(Retry):
+        check_reply(result, {"text": text})

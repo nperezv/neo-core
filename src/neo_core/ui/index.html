@@ -226,6 +226,10 @@
     #owner-action { white-space: pre-wrap; overflow-wrap: anywhere; }
     #owner-feedback { color: #b6eeda; }
     #owner-notice { color: var(--muted); font-size: .81rem; }
+    #owner-settings { margin: 10px 0; font-size: .87rem; }
+    #owner-settings label { cursor: pointer; }
+    #owner-follow { accent-color: var(--accent); vertical-align: middle; }
+    #owner-settings small { display:block; margin:4px 0 0 22px; color:var(--muted); }
     #owner-panel button, #owner-open, #owner-key { background: #102537; color: var(--text);
       border: 1px solid var(--border); border-radius: 7px; padding: 7px 10px; cursor: pointer; }
     #owner-panel button:disabled { opacity: .5; }
@@ -305,6 +309,10 @@
       <div id="owner-action" dir="auto"></div>
       <div id="owner-phrase"></div>
       <div id="owner-feedback" role="status"></div>
+      <div id="owner-settings" hidden>
+        <label><input id="owner-follow" type="checkbox"> Escuchar mi respuesta tras una orden por voz</label>
+        <small>Solo en pruebas simples de Python. Al terminar la pregunta, el micrófono se abrirá una vez durante un máximo de 8 segundos. NEO podrá leer el resultado numérico en el navegador. Una grabación podría imitar su voz.</small>
+      </div>
       <a id="owner-secure" hidden style="color:var(--accent); margin-right:12px">Abrir el HUD seguro</a>
       <div id="owner-pair" hidden>
         <input type="password" id="owner-key" maxlength="44" placeholder="Código privado de la consola de NEO"
@@ -312,6 +320,8 @@
         <button type="button" id="owner-start">Iniciar registro</button>
       </div>
       <button type="button" id="owner-read" hidden>Leer la frase</button>
+      <button type="button" id="owner-strong" hidden>Usar la frase de seguridad</button>
+      <button type="button" id="owner-stop" hidden>Detener escucha</button>
       <button type="button" id="owner-restart" hidden>Reiniciar las cuatro lecturas</button>
       <button type="button" id="owner-close" hidden>Cancelar</button>
     </section>
@@ -489,9 +499,20 @@
     };
 
     audioEl.onended = () => {
+      if (currentAudio?.timing && audioPlaying && audioQueue.length===0) {
+        currentAudio.timing.ended = true;
+        tryFollowup(currentAudio.timing);
+      }
       audioPlaying = false;
       playNextQueuedAudio();
     };
+
+    function tryFollowup(timing) {
+      if (!timing?.followup || !timing.ended || timing.firstAudio == null || !timing.complete ||
+          timing.generation !== audioGeneration || document.hidden) return;
+      window.ownerMic?.followup(timing.followup, timing.turn);
+      timing.followup = "";
+    }
     audioEl.onerror = () => {
       audioPlaying = false;
       playNextQueuedAudio();
@@ -571,6 +592,15 @@
     function playStreamUrl(url, timing) {
       audioQueue.push({url, timing});
       playNextQueuedAudio();
+    }
+
+    function receiptPlayer() {
+      const active=audioGeneration;
+      return url=>{
+        if (active===audioGeneration && !listening &&
+            ["browser","both"].includes(document.getElementById("speak-select").value) &&
+            url.startsWith("/v1/voice/clips/")) playStreamUrl(url,null);
+      };
     }
 
     function toggleMic() {
@@ -891,7 +921,8 @@
       const generation = audioGeneration;
       const timing = speechTiming;
       speechTiming = null;
-      if (timing) timing.generation = generation;
+      const turn = window.ownerMic?.beginTurn(Boolean(timing));
+      if (timing) Object.assign(timing, {generation, turn});
       else voiceNote("");
       const bubble = createLiveBubble("neo", "▌");
       let bufferedText = "";
@@ -935,6 +966,7 @@
               } else if (ev.type === "audio" && ev.url) {
                 if (generation === audioGeneration) playStreamUrl(ev.url, timing);
               } else if (ev.type === "done") {
+                if (timing && ev.followup_id) timing.followup = ev.followup_id;
                 bubble.setText(ev.reply || bufferedText);
                 const toolsMeta = ev.tools_used?.length
                   ? ` · tools: ${ev.tools_used.join(", ")}` : "";
@@ -949,10 +981,13 @@
           }
         }
       } catch (err) {
+        if (timing) timing.followup = "";
         bubble.setText(`Señor, hubo un fallo: ${err.message}`);
       } finally {
         btn.disabled = false;
         document.getElementById("new-session-btn").disabled = false;
+        if (timing) timing.complete = true;
+        tryFollowup(timing);
         await refreshAll();
       }
     });

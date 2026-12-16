@@ -1,5 +1,6 @@
 """Client for a trusted, opt-in Assist audio component, before STT. No ambient capture."""
 
+import asyncio
 import base64
 import json
 import secrets
@@ -8,7 +9,8 @@ from collections.abc import AsyncIterable
 import httpx
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from neo_core.voice.owner_audio import REQUEST, RESPONSE, secret
+from neo_core.voice.owner_audio import REQUEST, RESPONSE
+from neo_core.voice.profile import secret
 from neo_core.voice.verifier import MAX_BYTES, RATE
 
 
@@ -65,14 +67,25 @@ class AssistAudioBridge:
             or not proposal.get("attempts")
         ):
             raise ValueError("Need pending challenge and mono PCM16LE at 16 kHz")
+        # A phone may have resolved the request while the satellite read the prompt.
+        # Do not consume any microphone frames for a stale or unrelated request.
+        live = await self.inspect()
+        if (
+            not live.get("pending")
+            or not live.get("attempts")
+            or live.get("digest") != proposal.get("digest")
+            or not live.get("seconds")
+        ):
+            raise ValueError("This voice request is no longer available")
         audio = bytearray()
         try:
-            async for chunk in chunks:
-                if len(audio) + len(chunk) > MAX_BYTES:
-                    raise ValueError("Audio too long")
-                audio.extend(chunk)
+            async with asyncio.timeout(min(live["seconds"], 13)):
+                async for chunk in chunks:
+                    if len(audio) + len(chunk) > MAX_BYTES:
+                        raise ValueError("Audio too long")
+                    audio.extend(chunk)
             return await self._post(
-                "verify", digest=proposal["digest"], pcm=base64.b64encode(audio).decode()
+                "verify", digest=live["digest"], pcm=base64.b64encode(audio).decode()
             )
         finally:
             audio.clear()

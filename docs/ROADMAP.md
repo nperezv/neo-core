@@ -55,6 +55,9 @@
 - [x] Mostrar dictado parcial, permitir interrumpir el audio del navegador y medir su inicio.
 - [x] Ofrecer Azure Speech opcional y un [canal familiar experimental](VOZ_FAMILIAR.md) aislado.
 - [x] Vincular un [PC de autorización por voz](VOZ_PERSONAL.md) y devolver el resultado al panel de origen.
+- [x] Separar el [perfil central de voz](VOZ_PANEL.md) del navegador y verificar en local la continuidad de Assist al cambiar el HUD.
+- [x] Permitir una respuesta de voz tras una prueba simple de Python y mantener activa la vía de Android.
+- [ ] Validar en casa la respuesta conversacional, el eco de Cast y la cancelación durante una pregunta.
 - [ ] Validar el alta con la voz del propietario, falsos rechazos y otras voces con dispositivos simulados.
 - [ ] Validar el botón del propietario en Telegram y la continuidad de las sesiones de Assist en casa.
 - [ ] Calibrar el satélite con adultos voluntarios, medir errores y probar televisión, eco e interrupciones.

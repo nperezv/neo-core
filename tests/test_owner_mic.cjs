@@ -7,7 +7,7 @@ const test = require("node:test");
 const { webcrypto, randomBytes } = require("node:crypto");
 const source = readFileSync(path.join(__dirname, "../src/neo_core/ui/owner-mic.js"),"utf8");
 
-function harness(fourthReplies=[]) {
+function harness(fourthReplies=[], options={}) {
   const nodes = {}, calls = [];
   const node = id => nodes[id] ??= {hidden:false, value:"", textContent:"", focus(){}};
   const metrics={opened:0, closed:0, stored:null, details:0, checked:0,actions:[]};
@@ -60,8 +60,17 @@ function harness(fourthReplies=[]) {
       Object.assign(result,progress,{nonce:data.nonce});
     } else if (data.action==="inspect") {
       if (!paired) return {ok:false,status:403};
-      Object.assign(result,{pending:true,digest:"demo",attempts:3,label:"echo 4",phrase:"FRASE"});
+      Object.assign(result,{pending:true,digest:"demo",attempts:3,label:"echo 4",phrase:"FRASE"},
+        options.proposal);
       metrics.details++;
+    } else if (data.action==="reply") {
+      assert.equal(data.digest,"demo");
+      assert.ok(Buffer.from(data.pcm,"base64").length < 8*32000);
+      if (options.retry) result.retry="No pude verificar la voz.";
+      else {
+        result.settled=true;
+        if (data.speak) result.audio_url="/v1/voice/clips/number.mp3";
+      }
     } else {
       assert.equal(data.action,"verify");
       assert.equal(data.digest,"demo");
@@ -76,23 +85,94 @@ function harness(fourthReplies=[]) {
   const env = vm.createContext({
     crypto:webcrypto,TextEncoder,TextDecoder,URL,Blob,btoa,atob,fetch:exchange,AbortController,
     resetAudioQueue(){},voiceNote(){},checkApproval(){metrics.checked++;}, listening:false,
+    receiptPlayer(){return url=>{metrics.clip=url;};},
+    localStorage:{getItem(){return options.follow?"on":null;},setItem(k,v){options.follow=v==="on";}},
+    location:{protocol:"https:"},
     indexedDB:{open(){const req={result:database()};queueMicrotask(()=>req.onsuccess());return req;}},
     navigator:{mediaDevices:{async getUserMedia(){metrics.opened++;return {
       getTracks:()=>[{stop(){metrics.closed++;}}]};}}},
     AudioContext:class {
       constructor(){this.sampleRate=48000;this.audioWorklet={async addModule(){}};}
       async resume(){} async close(){}
-      createMediaStreamSource(){return {connect(n){for(let i=0;i<100;i++)
-        n.port.onmessage({data:new Float32Array(4800).fill(.25)});},disconnect(){}};}
+      createMediaStreamSource(){return {connect(n){
+        const reply=metrics.opened===5 && options.proposal?.short_reply;
+        for(let i=0;i<(reply?44:100);i++)
+          n.port.onmessage({data:new Float32Array(4800).fill(reply && i>=34?0:.25)});
+      },disconnect(){}};}
     },
     AudioWorkletNode:class {constructor(){this.port={close(){}};}disconnect(){}},
-    setTimeout,clearTimeout,document:{getElementById:node,addEventListener(){}},
+    setTimeout,clearTimeout,document:{getElementById:node,addEventListener(k,f){this[k]=f;}},
     addEventListener(){},isSecureContext:true
   });
   env.window=env;
   vm.runInContext(source,env);
   return {env,node,calls,metrics,code};
 }
+
+const delay = ms => new Promise(r=>setTimeout(r,ms));
+async function followHarness({spoken=true, follow=true, allowed=true, retry=false}={}) {
+  const options={follow,proposal:{request_id:"abc",short_reply:allowed},retry};
+  const h=harness([],options);
+  const {env,node,metrics,code}=h;
+  const hud=env.ownerMic;
+  hud.update({audio_ready:true},"hud_main");
+  await node("owner-open").onclick();
+  node("owner-key").value=code.toString("base64url");
+  await node("owner-start").onclick();
+  for(let i=1;i<=4;i++) await node("owner-read").onclick();
+  hud.update({audio_registered:true,audio_ready:true},"hud_main");
+  const turn=hud.beginTurn(spoken);
+  const state={challenge_required:true,audio_ready:true,audio_registered:true,request_id:"abc"};
+  hud.update(state,"hud_main");
+  for(let i=0;i<100 && !node("owner-phrase").textContent;i++) await delay(5);
+  assert.equal(metrics.opened,4);
+  return {...h,options,turn,hud,state};
+}
+
+test("una sola respuesta tras la reproducción, incluso con sondeo concurrente",async()=>{
+  const {hud,turn,metrics,state,node}=await followHarness();
+  assert.match(node("owner-phrase").textContent,/adelante/);
+  hud.followup("abc",turn);
+  hud.update(state,"hud_main");
+  for(let i=0;i<150 && metrics.checked<2;i++) await delay(6);
+  assert.equal(metrics.actions.at(-1),"reply");
+  assert.equal(metrics.clip,"/v1/voice/clips/number.mp3");
+  assert.equal(metrics.opened,5);
+  assert.equal(metrics.closed,5);
+  hud.followup("abc",turn);
+  await delay(350);
+  assert.equal(metrics.opened,5);
+});
+
+test("el rechazo de voz breve ofrece la frase completa sin volver a escuchar",async()=>{
+  const {hud,turn,metrics,node}=await followHarness({retry:true});
+  hud.followup("abc",turn);
+  for(let i=0;i<150 && node("owner-phrase").textContent!=="FRASE";i++) await delay(6);
+  assert.equal(node("owner-phrase").textContent,"FRASE");
+  assert.equal(metrics.opened,5);
+  await node("owner-read").onclick();
+  assert.equal(metrics.actions.at(-1),"verify");
+});
+
+test("sin permiso, petición nueva y visible y comprobación actualizada no hay escucha",async()=>{
+  const cases=await Promise.all([
+    followHarness({spoken:false}), followHarness({follow:false}), followHarness({allowed:false}),
+    followHarness(),followHarness(),followHarness(),followHarness(),followHarness(),
+  ]);
+  cases.forEach((h,i)=>{
+    h.hud.followup(i===3?"other":"abc",h.turn);
+    if(i===4) h.hud.reset();
+    if(i===5) h.options.proposal={pending:false}; // approved on Android
+    if(i===6) {
+      h.env.document.hidden=true;
+      h.env.document.visibilitychange();
+      h.env.document.hidden=false;
+    }
+    if(i===7) h.node("owner-strong").onclick();
+  });
+  await delay(500);
+  for (const h of cases) assert.equal(h.metrics.opened,4);
+});
 
 test("el registro cifra cuatro lecturas, la quinta usa el micrófono del panel sin dictado",async()=>{
   const {env,node,calls,metrics,code}=harness();

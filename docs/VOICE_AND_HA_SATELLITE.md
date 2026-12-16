@@ -47,4 +47,4 @@ Cuando conectes el **Voice Preview Edition** a Home Assistant:
 1. Instala/añade en Home Assistant una integración de **Conversation Agent OpenAI-compatible** (por ejemplo *Extended OpenAI Conversation* o integración OpenAI personalizada apuntando a Base URL `http://10.100.30.106:8080/v1`).
 2. Opcionalmente fija `NEO_ASSIST_API_TOKEN` en `.env` para requerir Bearer Auth desde HA.
 3. En **Ajustes → Asistentes de voz → Assist**, selecciona ese agente y el pipeline de STT (`Whisper` / `Home Assistant Cloud` / `Wyoming`) + TTS (`Piper` o el endpoint `/v1/audio/speech`).
-4. Asigna ese pipeline al **Home Assistant Voice Preview Edition** y tendrás a Neo completo por voz manos libres en casa.
+4. Asigna ese pipeline al **Home Assistant Voice Preview Edition** para conversar. El texto transcrito no acredita la identidad de quien habla. Para verificar autorizaciones por voz hace falta integrar el [adaptador de audio de NEO](VOZ_PANEL.md#preparación-de-home-assistant-voice-preview-edition) antes de la transcripción. La validación con el dispositivo físico sigue pendiente.

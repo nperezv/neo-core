@@ -678,6 +678,13 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    async def _sandbox_feedback(speech: str) -> str | None:
+        try:
+            return await container.broadcaster.render_clip_url(speech, wait=False)
+        except Exception:
+            logger.warning("Voice receipt unavailable. The written receipt remains available.")
+            return None
+
     async def _voice_exchange(request: Request, origin: Origin, pairing: bool = False) -> Response:
         if request.headers.get("content-type") != "application/octet-stream":
             raise HTTPException(415, "Se necesita audio cifrado.")
@@ -688,7 +695,9 @@ def create_app(
             data.extend(part)
         gate = container.agent.approvals
         try:
-            packet = await gate.audio.exchange(bytes(data), gate, origin, pairing=pairing)
+            packet = await gate.audio.exchange(
+                bytes(data), gate, origin, pairing=pairing, feedback=_sandbox_feedback
+            )
         except (ValueError, TypeError, KeyError, OSError, InvalidTag, InvalidToken):
             raise HTTPException(403, "Vínculo o lectura no válidos.") from None
         return Response(
@@ -776,6 +785,8 @@ def create_app(
                 "telegram_configured": cfg.telegram_configured,
                 "owner_voice_paired": bool(container.agent.approvals.device.identity),
                 "owner_mobile_paired": bool(container.agent.approvals.mobile.identity),
+                "voice_profile_registered": bool(container.agent.approvals.audio.identity),
+                "hud_voice_linked": container.agent.approvals.audio.hud_linked,
                 "telegram_connection": container.telegram.connection_history(),
                 "tts_enabled": cfg.tts_enabled,
                 "tts_provider": cfg.tts_provider,
@@ -968,6 +979,7 @@ def create_app(
                 await queue.put(
                     {
                         "type": "done",
+                        "followup_id": reply.followup_id,
                         "project_slug": reply.project_slug,
                         "project_name": reply.project_name,
                         "reply": reply.text,

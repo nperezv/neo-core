@@ -704,7 +704,8 @@ class ToolRegistry:
                 name="sandbox_run",
                 description=(
                     "Execute tests, linters, compilers, or scripts (Python, pytest, ruff, Go, "
-                    "Node, Bash, ansible-lint) inside the network-isolated neo-sandbox container."
+                    "Node, Bash, ansible-lint) inside the network-isolated neo-sandbox container. "
+                    "For a single Python print, use python3 -c 'print(...)' without a wrapper."
                 ),
                 input_schema={
                     "type": "object",

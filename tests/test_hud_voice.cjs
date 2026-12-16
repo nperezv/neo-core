@@ -35,6 +35,68 @@ function setup() {
   };
 }
 
+test("solo arma el turno dictado al terminar el audio de su propia petición",async()=>{
+  for (const mode of ["after", "before", "interrupted", "typed", "failed"]) {
+    const t=setup();
+    const {env,node}=t;
+    const started=[], followed=[];
+    env.window.ownerMic={
+      busy:()=>false,handleMic:()=>false,
+      beginTurn(spoken) { started.push(spoken); return spoken?"current":null; },
+      followup(id,turn) { followed.push([id,turn]); },
+    };
+    env.appendMsg=()=>{};
+    env.createLiveBubble=()=>({setText(){},setMeta(){}});
+    env.refreshAll=async()=>{};
+    env.TextDecoder=TextDecoder;
+    const audio=node("neo-audio");
+    const event=event=>({value:new TextEncoder().encode("data: "+JSON.stringify(event)+"\n\n")});
+    let i=0;
+    env.fetch=async()=>({ok:true,body:{getReader:()=>({async read(){
+      if(i++===0) return event({type:"audio",url:"/test.mp3"});
+      if(i===2) {
+        audio.onplaying();
+        if(mode==="before") audio.onended();
+        if(mode==="interrupted") env.resetAudioQueue();
+        if(mode==="failed") audio.onerror();
+        assert.deepEqual(followed,[]);
+        return event({type:"done",followup_id:"one",reply:"¿Procedo?"});
+      }
+      return {done:true};
+    }})}});
+    if(mode==="typed") node("prompt-input").value="Ejecutar prueba";
+    else {
+      const rec=t.start();
+      t.say("Ejecutar prueba",true);
+      rec.onend();
+    }
+    await node("chat-form").submit({preventDefault(){}});
+    assert.deepEqual(started,[mode!=="typed"]);
+    if(mode!=="before") assert.deepEqual(followed,[]);
+    audio.onended();
+    audio.onended();
+    assert.deepEqual(followed,["after","before"].includes(mode)?[["one","current"]]:[]);
+  }
+});
+
+test("el resultado de voz no se reproduce en otra conversación ni en modo silencio",()=>{
+  const {env,node}=setup();
+  const audio=node("neo-audio");
+  const player=env.receiptPlayer();
+  const url="/v1/voice/clips/verified.mp3";
+  node("speak-select").value="none";
+  player(url);
+  assert.equal(audio.src,undefined);
+  node("speak-select").value="both";
+  player("https://example.invalid/");
+  assert.equal(audio.src,undefined);
+  player(url);
+  assert.equal(audio.src,url);
+  env.resetAudioQueue();
+  player(url+"?stale");
+  assert.equal(audio.src,url);
+});
+
 test("el panel recibe una sola vez el resultado de una autorización externa", async () => {
   const {env} = setup();
   const receipts = new Map();

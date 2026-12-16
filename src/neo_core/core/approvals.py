@@ -9,7 +9,7 @@ import re
 import secrets
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,7 @@ from neo_core.core.conversation import words
 from neo_core.core.projects import project_history_session
 from neo_core.core.routine_receipts import describe_time
 from neo_core.core.routines import PREFS_SCOPE, describe, local_dt, reference
+from neo_core.core.voice_policy import simple_python
 from neo_core.llm.router import ToolCall, ToolDefinition
 from neo_core.voice.mobile import MobileDevice
 from neo_core.voice.owner_audio import OwnerAudio
@@ -111,6 +112,9 @@ _ASK_FOR_PROOF = {
     "te doy permiso",
     "si te doy permiso",
     "autorizo la operacion",
+    "si adelante neo",
+    "si neo adelante",
+    "si adelante puede continuar con la operacion",
 }
 
 
@@ -173,9 +177,16 @@ class Proposal:
     label: str
     kind: str
     challenge: str = ""
+    short_prompt: str = ""
+
+    @property
+    def request_id(self) -> str:
+        return hashlib.sha256(self.key.encode()).hexdigest()[:16]
 
     def digest(self) -> str:
         target = [
+            self.key,
+            self.short_prompt,
             self.origin.channel,
             self.origin.session,
             self.origin.device,
@@ -194,6 +205,8 @@ class Decision:
     message: str
     executed: str = ""
     method: str = ""
+    followup_id: str = ""
+    spoken: str = ""
 
 
 def _safe(value: object) -> str:
@@ -354,9 +367,10 @@ class Approvals:
             "mobile": bool(waiting and self.mobile.identity),
             "mobile_received": bool(pending and pending.key in self.mobile.seen),
             "challenge_required": bool(pending and pending.challenge),
-            "request_id": hashlib.sha256(pending.key.encode()).hexdigest()[:16] if pending else "",
+            "request_id": pending.request_id if pending else "",
             "audio_ready": self.audio.verifier.ready,
             "audio_registered": bool(self.audio.identity),
+            "hud_linked": self.audio.hud_linked,
         }
 
     def voice_requests(self) -> list[dict]:
@@ -522,6 +536,17 @@ class Approvals:
                         "No puedo solicitar la autorización del propietario por Telegram. "
                         "No he ejecutado el cambio."
                     )
+                short_prompt = ""
+                if (
+                    len(calls) == 1
+                    and origin.channel == "web"
+                    and origin.device
+                    and call.name == "sandbox_run"
+                    and not self.cfg.sandbox_allow_local_fallback
+                    and self.audio.hud_linked
+                    and (safe := simple_python(args))
+                ):
+                    args["command"], short_prompt = safe
                 snap, label, kind = await self._resolve(origin, call.name, args)
                 prepared.append(
                     Proposal(
@@ -539,6 +564,7 @@ class Approvals:
                         )
                         if linked
                         else "",
+                        short_prompt=short_prompt,
                     )
                 )
         except Exception:
@@ -565,6 +591,11 @@ class Approvals:
                     self.pending.pop(p.key, None)
                     lines.append("No se pudo entregar la solicitud. Ese cambio sigue bloqueado.")
         if linked:
+            if prepared[0].short_prompt:
+                p = prepared[0]
+                return Decision(
+                    f"Señor, ¿me autoriza a {p.short_prompt}?", followup_id=p.request_id
+                )
             return self._waiting(prepared[0])
         if any(p.owner and p.key in self.pending for p in prepared):
             lines.append("Revise en su Telegram privado la operación pendiente de aprobación.")
@@ -631,7 +662,7 @@ class Approvals:
             if tickets[0].challenge and (
                 status_query or phrase in _ASK_FOR_PROOF or phrase.startswith("soy ")
             ):
-                if origin.channel == "web" and self.audio.identity and self.audio.verifier.ready:
+                if origin.channel == "web" and self.audio.hud_linked and self.audio.verifier.ready:
                     return Decision(
                         "Señor, el dictado solo me da texto. Pulse el micrófono "
                         "y lea la frase que aparece en el panel."
@@ -708,7 +739,7 @@ class Approvals:
                 else Decision("Solicitud rechazada. No he ejecutado la operación.")
             )
             if method:
-                result = Decision(result.message, result.executed, method)
+                result = replace(result, method=method)
             self._remember(p.origin, result)
             try:
                 session = (await self.store.project_session(p.origin.session)).get("project")
@@ -773,11 +804,13 @@ class Approvals:
                 # Untrusted output may contain instructions, secrets or markup. Only relay
                 # a scalar result to the conversation and the external approval channel.
                 message = f"La prueba del entorno aislado terminó con código {code}."
+                spoken = "Prueba completada, señor."
                 if re.fullmatch(r"[-+]?\d{1,40}(?:[.,]\d{1,16})?", output):
                     message += f" El resultado es {output}."
+                    spoken = f"El resultado es {output}, señor."
                 elif output:
                     message += " Hay salida de texto. La he omitido en el aviso por privacidad."
-                return Decision(message, p.tool)
+                return Decision(message, p.tool, spoken=spoken if code == 0 else "")
             if err or result.get("ok") is False:
                 return Decision(
                     "La operación autorizada no se pudo completar. "

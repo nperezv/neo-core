@@ -1,8 +1,29 @@
 # NEO Mark II · autorizaciones con el micrófono del panel
 
-En una conversación normal, el botón de micrófono dicta texto. Cuando hay una autorización de propietario pendiente, el mismo botón cambia de función. El panel muestra la operación y una frase con cuatro palabras aleatorias. Después de pulsar, la captura se limita a esa lectura. NEO comprueba la frase con Vosk en español y la identidad con WeSpeaker en el servidor doméstico. La huella y la voz de Android siguen disponibles en paralelo. Se admite una sola decisión por solicitud.
+NEO conserva en el servidor un perfil vocal cifrado. El navegador y el adaptador de Assist tienen claves independientes. Android mantiene su propio vínculo. La primera decisión válida resuelve cada solicitud una sola vez.
+
+El botón del micrófono normalmente dicta texto. Durante una autorización captura audio para que el servidor doméstico compruebe la frase con Vosk en español y la identidad con WeSpeaker. Las operaciones protegidas conservan el desafío de cuatro palabras aleatorias, con una excepción limitada a pruebas simples del entorno aislado.
 
 Un «sí, adelante» escrito o dictado carece de prueba vocal y deja pendiente la operación. La frase de verificación no se envía al chat. El panel consulta el recibo para mostrar qué canal resolvió la operación.
+
+## Responder sin volver a pulsar el micrófono
+
+1. Abra el HUD por HTTPS en el navegador vinculado. En **Mi voz**, active **Escuchar mi respuesta tras una orden por voz** y pulse **Cerrar**. Este ajuste es opcional, se guarda en ese navegador y comienza desactivado.
+2. Seleccione **Voz en navegador** para probar sin eco. Con **Navegador + Altavoz**, el panel se guía por el final del audio del navegador. La reproducción del altavoz puede llevar retraso.
+3. Pulse el micrófono y diga «Neo, ejecuta en el entorno aislado una prueba de Python que imprima 275 multiplicado por 48». Al terminar la pregunta, espere a **Escuchando**. La pestaña debe seguir visible.
+4. Diga «Sí, adelante, puede continuar con la operación». También puede decir «No lo hagas» para cancelar. Un resultado válido muestra **Panel PC · voz breve** y, si Python terminó bien, 13200. Tras la escucha automática, NEO usa el sintetizador configurado para leer el resultado numérico en el navegador. Si se imprimió texto, solo anuncia que acabó la prueba. El recibo se conserva aunque falle el audio. **Detener escucha** cierra el micrófono y deja pendiente la decisión.
+
+La escucha automática se limita a una sola respuesta de hasta ocho segundos, vinculada a la petición recién dictada. Se descarta si se interrumpe el audio del navegador, cambia la solicitud o Android ya la ha resuelto. Las consultas de estado, las peticiones escritas y el modo de salida solo por altavoz nunca inician esa escucha. Puede pulsar **Responder con voz** manualmente o elegir **Usar la frase de seguridad**.
+
+El servidor admite esta respuesta durante los primeros 35 segundos, dentro de la vigencia de la petición, para perfiles `centroid-v2` del HUD. Solo se admite una propuesta individual de `sandbox_run` con un `print` de suma, resta o multiplicación de dos enteros de hasta nueve cifras, o de un texto literal sencillo. NEO reconstruye ese comando con `python3 -I -S`. Se excluyen otros directorios, ejecución local, archivos, scripts arbitrarios y llamadas combinadas. Proxmox, AWX y los cambios protegidos en archivos mantienen sus comprobaciones anteriores.
+
+La frase debe coincidir con una de las variantes admitidas en `voice/verifier.py`. Un segundo reconocimiento libre puede vetar una respuesta ambigua. Las frases de una o dos palabras suelen dar muy poca voz para comparar. Se mantienen los umbrales de identidad. Si el primer intento breve enviado al servidor falla, quedan dos intentos con desafío y la opción de Android. Una negativa inequívoca puede cancelar sin acreditar identidad, igual que «cancelar» escrito desde el mismo panel.
+
+Este modo experimental detecta repeticiones de los mismos bytes entre los últimos 128 audios breves enviados al proceso. Solo conserva sus hashes en memoria. Una grabación reproducida ante el micrófono o una voz sintética podrían engañar al sistema. La frase variable y la huella siguen disponibles.
+
+### Alcance de las pruebas locales
+
+En una simulación con tres voces sintéticas españolas de Windows, cada una registrada en un perfil temporal propio, NEO aceptó 29 de 57 confirmaciones de distinta duración y ninguna de las 27 respuestas negativas, incompletas o condicionadas. «Sí, adelante, puede continuar con la operación» pasó con las tres voces. «Sí, adelante, Neo» falló con las tres. El ejercicio de extremo a extremo usó la primera frase, el código del HUD, audio simulado, Vosk y WeSpeaker reales, el servidor de pruebas y sustitutos para la ejecución de Python y la salida de audio. Estas cifras no miden el rendimiento con personas, la acústica de la casa ni la resistencia a suplantaciones.
 
 ## Activar la voz en el HUD del servidor
 
@@ -16,7 +37,7 @@ git pull --ff-only &&
 sh deploy/activar-hud.sh IP_PRIVADA_DEL_SERVIDOR
 ```
 
-El asistente de instalación usa la configuración habitual de Docker Compose de este repositorio. Descarga y comprueba los modelos públicos al construir la imagen. Solo actualiza el contenedor `neo-core`, conservando el volumen privado y el emparejamiento de Android. Verifica los dos puertos antes de mostrar la dirección HTTPS, la huella SHA-256 del certificado y el código privado de diez minutos para registrar la voz. El código solo se genera si todavía no hay un perfil del HUD.
+El asistente de instalación usa la configuración habitual de Docker Compose de este repositorio. Descarga y comprueba los modelos públicos al construir la imagen. Solo actualiza el contenedor `neo-core`, conservando el volumen privado y el emparejamiento de Android. Tras verificar los puertos muestra la dirección HTTPS y la huella SHA-256 del certificado. El paso final `--if-needed` separa la clave de un HUD anterior del perfil sin modificar las referencias vocales. Si el navegador ya está vinculado, conserva su clave. Si falta el vínculo, genera un código privado válido diez minutos.
 
 ### Confiar en este HUD en Windows
 
@@ -26,7 +47,18 @@ El navegador necesita un [contexto seguro para usar el micrófono](https://devel
 2. Solo si reconoce su servidor y decide confiar en el emisor local, en el visor pulse **Instalar certificado → Usuario actual → Colocar todos los certificados en el siguiente almacén → Entidades de certificación raíz de confianza**. Verifique que el nombre corresponde a NEO y a la IP del servidor. Este cambio afecta a la confianza de ese usuario de Windows. [Información de Chromium sobre confianza local](https://chromium.googlesource.com/chromium/src/+/main/net/data/ssl/chrome_root_store/faq.md).
 3. Abra la URL HTTPS mostrada en la consola. Si aparece una advertencia, no la omita. Revise la IP, la fecha y el certificado. Guarde la página HTTPS como favorita. El acceso HTTP ofrece el enlace **Voz · Abrir HTTPS**. Las solicitudes iniciadas en una pestaña HTTP no se trasladan a la sesión HTTPS.
 4. Pulse **Vincular mi voz** e introduzca el código privado en su campo. No lo pegue en el chat. Pulse **Leer la frase** y espere a que aparezca **Escuchando**. Lea cada frase completa en unos cinco a siete segundos. Mantenga la distancia al micrófono. Las tres primeras lecturas forman el perfil y la cuarta lo comprueba.
-5. Conserve el navegador y el perfil utilizados. Si ya había registrado su voz desde otro origen, debe revocar el vínculo anterior antes de registrar otro. Para avisos en Android consulte la [guía del móvil](VOZ_MOVIL.md).
+5. Conserve el navegador y el perfil utilizados. Para avisos en Android consulte la [guía del móvil](VOZ_MOVIL.md).
+
+### Cambiar de navegador sin borrar la voz
+
+Solo se admite un navegador vinculado a la vez. Si el actual funciona, omita este paso. Para sustituirlo, espere a que terminen las operaciones en curso. En la consola privada de `/opt/neo-core` ejecute los dos comandos siguientes. Las solicitudes anteriores dejan de ser válidas.
+
+```sh
+docker compose exec -T neo-core python -m neo_core.voice.owner_audio --revoke-hud &&
+docker compose exec -T neo-core python -m neo_core.voice.owner_audio --if-needed
+```
+
+En el nuevo HUD pulse **Vincular navegador**, use el código privado y lea una frase de comprobación. Cada invitación admite un intento de verificación. Si falla, genere otra con el segundo comando. El perfil de voz, Assist y Android se conservan. El indicador `audio_registered` informa de la existencia del perfil y `hud_linked` señala si hay una clave de navegador en el servidor. **Mi voz** comprueba que este navegador posee la clave correcta.
 
 ### Si se interrumpe el registro
 
@@ -70,9 +102,9 @@ Una lectura errónea debe dejar disponible la huella. Tras tres intentos se bloq
 
 ## Privacidad y revocación
 
-La clave del navegador se guarda como CryptoKey no exportable en IndexedDB, vinculada al origen y al perfil del navegador. La invitación inicial y los intercambios posteriores usan AES-256-GCM. La voz de autorización se captura en mono, se convierte a PCM16 a 16 kHz y se transmite cifrada al propio NEO. El verificador no guarda la grabación. El perfil numérico del panel se cifra con una clave local en el volumen privado. Un administrador del servidor con acceso al volumen puede leerlo. El perfil de la app Android no se copia al servidor. El dictado de consultas normales conserva el reconocimiento del navegador.
+La clave del navegador se guarda como CryptoKey no exportable en IndexedDB, vinculada al origen HTTPS y al perfil del navegador. La invitación inicial y los intercambios posteriores usan AES-256-GCM. La voz de autorización se captura en mono, se convierte a PCM16 a 16 kHz y se transmite cifrada al propio NEO. El verificador no guarda la grabación. Las referencias numéricas de NEO y la clave del HUD se cifran por separado con una clave local en el volumen privado. Un administrador del servidor puede leerlas. El perfil de la app Android no se copia al servidor. El dictado de consultas normales conserva el reconocimiento del navegador.
 
-La comparación vocal es experimental. No incluye detección especializada de imitaciones sintéticas. Para operaciones críticas use biometría fuerte y mantenga desactivados los perfiles de voz si requiere que sea la única vía. Para retirar el perfil del navegador y la clave del adaptador de Assist, ejecute `docker compose exec -T neo-core python -m neo_core.voice.owner_audio --revoke`. Este comando no elimina el vínculo de Android ni el antiguo cliente de Windows. Borrar IndexedDB o cambiar de navegador requiere una nueva vinculación.
+La comparación vocal es experimental. No incluye detección especializada de imitaciones sintéticas. Para operaciones críticas use biometría fuerte y mantenga desactivados los perfiles de voz si requiere que sea la única vía. La opción `--revoke` elimina el perfil de voz del servidor y los vínculos del HUD y de Assist. Android y el antiguo cliente de Windows se conservan. Para cambiar únicamente de navegador use `--revoke-hud`.
 
 ## Preparación de Home Assistant Voice Preview Edition
 

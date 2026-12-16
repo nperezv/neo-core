@@ -89,6 +89,7 @@ class AgentReply:
     usage: TokenUsage = field(default_factory=TokenUsage)
     project_slug: str | None = None
     project_name: str | None = None
+    followup_id: str = ""
 
 
 _ROUTINE_TURN_RE = re.compile(
@@ -632,4 +633,5 @@ class NeoAgent:
             ),
             project_slug=end_project["slug"] if end_project else None,
             project_name=end_project["name"] if end_project else None,
+            followup_id=proposal.followup_id if proposal else "",
         )

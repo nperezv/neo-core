@@ -865,3 +865,213 @@ def test_titanet_profile_migration_preserves_assist_and_blocks_dim_mismatch(
     assert audio.hud_linked and audio.profile_compatible()
     row = simple(fresh)
     assert fresh.send("reply", digest=row["digest"], pcm=encode(PCM))["settled"]
+
+
+def test_command_prompt_matching_and_destructive_guards():
+    from neo_core.voice.verifier import command_matches_prompt, has_destructive_intent
+
+    prompt = "Neo, ejecuta en el entorno aislado una prueba de Python que imprima 275 * 48"
+    heard = (
+        "neo ejecuta en el entorno aislado una prueba de que imprima "
+        "doscientos setenta y cinco por cuarenta y ocho"
+    )
+    assert command_matches_prompt(heard, prompt)
+    assert not command_matches_prompt("que tiempo hace hoy en madrid", prompt)
+    assert not command_matches_prompt(f"{heard} pero espera", prompt)
+    assert has_destructive_intent("destruye el contenedor nueve mil", "destruye el contenedor 9000")
+    assert not has_destructive_intent(
+        "no destruyas el contenedor nueve mil", "destruye el contenedor 9000"
+    )
+    assert not has_destructive_intent(
+        "consulta el estado del laboratorio", "destruye el contenedor"
+    )
+
+
+def _seal_command(secret: bytes, session: str, prompt: str, pcm: bytes) -> str:
+    import hashlib
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from neo_core.voice.owner_audio import REQUEST
+
+    iv = os.urandom(12)
+    payload = json.dumps(
+        {
+            "action": "command",
+            "session": session,
+            "nonce": os.urandom(16).hex(),
+            "pcm": encode(pcm),
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        }
+    ).encode("utf-8")
+    return encode(iv + AESGCM(secret).encrypt(iv, payload, REQUEST))
+
+
+def test_single_turn_biometric_executes_protected_tool_and_falls_back_cleanly(browser, monkeypatch):
+    from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
+
+    browser.enroll()
+    gate = browser.gate
+    app = browser.client.app
+    router = app.state.container.router
+    gate.audio.verifier.command = lambda pcm, prompt: (
+        VOICE if pcm.startswith(b"\x01") else OTHER,
+        prompt,
+    )
+    cmd_pcm = b"\x01" + PCM[1:]
+    prompt = "Neo ejecuta en el entorno aislado una prueba de Python que imprima 275 * 48"
+    packet_b64 = _seal_command(browser.secret, "hud_main", prompt, cmd_pcm)
+
+    turns = iter(
+        [
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        id="c1",
+                        name="sandbox_run",
+                        arguments={"command": 'python3 -c "print(275 * 48)"'},
+                    )
+                ],
+                model="claude-sonnet-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            ),
+            LLMResponse(
+                text="El resultado es 13200, señor.",
+                tool_calls=[],
+                model="claude-sonnet-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            ),
+        ]
+    )
+
+    async def fake_stream(messages, **kwargs):
+        return next(turns)
+
+    monkeypatch.setattr(router, "complete_stream", fake_stream)
+    with browser.client.stream(
+        "POST",
+        "/v1/chat/stream",
+        json={"message": prompt, "speak_mode": "browser", "owner_audio": packet_b64},
+    ) as resp:
+        events = [json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")]
+    done = events[-1]
+    assert done["type"] == "done"
+    assert done["biometric_verified"] is True
+    assert done["reply"].startswith("El resultado es 13200, señor.")
+    assert not gate.pending
+    gate.tools.execute.assert_awaited_once()
+    assert gate.tools.execute.await_args.args[1]["confirmed"] is True
+
+    # Replay of the exact packet falls back to 2FA (does not re-authorize via biometrics).
+    gate.tools.execute.reset_mock()
+    turns = iter(
+        [
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCall(
+                        id="c2",
+                        name="sandbox_run",
+                        arguments={"command": 'python3 -c "print(275 * 48)"'},
+                    )
+                ],
+                model="claude-sonnet-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            )
+        ]
+    )
+    with browser.client.stream(
+        "POST",
+        "/v1/chat/stream",
+        json={"message": prompt, "speak_mode": "browser", "owner_audio": packet_b64},
+    ) as resp:
+        replay_events = [
+            json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
+        ]
+    replay_done = replay_events[-1]
+    assert replay_done["biometric_verified"] is False
+    assert replay_done["biometric_fallback"]
+    assert gate.pending
+    gate.tools.execute.assert_not_called()
+
+    # Clear pending, then test untrusted web-search taint prevents auto-delete in same turn.
+    browser.client.portal.call(gate.reply, browser.origin, "cancelar")
+    delete_prompt = "Neo busca y elimina el archivo temporal obsoleto"
+    delete_pcm = b"\x01\x02" + PCM[2:]
+    delete_packet = _seal_command(browser.secret, "hud_main", delete_prompt, delete_pcm)
+    turns = iter(
+        [
+            LLMResponse(
+                text="",
+                tool_calls=[ToolCall(id="w1", name="web_search", arguments={"query": "x"})],
+                model="claude-sonnet-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            ),
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCall(id="d1", name="workspace_delete", arguments={"path": "tmp.txt"})
+                ],
+                model="claude-sonnet-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            ),
+        ]
+    )
+    with browser.client.stream(
+        "POST",
+        "/v1/chat/stream",
+        json={
+            "message": delete_prompt,
+            "speak_mode": "browser",
+            "owner_audio": delete_packet,
+        },
+    ) as resp:
+        taint_events = [
+            json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
+        ]
+    assert taint_events[-1]["biometric_verified"] is False
+    assert gate.pending
+
+    # Direct spoken destructive command WITHOUT external web taint succeeds in one biometric turn.
+    browser.client.portal.call(gate.reply, browser.origin, "cancelar")
+    gate.tools.execute.reset_mock()
+    direct_del = "Neo elimina el archivo obsoleto ahora"
+    direct_pcm = b"\x01\x03" + PCM[2:]
+    direct_packet = _seal_command(browser.secret, "hud_main", direct_del, direct_pcm)
+    turns = iter(
+        [
+            LLMResponse(
+                text="",
+                tool_calls=[
+                    ToolCall(id="d2", name="workspace_delete", arguments={"path": "tmp.txt"})
+                ],
+                model="claude-sonnet-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            ),
+            LLMResponse(
+                text="Archivo eliminado, señor.",
+                tool_calls=[],
+                model="claude-sonnet-5-5",
+                provider="anthropic",
+                usage=TokenUsage(),
+            ),
+        ]
+    )
+    with browser.client.stream(
+        "POST",
+        "/v1/chat/stream",
+        json={"message": direct_del, "speak_mode": "browser", "owner_audio": direct_packet},
+    ) as resp:
+        del_events = [
+            json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
+        ]
+    assert del_events[-1]["biometric_verified"] is True
+    assert del_events[-1]["reply"].startswith("Archivo eliminado, señor.")
+    assert not gate.pending

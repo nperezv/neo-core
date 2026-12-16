@@ -21,9 +21,9 @@ from neo_core.core.routines import PREFS_SCOPE, describe, local_dt, reference
 from neo_core.core.voice_policy import simple_python
 from neo_core.llm.router import ToolCall, ToolDefinition
 from neo_core.voice.mobile import MobileDevice
-from neo_core.voice.owner_audio import OwnerAudio
+from neo_core.voice.owner_audio import BiometricTurn, OwnerAudio
 from neo_core.voice.pair import OwnerDevice
-from neo_core.voice.verifier import SHORT_CONFIRMATIONS
+from neo_core.voice.verifier import SHORT_CONFIRMATIONS, has_destructive_intent, is_destructive_tool
 
 if TYPE_CHECKING:
     from neo_core.tools.registry import ToolRegistry
@@ -492,6 +492,91 @@ class Approvals:
         if len(label) > 2400:
             raise ValueError("Cannot summarize safely")
         return snapshot, label, kind
+
+    async def prepare_biometric_calls(
+        self,
+        origin: Origin,
+        calls: list[ToolCall],
+        biometric: BiometricTurn | None,
+        *,
+        untrusted_tainted: bool = False,
+    ) -> list[tuple[ToolCall, dict, dict, str]] | None:
+        """Authorize and resolve protected tool calls in one turn using pre-verified biometrics."""
+        self._expire()
+        if (
+            not biometric
+            or not biometric.verified
+            or origin.channel != "web"
+            or not origin.device
+            or origin.device != biometric.device
+            or untrusted_tainted
+            or origin in self.running
+            or not calls
+            or len(calls) > 5
+        ):
+            return None
+        linked = self.linked_identity
+        if not linked or linked != biometric.identity:
+            return None
+        if any(p.origin == origin and p.owner for p in self.pending.values()):
+            return None
+        prepared: list[tuple[ToolCall, dict, dict, str]] = []
+        try:
+            for call in calls:
+                args = deepcopy(call.arguments)
+                args.pop("confirmed", None)
+                if is_destructive_tool(call.name, args) and not has_destructive_intent(
+                    biometric.heard, biometric.prompt
+                ):
+                    return None
+                snap, label, _ = await self._resolve(origin, call.name, args)
+                if call.name == "manage_routine" and args.get("action") in {
+                    "merge",
+                    "apply_suggestion",
+                    "save_defaults",
+                    "clear_defaults",
+                }:
+                    args["confirmed"] = True
+                elif protection(call.name, args) == "owner":
+                    args["confirmed"] = True
+                prepared.append((call, args, snap, label))
+        except Exception:
+            return None
+        return prepared
+
+    async def execute_biometric_call(
+        self,
+        origin: Origin,
+        call_name: str,
+        args: dict,
+        snap: dict,
+        label: str,
+        *,
+        readings=None,
+    ) -> tuple[str, bool]:
+        """Execute one biometric-authorized call through the server's commit lock & audit trail."""
+        async with self._commit:
+            self.running.add(origin)
+            try:
+                payload, err = await self.tools.execute(
+                    call_name,
+                    args,
+                    session_id=origin.session,
+                    model_used="biometric-voice",
+                    expected=snap,
+                    readings=readings,
+                )
+            finally:
+                self.running.discard(origin)
+            self._remember(
+                origin,
+                Decision(
+                    f"Autorizado por voz biométrica: {label}.",
+                    call_name,
+                    method="Panel PC · voz biométrica",
+                ),
+            )
+            return payload, err
 
     async def propose(self, origin: Origin, calls: list[ToolCall]) -> Decision:
         self._expire()

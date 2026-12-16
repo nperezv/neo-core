@@ -564,3 +564,42 @@ test("solicita audio limpio sin DSP del navegador y remuestrea 44.1 kHz sin alia
   for(let i=0;i<400;i++) peak=Math.max(peak,Math.abs(bytes.readInt16LE(i*2)));
   assert.ok(peak>10000 && peak<15000);
 });
+
+test("captura PCM paralelo de la orden cifrado y ligado al texto con cierre limpio",async()=>{
+  const {env,node,metrics,code}=harness();
+  env.ownerMic.update({audio_ready:true},"hud_main");
+  await node("owner-open").onclick();
+  node("owner-key").value=code.toString("base64url");
+  await node("owner-start").onclick();
+  for(let i=0;i<4;i++) await node("owner-read").onclick();
+  env.ownerMic.update({audio_ready:true,audio_registered:true,hud_linked:true},"hud_main");
+
+  const openedBefore=metrics.opened;
+  env.ownerMic.startTurnAudio();
+  await new Promise(r=>setTimeout(r,25));
+  assert.equal(metrics.opened,openedBefore+1);
+  const pcm=env.ownerMic.finishTurnAudio();
+  assert.equal(metrics.closed,metrics.opened);
+  assert.ok(pcm && typeof pcm.subarray==="function" && pcm.length>32000);
+
+  const promptText="Neo ejecuta una prueba de Python que imprima 275 por 48";
+  const sealedB64=await env.ownerMic.sealTurnAudio(pcm,promptText);
+  assert.ok(sealedB64.length>100);
+  const packet=Buffer.from(sealedB64,"base64");
+  const key=metrics.stored;
+  const enc=new TextEncoder();
+  const clear=await webcrypto.subtle.decrypt(
+    {name:"AES-GCM",iv:packet.subarray(0,12),additionalData:enc.encode("neo.owner.pcm.1.request")},
+    key,
+    packet.subarray(12),
+  );
+  const decoded=JSON.parse(new TextDecoder().decode(clear));
+  assert.equal(decoded.action,"command");
+  assert.equal(decoded.session,"hud_main");
+  const digest=Array.from(
+    new Uint8Array(await webcrypto.subtle.digest("SHA-256",enc.encode(promptText))),
+    b=>b.toString(16).padStart(2,"0"),
+  ).join("");
+  assert.equal(decoded.prompt_sha256,digest);
+  assert.ok(Buffer.from(decoded.pcm,"base64").length>32000);
+});

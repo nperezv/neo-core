@@ -38,6 +38,7 @@ from neo_core.prompts.jarvis_persona import (
 from neo_core.tools.home_assistant import HomeAssistantClient
 from neo_core.tools.registry import ToolRegistry, TurnReadings
 from neo_core.voice.dialogue import SPOKEN_BLOCK_CHARS, VoiceTurn
+from neo_core.voice.owner_audio import BiometricTurn
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,7 @@ class AgentReply:
     project_slug: str | None = None
     project_name: str | None = None
     followup_id: str = ""
+    biometric_authorized: bool = False
 
 
 _ROUTINE_TURN_RE = re.compile(
@@ -267,6 +269,7 @@ class NeoAgent:
         exclude_tools: set[str] | None = None,
         voice: VoiceTurn | None = None,
         device: str = "",
+        biometric: BiometricTurn | None = None,
     ) -> AgentReply:
         """Process a user turn with isolated per-project context, streaming, and tools."""
         async with self._locks.setdefault(session_id, asyncio.Lock()):
@@ -307,6 +310,7 @@ class NeoAgent:
                 on_tool_start=on_tool_start,
                 exclude_tools=exclude_tools,
                 voice=voice,
+                biometric=biometric,
             )
 
     async def _run_turn(
@@ -322,6 +326,7 @@ class NeoAgent:
         exclude_tools: set[str] | None,
         voice: VoiceTurn,
         origin: Origin,
+        biometric: BiometricTurn | None = None,
     ) -> AgentReply:
         img_list = images or []
         tier, private_mode = self.select_tier(
@@ -438,6 +443,8 @@ class NeoAgent:
         )
         action_failed = False
         schedule_changed = False
+        external_untrusted_read = False
+        biometric_used = False
         # A provider may produce a preamble before revealing a protected tool call.
         # Never vocalize an unverified "done" before the response type is known.
         draft: list[str] = []
@@ -483,11 +490,22 @@ class NeoAgent:
                 for call in resp.tool_calls
                 if call.name in allowed and protection(call.name, call.arguments) != "direct"
             ]
+            biometric_prepared: dict[str, tuple[dict, dict, str]] = {}
             if protected:
-                proposal = await self.approvals.propose(origin, protected)
-                final_text = proposal.message
-                hold_speech = True
-                break
+                authorized_batch = await self.approvals.prepare_biometric_calls(
+                    origin,
+                    protected,
+                    biometric,
+                    untrusted_tainted=external_untrusted_read,
+                )
+                if authorized_batch is None:
+                    proposal = await self.approvals.propose(origin, protected)
+                    final_text = proposal.message
+                    hold_speech = True
+                    break
+                for b_call, b_args, b_snap, b_label in authorized_batch:
+                    biometric_prepared[b_call.id] = (b_args, b_snap, b_label)
+                biometric_used = True
 
             messages.append(
                 ChatMessage(role="assistant", text=resp.text, tool_calls=resp.tool_calls)
@@ -509,6 +527,8 @@ class NeoAgent:
                     is_err = True
                 else:
                     tools_used.append(tc.name)
+                    if tc.name in {"web_search", "fetch_url"}:
+                        external_untrusted_read = True
                     schedule_changed |= tc.name in {
                         "create_agenda_item",
                         "close_agenda_item",
@@ -526,13 +546,24 @@ class NeoAgent:
                         await on_tool_start(tc.name, tc.arguments)
                     if tc.name == "speak_on_speaker":
                         voice.attempted = True
-                    output, is_err = await self._tools.execute(
-                        tc.name,
-                        {k: v for k, v in tc.arguments.items() if k != "confirmed"},
-                        session_id=session_id,
-                        model_used=model_used,
-                        readings=readings,
-                    )
+                    if tc.id in biometric_prepared:
+                        b_args, b_snap, b_label = biometric_prepared[tc.id]
+                        output, is_err = await self.approvals.execute_biometric_call(
+                            origin,
+                            tc.name,
+                            b_args,
+                            b_snap,
+                            b_label,
+                            readings=readings,
+                        )
+                    else:
+                        output, is_err = await self._tools.execute(
+                            tc.name,
+                            {k: v for k, v in tc.arguments.items() if k != "confirmed"},
+                            session_id=session_id,
+                            model_used=model_used,
+                            readings=readings,
+                        )
                     if tc.name == "speak_on_speaker":
                         voice.announced = not is_err and bool(_safe_tool_payload(output).get("ok"))
                 result = _safe_tool_payload(output)
@@ -634,4 +665,5 @@ class NeoAgent:
             project_slug=end_project["slug"] if end_project else None,
             project_name=end_project["name"] if end_project else None,
             followup_id=proposal.followup_id if proposal else "",
+            biometric_authorized=biometric_used,
         )

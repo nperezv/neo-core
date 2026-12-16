@@ -380,6 +380,7 @@
       speechSilenceTimer = null;
     }
     let speechTiming = null;
+    let pendingVoiceAudio = null;
     let audioGeneration = 0;
     let currentAudio = null;
     const voiceStatus = document.getElementById("voice-status");
@@ -591,6 +592,8 @@
 
     function startNewSession() {
       window.ownerMic?.reset();
+      pendingVoiceAudio?.fill?.(0);
+      pendingVoiceAudio = null;
       clearSpeechTimer();
       if (recognition) recognition.abort();
       recognition = null;
@@ -668,6 +671,7 @@
       run.onstart = () => {
         if (run !== recognition) return;
         micBtn.classList.add("recording");
+        window.ownerMic?.startTurnAudio?.();
         // Auto-select browser voice playback when user speaks via mic if still on silent
         const speakSel = document.getElementById("speak-select");
         if (speakSel.value === "none") speakSel.value = "browser";
@@ -678,20 +682,27 @@
         recognition = null;
         listening = false;
         micBtn.classList.remove("recording");
-        if (failed) return;
+        if (failed) {
+          window.ownerMic?.stopTurnAudio?.();
+          return;
+        }
         if (!transcript) {
+          window.ownerMic?.stopTurnAudio?.();
           voiceNote("No he recibido una frase completa.");
           return;
         }
         if (inputEl.value !== original || original.trim() || pendingImage) {
+          window.ownerMic?.stopTurnAudio?.();
           voiceNote("Borrador conservado. Dictado sin enviar · " + transcript);
           return;
         }
         inputEl.value = transcript;
         if (busy || document.getElementById("send-btn").disabled) {
+          window.ownerMic?.stopTurnAudio?.();
           voiceNote("Voz interrumpida. Revise el dictado y pulse Enviar cuando termine la petición anterior.");
           return;
         }
+        pendingVoiceAudio = window.ownerMic?.finishTurnAudio?.() || null;
         speechTiming = {start: endOfSpeech ?? performance.now(),
                         source: endOfSpeech == null ? "fin del dictado" : "fin del habla detectado"};
         voiceNote("Dictado completo");
@@ -705,6 +716,7 @@
           return;
         }
         clearSpeechTimer();
+        window.ownerMic?.stopTurnAudio?.();
         failed = true;
         voiceNote(ev.error === "not-allowed"
           ? "Compruebe el permiso del micrófono y la conexión HTTPS."
@@ -983,6 +995,8 @@
       const generation = audioGeneration;
       const timing = speechTiming;
       speechTiming = null;
+      const voiceAudio = pendingVoiceAudio;
+      pendingVoiceAudio = null;
       const turn = window.ownerMic?.beginTurn(Boolean(timing), payload.speak_mode);
       if (timing) Object.assign(timing, {generation, turn});
       else voiceNote("");
@@ -990,6 +1004,12 @@
       let bufferedText = "";
 
       try {
+        if (voiceAudio && window.ownerMic?.sealTurnAudio) {
+          const sealed = await window.ownerMic.sealTurnAudio(voiceAudio, payload.message);
+          if (sealed) payload.owner_audio = sealed;
+        } else {
+          voiceAudio?.fill?.(0);
+        }
         const res = await fetch("/v1/chat/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1030,12 +1050,18 @@
               } else if (ev.type === "done") {
                 if (timing && ev.followup_id) timing.followup = ev.followup_id;
                 bubble.setText(ev.reply || bufferedText);
+                const bioMeta = ev.biometric_verified ? " · voz biométrica" : "";
                 const toolsMeta = ev.tools_used?.length
                   ? ` · tools: ${ev.tools_used.join(", ")}` : "";
                 const projMeta = ev.project_name ? ` · proyecto: ${ev.project_name}` : "";
                 const cacheMeta = ev.usage?.cache_read_tokens
                   ? ` · cache hit: ${ev.usage.cache_read_tokens} tok` : "";
-                bubble.setMeta(`${ev.model_used} (${ev.tier})${projMeta}${toolsMeta}${cacheMeta}`);
+                bubble.setMeta(
+                  `${ev.model_used} (${ev.tier})${bioMeta}${projMeta}${toolsMeta}${cacheMeta}`
+                );
+                if (ev.biometric_fallback) {
+                  voiceNote("Biometría inicial no validada · pendiente en Android o panel.");
+                }
               } else if (ev.type === "error") {
                 throw new Error(ev.detail || "Error en streaming");
               }

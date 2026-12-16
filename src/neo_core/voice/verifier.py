@@ -22,6 +22,7 @@ LEXICON = (
 ).split()
 RATE = 16_000
 MAX_BYTES = 12 * RATE * 2
+MAX_COMMAND_BYTES = 18 * RATE * 2
 # Do not reinterpret existing profiles when changing the HUD enrollment method.
 LEGACY_MATCHER = "pairwise-v1"
 HUD_MATCHER = "centroid-v2"
@@ -394,6 +395,145 @@ def check_reply(result, free):
     return True
 
 
+_FILLER_WORDS = frozenset(
+    {
+        "el",
+        "la",
+        "los",
+        "las",
+        "un",
+        "una",
+        "unos",
+        "unas",
+        "de",
+        "del",
+        "al",
+        "en",
+        "con",
+        "por",
+        "para",
+        "que",
+        "me",
+        "mi",
+        "mis",
+        "tu",
+        "su",
+        "te",
+        "se",
+        "es",
+        "y",
+        "o",
+        "a",
+    }
+)
+_DESTRUCTIVE_VERBS = frozenset(
+    {
+        "elimina",
+        "eliminar",
+        "elimines",
+        "borra",
+        "borrar",
+        "borres",
+        "destruye",
+        "destruir",
+        "destruyas",
+        "quita",
+        "quitar",
+        "limpia",
+        "limpiar",
+        "apaga",
+        "apagar",
+        "deten",
+        "detener",
+        "para",
+        "parar",
+        "deshaz",
+        "deshacer",
+        "reset",
+        "restablece",
+        "clean",
+    }
+)
+_COMMAND_VETO_WORDS = frozenset({"cancela", "cancelar", "cancelo", "rechazo", "espera", "espere"})
+_COMMAND_VETO_PHRASES = ("no lo hagas", "mejor no", "ahora no", "todavia no", "deja eso")
+
+
+def _token_matches(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if min(len(a), len(b)) >= 4 and a[:4] == b[:4]:
+        return True
+    return SequenceMatcher(None, a, b).ratio() >= 0.78
+
+
+def command_matches_prompt(heard: str, prompt: str, *, min_words: int = 3) -> bool:
+    """Verify unconstrained command ASR aligns with the submitted turn without hesitations."""
+    heard_norm = words(heard)
+    prompt_norm = words(prompt)
+    heard_words = heard_norm.split()
+    prompt_words = prompt_norm.split()
+    if len(heard_words) < min_words or not prompt_words:
+        return False
+    for phrase_veto in _COMMAND_VETO_PHRASES:
+        if phrase_veto in heard_norm and phrase_veto not in prompt_norm:
+            return False
+    prompt_set = set(prompt_words)
+    if any(w in heard_words and w not in prompt_set for w in _COMMAND_VETO_WORDS):
+        return False
+    content = [
+        w for w in prompt_words if not w.isdigit() and len(w) >= 3 and w not in _FILLER_WORDS
+    ]
+    if not content:
+        return SequenceMatcher(None, prompt_norm, heard_norm).ratio() >= 0.55
+    hits = sum(1 for target in content if any(_token_matches(target, hw) for hw in heard_words))
+    needed = 1 if len(content) == 1 else max(2, math.ceil(len(content) * 0.40))
+    return hits >= needed
+
+
+def is_destructive_tool(name: str, args: dict) -> bool:
+    """Return True when executing a tool destroys state or triggers irreversible side effects."""
+    action = str(args.get("action") or "")
+    if name in {"workspace_delete", "delete_project", "delete_memory"}:
+        return True
+    if name == "set_protocol" and args.get("name") == "clean_slate":
+        return True
+    if name == "pve_lab_lifecycle" and action in {
+        "destroy",
+        "stop",
+        "shutdown",
+        "rollback_snapshot",
+    }:
+        return True
+    if name == "pve_lab_provision" and action in {"delete_inventory"}:
+        return True
+    if name == "awx_manage" and action in {
+        "delete_inventory",
+        "delete_host",
+        "delete_template",
+        "delete_project",
+        "cancel_job",
+    }:
+        return True
+    if name == "workspace_git" and action == "push":
+        return True
+    return False
+
+
+def has_destructive_intent(heard: str, prompt: str) -> bool:
+    """Require matching non-negated destructive wording in both transcript and spoken audio."""
+    heard_words = words(heard).split()
+    prompt_words = words(prompt).split()
+    prompt_verbs = [w for w in prompt_words if w in _DESTRUCTIVE_VERBS]
+    if not prompt_verbs:
+        return False
+    for idx, hw in enumerate(heard_words):
+        if any(_token_matches(pv, hw) for pv in prompt_verbs):
+            prev = heard_words[max(0, idx - 2) : idx]
+            if not ({"no", "tampoco", "nunca", "jamas"} & set(prev)):
+                return True
+    return False
+
+
 def _speech_window(
     pcm: bytes, tokens: list[dict], *, pad_before: float = 0.25, pad_after: float = 0.25
 ) -> bytes:
@@ -481,6 +621,23 @@ class Verifier:
         if not check_reply(result, self._recognize(pcm)):
             return None
         return self._embed(_speech_window(pcm, result.get("result") or []))
+
+    def command(self, pcm: bytes, prompt_text: str) -> tuple[list[float], str]:
+        """Verify unconstrained spoken command coherence and return its TitaNet embedding."""
+        self._load()
+        free = self._recognize(pcm)
+        heard = words(free.get("text", ""))
+        tokens = free.get("result") or []
+        span = (tokens[-1]["end"] - tokens[0]["start"]) if tokens else 0.0
+        if len(tokens) < 3 or span < 1.1:
+            logger.info(
+                "Command voice too short for pre-auth: tokens=%d span=%.2fs", len(tokens), span
+            )
+            raise Retry("Muestra de voz insuficiente en la orden.")
+        if not command_matches_prompt(heard, prompt_text):
+            logger.info("Command audio mismatch: heard=%r prompt=%r", heard, words(prompt_text))
+            raise Retry("La grabación no coincide con la orden recibida.")
+        return self._embed(_speech_window(pcm, tokens)), heard
 
     def _embed(self, pcm):
         import numpy as np

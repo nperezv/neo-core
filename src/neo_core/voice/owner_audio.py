@@ -12,6 +12,7 @@ import math
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from cryptography.fernet import InvalidToken
@@ -25,6 +26,7 @@ from neo_core.voice.verifier import (
     HUD_MATCHER,
     LEGACY_MATCHER,
     MAX_BYTES,
+    MAX_COMMAND_BYTES,
     RATE,
     TITANET_DIM,
     TITANET_MATCHER,
@@ -42,9 +44,23 @@ if TYPE_CHECKING:
     from neo_core.core.approvals import Approvals, Origin
 
 MAX_PACKET = MAX_BYTES * 4 // 3 + 4096
+MAX_CMD_PACKET = MAX_COMMAND_BYTES * 4 // 3 + 4096
 REPLY_WINDOW = 35
 REQUEST = b"neo.owner.pcm.1.request"
 RESPONSE = b"neo.owner.pcm.1.response"
+
+
+@dataclass(frozen=True, slots=True)
+class BiometricTurn:
+    """Single-turn owner voice verification attached to a spoken HUD command."""
+
+    verified: bool = False
+    attempted: bool = False
+    identity: str = ""
+    prompt: str = ""
+    heard: str = ""
+    reason: str = ""
+    device: str = ""
 
 
 class OwnerAudio:
@@ -58,6 +74,7 @@ class OwnerAudio:
         self.stage = None
         self.failures: dict[str, int] = {}
         self.recent_replies: dict[bytes, None] = {}
+        self.recent_nonces: dict[str, None] = {}
 
     def _read(self, name):
         return self.profile.read(name)
@@ -331,15 +348,7 @@ class OwnerAudio:
         accept = True
         if brief:
             pcm = decode(req["pcm"])
-            if not RATE <= len(pcm) <= RATE * 2 * 9 or len(pcm) % 2:
-                raise Retry("Duración de la respuesta no válida.")
-            # Only exact byte duplicates. This does not detect acoustic replays or clones.
-            fingerprint = hashlib.sha256(pcm).digest()
-            if fingerprint in self.recent_replies:
-                raise Retry("Ya recibí ese audio.")
-            if len(self.recent_replies) >= 128:
-                self.recent_replies.pop(next(iter(self.recent_replies)))
-            self.recent_replies[fingerprint] = None
+            self._claim_pcm(pcm, max_bytes=RATE * 2 * 9)
             sample = await asyncio.to_thread(self.verifier.reply, pcm)
             if gate.clock() >= p.expires - gate.cfg.approval_ttl_seconds + REPLY_WINDOW:
                 raise Retry("Ha terminado el plazo de la respuesta breve.")
@@ -351,6 +360,91 @@ class OwnerAudio:
         if self.identity != identity or self._pending(gate, origin) is not p:
             raise Retry("Solicitud cerrada durante la lectura. Consulte el resultado en NEO.")
         return p, accept
+
+    def _claim_pcm(self, pcm: bytes, *, max_bytes: int = MAX_BYTES) -> None:
+        if not RATE <= len(pcm) <= max_bytes or len(pcm) % 2:
+            raise Retry("Duración de la respuesta no válida.")
+        # Only exact byte duplicates. Acoustic replays are bounded via nonce + prompt binding.
+        fingerprint = hashlib.sha256(pcm).digest()
+        if fingerprint in self.recent_replies:
+            raise Retry("Ya recibí ese audio.")
+        if len(self.recent_replies) >= 128:
+            self.recent_replies.pop(next(iter(self.recent_replies)))
+        self.recent_replies[fingerprint] = None
+
+    @staticmethod
+    def _decrypt_request(key: bytes, packet: bytes, session: str) -> tuple[AESGCM, dict]:
+        cipher = AESGCM(key)
+        req = json.loads(cipher.decrypt(packet[:12], packet[12:], REQUEST))
+        if (
+            not isinstance(req, dict)
+            or not isinstance(req.get("nonce"), str)
+            or len(req["nonce"]) != 32
+        ):
+            raise ValueError("Invalid request")
+        if req["session"] != session:
+            raise ValueError("Wrong session")
+        return cipher, req
+
+    async def authorize_turn(
+        self, origin: Origin, packet: bytes, prompt_text: str
+    ) -> BiometricTurn:
+        """Verify an encrypted HUD command PCM against the enrolled TitaNet speaker profile."""
+        if (
+            origin.channel != "web"
+            or not origin.device
+            or not self.verifier.ready
+            or not self.hud_linked
+            or not self.profile_compatible()
+            or not 30 <= len(packet) <= MAX_CMD_PACKET
+        ):
+            return BiometricTurn(verified=False, attempted=True, reason="unavailable")
+        async with self.lock:
+            identity = self.identity
+            if not identity:
+                return BiometricTurn(verified=False, attempted=True, reason="no_profile")
+            try:
+                profile = self._profile()
+                key = self.profile.hud_key(profile)
+                if not key:
+                    return BiometricTurn(verified=False, attempted=True, reason="missing_key")
+                _, req = self._decrypt_request(key, packet, origin.session)
+                if req.get("action") != "command":
+                    return BiometricTurn(verified=False, attempted=True, reason="invalid_action")
+                nonce = req["nonce"]
+                if nonce in self.recent_nonces:
+                    return BiometricTurn(verified=False, attempted=True, reason="replayed_nonce")
+                if len(self.recent_nonces) >= 256:
+                    self.recent_nonces.pop(next(iter(self.recent_nonces)))
+                self.recent_nonces[nonce] = None
+                expected_hash = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+                if req.get("prompt_sha256") != expected_hash:
+                    return BiometricTurn(verified=False, attempted=True, reason="prompt_mismatch")
+                pcm = decode(req["pcm"])
+                self._claim_pcm(pcm, max_bytes=MAX_COMMAND_BYTES)
+                sample, heard = await asyncio.to_thread(self.verifier.command, pcm, prompt_text)
+                self._match(sample, profile, hud=True)
+                if self.identity != identity:
+                    return BiometricTurn(verified=False, attempted=True, reason="profile_changed")
+                logging.getLogger(__name__).info(
+                    "Biometric command turn verified: session=%s words=%d",
+                    origin.session,
+                    len(heard.split()),
+                )
+                return BiometricTurn(
+                    verified=True,
+                    attempted=True,
+                    identity=identity,
+                    prompt=prompt_text,
+                    heard=heard,
+                    device=origin.device,
+                )
+            except (InvalidToken, Retry, ValueError, TypeError, KeyError) as exc:
+                reason = str(exc) if isinstance(exc, Retry) else "biometric_rejected"
+                logging.getLogger(__name__).info(
+                    "Biometric command fallback to 2FA (%s): %s", origin.session, reason
+                )
+                return BiometricTurn(verified=False, attempted=True, reason=reason)
 
     async def exchange(
         self,
@@ -381,16 +475,7 @@ class OwnerAudio:
                 key = self._read("assist-audio") if assist else self.profile.hud_key(profile)
                 if not key:
                     raise ValueError("Missing adapter key")
-            cipher = AESGCM(key)
-            req = json.loads(cipher.decrypt(packet[:12], packet[12:], REQUEST))
-            if (
-                not isinstance(req, dict)
-                or not isinstance(req.get("nonce"), str)
-                or len(req["nonce"]) != 32
-            ):
-                raise ValueError("Invalid request")
-            if req["session"] != origin.session:
-                raise ValueError("Wrong session")
+            cipher, req = self._decrypt_request(key, packet, origin.session)
             try:
                 out = (
                     await self._enroll(req, origin, key)

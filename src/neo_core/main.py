@@ -1,6 +1,7 @@
 """FastAPI entrypoint for NEO Core (Mark I + Voice & HA Satellite readiness)."""
 
 import asyncio
+import base64
 import hmac
 import json
 import logging
@@ -49,7 +50,7 @@ from neo_core.voice.dialogue import (
 )
 from neo_core.voice.dialogue import _voice_ack_phrase as _voice_ack_phrase
 from neo_core.voice.family import FamilyVoice
-from neo_core.voice.owner_audio import MAX_PACKET
+from neo_core.voice.owner_audio import MAX_PACKET, BiometricTurn
 from neo_core.voice.tts import (
     AudioClipStore,
     Synthesizer,
@@ -145,6 +146,7 @@ class ChatRequest(BaseModel):
     tier: str = "auto"
     speak_mode: str = "none"  # none | browser | speaker | both
     images: list[ImagePayload] = Field(default_factory=list)
+    owner_audio: str = Field(default="", max_length=1_000_000)
 
 
 class DeviceMessage(BaseModel):
@@ -810,11 +812,21 @@ def create_app(
             },
         }
 
+    async def _verify_turn_audio(origin: Origin, req: ChatRequest) -> BiometricTurn | None:
+        if not req.owner_audio.strip():
+            return None
+        try:
+            packet = base64.b64decode(req.owner_audio, validate=True)
+        except (ValueError, TypeError):
+            return BiometricTurn(verified=False, attempted=True, reason="invalid_packet")
+        return await container.agent.approvals.audio.authorize_turn(origin, packet, req.message)
+
     @app.post("/v1/chat")
     async def chat(req: ChatRequest, request: Request, response: Response) -> dict[str, object]:
         voice = container.agent.voice_turn(req.message, req.speak_mode)
         device = _conversation_device(request, req.session_id)
         _set_device(response, request, device)
+        biometric = await _verify_turn_audio(Origin("web", req.session_id, device), req)
         try:
             imgs = [
                 ImageAttachment(media_type=i.media_type, base64_data=i.base64_data)
@@ -828,6 +840,7 @@ def create_app(
                 requested_tier=req.tier,
                 voice=voice,
                 device=device,
+                biometric=biometric,
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -855,6 +868,7 @@ def create_app(
             "usage": asdict(reply.usage),
             "audio_url": audio_url,
             "speaker_cast": speaker_cast,
+            "biometric_verified": reply.biometric_authorized,
         }
 
     @app.post("/v1/chat/stream")
@@ -954,6 +968,7 @@ def create_app(
                 ack_task = asyncio.create_task(_ack_watchdog(), name="voice-ack-watchdog")
 
             try:
+                biometric = await _verify_turn_audio(Origin("web", req.session_id, device), req)
                 reply = await container.agent.chat(
                     req.message,
                     session_id=req.session_id,
@@ -964,6 +979,7 @@ def create_app(
                     on_tool_start=_on_tool,
                     voice=voice,
                     device=device,
+                    biometric=biometric,
                 )
                 turn_done = True
                 if ack_task is not None and not ack_task.done():
@@ -976,6 +992,10 @@ def create_app(
                         await _push_voice_segment(tail)
                     await turn_audio.finish()
 
+                waiting_owner = any(
+                    p.origin.session == req.session_id and p.owner
+                    for p in container.agent.approvals.pending.values()
+                )
                 await queue.put(
                     {
                         "type": "done",
@@ -989,6 +1009,15 @@ def create_app(
                         "tools_used": reply.tools_used,
                         "usage": asdict(reply.usage),
                         "speaker_cast": speaker_cast,
+                        "biometric_verified": reply.biometric_authorized,
+                        "biometric_fallback": (
+                            biometric.reason
+                            if biometric
+                            and biometric.attempted
+                            and not biometric.verified
+                            and waiting_owner
+                            else ""
+                        ),
                     }
                 )
             except asyncio.CancelledError:

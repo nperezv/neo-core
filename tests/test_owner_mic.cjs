@@ -579,6 +579,7 @@ test("captura PCM paralelo de la orden cifrado y ligado al texto con cierre limp
   await new Promise(r=>setTimeout(r,25));
   assert.equal(metrics.opened,openedBefore+1);
   const pcm=env.ownerMic.finishTurnAudio();
+  assert.equal(env.ownerMic.getTurnAudioDiag(),"ok");
   assert.equal(metrics.closed,metrics.opened);
   assert.ok(pcm && typeof pcm.subarray==="function" && pcm.length>32000);
 

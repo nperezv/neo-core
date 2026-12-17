@@ -370,8 +370,8 @@
     let localTimeZone;
     let recognition = null;
     let speechSilenceTimer = null;
-    const SPEECH_PAUSE_MS = 2200;
-    const SPEECH_INTERIM_PAUSE_MS = 3200;
+    const SPEECH_PAUSE_MS = 750;
+    const SPEECH_INTERIM_PAUSE_MS = 1500;
     let listening = false;
     function clearSpeechTimer() {
       if (speechSilenceTimer != null && typeof clearTimeout === "function") {
@@ -397,7 +397,8 @@
         details.push((turn.ack ? "Saludo o aviso" : "Primer audio") + " " + turn.firstAudio + " ms");
       }
       if (turn.answer != null) details.push("Texto de respuesta " + turn.answer + " ms");
-      voiceNote(details.join(" · ") + " desde " + turn.source);
+      const bioSuffix = turn.bioNote ? " · " + turn.bioNote : "";
+      voiceNote(details.join(" · ") + " desde " + turn.source + bioSuffix);
     }
 
     document.getElementById("image-input").addEventListener("change", (ev) => {
@@ -501,15 +502,47 @@
     const audioEl = document.getElementById("neo-audio");
     const audioQueue = [];
     let audioPlaying = false;
+    let audioUnlocked = false;
+    const SILENT_WAV =
+      "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+    function unlockAudioPlayback() {
+      if (audioUnlocked || currentAudio || audioPlaying || typeof audioEl.play !== "function") return;
+      try {
+        audioEl.muted = true;
+        audioEl.src = SILENT_WAV;
+        const p = audioEl.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => {
+            audioUnlocked = true;
+            if (!currentAudio && !audioPlaying) {
+              audioEl.pause();
+              audioEl.muted = false;
+              audioEl.removeAttribute("src");
+            }
+          }).catch(() => { audioEl.muted = false; });
+        } else {
+          audioUnlocked = true;
+          audioEl.muted = false;
+        }
+      } catch {
+        audioEl.muted = false;
+      }
+    }
+    window.unlockAudioPlayback = unlockAudioPlayback;
 
     function playNextQueuedAudio() {
       if (audioPlaying || audioQueue.length === 0) return;
       audioPlaying = true;
       const item = audioQueue.shift();
       currentAudio = item;
+      audioEl.muted = false;
       audioEl.src = item.url;
-      audioEl.play().catch(() => {
+      audioEl.play().catch((err) => {
         if (item !== currentAudio) return;
+        if (err?.name === "NotAllowedError") {
+          voiceNote("El navegador bloqueó el audio automático.");
+        }
         window.ownerMic?.interrupted?.(item.timing?.turn);
         audioPlaying = false;
         playNextQueuedAudio();
@@ -649,8 +682,10 @@
       }
 
       const busy = document.getElementById("send-btn").disabled;
+      unlockAudioPlayback();
       resetAudioQueue();
       clearSpeechTimer();
+      window.ownerMic?.startTurnAudio?.();
       const run = recognition = new SpeechRec();
       run.lang = "es-ES";
       // Keep recognition open across natural breathing pauses; submit only after sustained quiet.
@@ -671,7 +706,6 @@
       run.onstart = () => {
         if (run !== recognition) return;
         micBtn.classList.add("recording");
-        window.ownerMic?.startTurnAudio?.();
         // Auto-select browser voice playback when user speaks via mic if still on silent
         const speakSel = document.getElementById("speak-select");
         if (speakSel.value === "none") speakSel.value = "browser";
@@ -992,13 +1026,19 @@
       document.getElementById("image-input").value = "";
 
       resetAudioQueue();
+      unlockAudioPlayback();
       const generation = audioGeneration;
       const timing = speechTiming;
       speechTiming = null;
       const voiceAudio = pendingVoiceAudio;
       pendingVoiceAudio = null;
+      const voiceDiag = timing ? (window.ownerMic?.getTurnAudioDiag?.() || "") : "";
       const turn = window.ownerMic?.beginTurn(Boolean(timing), payload.speak_mode);
-      if (timing) Object.assign(timing, {generation, turn});
+      if (timing) Object.assign(timing, {
+        generation,
+        turn,
+        bioNote: voiceDiag && voiceDiag !== "ok" ? `Biometría captura: ${voiceDiag}` : "",
+      });
       else voiceNote("");
       const bubble = createLiveBubble("neo", "▌");
       let bufferedText = "";
@@ -1007,6 +1047,7 @@
         if (voiceAudio && window.ownerMic?.sealTurnAudio) {
           const sealed = await window.ownerMic.sealTurnAudio(voiceAudio, payload.message);
           if (sealed) payload.owner_audio = sealed;
+          else if (timing) timing.bioNote = `Biometría captura: ${window.ownerMic?.getTurnAudioDiag?.() || "sin_clave"}`;
         } else {
           voiceAudio?.fill?.(0);
         }
@@ -1060,7 +1101,10 @@
                   `${ev.model_used} (${ev.tier})${bioMeta}${projMeta}${toolsMeta}${cacheMeta}`
                 );
                 if (ev.biometric_fallback) {
-                  voiceNote("Biometría inicial no validada · pendiente en Android o panel.");
+                  if (timing) timing.bioNote = `Biometría 1-turno: ${ev.biometric_fallback}`;
+                  voiceNote(`Biometría 1-turno (${ev.biometric_fallback}) · pendiente en Android o panel.`);
+                } else if (timing?.bioNote && !ev.biometric_verified && ev.followup_id) {
+                  voiceNote(`${timing.bioNote} · pendiente en Android o panel.`);
                 }
               } else if (ev.type === "error") {
                 throw new Error(ev.detail || "Error en streaming");

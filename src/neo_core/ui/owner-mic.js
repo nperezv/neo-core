@@ -265,14 +265,22 @@
     return URL.createObjectURL(new Blob([code],{type:"text/javascript"}));
   }
 
-  let turnRec = null, turnRecSeq = 0;
+  let turnRec = null, turnRecSeq = 0, lastTurnDiag = "", cachedWorkletUrl = "";
+
+  function workletUrl() {
+    if (cachedWorkletUrl) return cachedWorkletUrl;
+    const code="class NeoPCM extends AudioWorkletProcessor { process(inputs) { "+
+      "const x=inputs[0]?.[0]; if(x) this.port.postMessage(x.slice()); return true; }}"+
+      "registerProcessor('neo-pcm',NeoPCM);";
+    cachedWorkletUrl = URL.createObjectURL(new Blob([code],{type:"text/javascript"}));
+    return cachedWorkletUrl;
+  }
 
   function releaseCapture(rec) {
     if (!rec) return;
     rec.stopped = true;
     try { rec.stream?.getTracks().forEach(t => t.stop()); } catch {}
     try { rec.source?.disconnect(); rec.node?.disconnect(); rec.node?.port?.close?.(); } catch {}
-    if (rec.url) try { URL.revokeObjectURL(rec.url); } catch {}
     try { void rec.ctx?.close?.(); } catch {}
   }
 
@@ -292,31 +300,40 @@
 
   function startTurnAudio() {
     stopTurnAudio();
-    if (!canPreAuth()) return;
+    lastTurnDiag = "";
+    if (!canPreAuth()) {
+      lastTurnDiag = lastStatus.audio_registered ? "no_https_o_panel" : "sin_perfil";
+      return;
+    }
     const seq = ++turnRecSeq;
     const rec = {
-      parts: [], total: 0, rate: 16000, maxSamples: 16000 * 16,
-      ctx: null, stream: null, source: null, node: null, url: "", stopped: false,
+      parts: [], total: 0, rate: 16000, maxSamples: 16000 * 16, peak: 0, connected: false, error: "",
+      ctx: null, stream: null, source: null, node: null, stopped: false,
     };
     turnRec = rec;
     (async () => {
       try {
+        const streamPromise = navigator.mediaDevices.getUserMedia({
+          audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}
+        });
         const ctx = rec.ctx = new AudioContext();
-        await ctx.resume();
+        const [stream] = await Promise.all([
+          streamPromise,
+          ctx.resume(),
+          ctx.audioWorklet.addModule(workletUrl()),
+        ]);
+        rec.stream = stream;
         if (seq !== turnRecSeq || rec.stopped || document.hidden) { releaseCapture(rec); return; }
         rec.rate = ctx.sampleRate || 16000;
         rec.maxSamples = rec.rate * 16;
-        rec.stream = await navigator.mediaDevices.getUserMedia({
-          audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}
-        });
-        if (seq !== turnRecSeq || rec.stopped || document.hidden) { releaseCapture(rec); return; }
-        rec.url = pcmWorkletUrl();
-        await ctx.audioWorklet.addModule(rec.url);
-        if (seq !== turnRecSeq || rec.stopped || document.hidden) { releaseCapture(rec); return; }
-        rec.source = ctx.createMediaStreamSource(rec.stream);
+        rec.source = ctx.createMediaStreamSource(stream);
         rec.node = new AudioWorkletNode(ctx,"neo-pcm",{numberOfOutputs:0});
         rec.node.port.onmessage = ({data}) => {
           if (rec.stopped || seq !== turnRecSeq) return;
+          for (let i = 0; i < data.length; i++) {
+            const a = Math.abs(data[i]);
+            if (a > rec.peak) rec.peak = a;
+          }
           rec.parts.push(data);
           rec.total += data.length;
           while (rec.total > rec.maxSamples && rec.parts.length > 1) {
@@ -326,8 +343,12 @@
           }
         };
         rec.source.connect(rec.node);
-      } catch {
-        if (turnRec === rec) turnRec = null;
+        rec.connected = true;
+      } catch (err) {
+        rec.error = err?.name || "mic_error";
+        if (turnRec === rec) {
+          lastTurnDiag = "mic:" + rec.error;
+        }
         releaseCapture(rec);
       }
     })();
@@ -339,10 +360,27 @@
     turnRec = null;
     if (!rec) return null;
     releaseCapture(rec);
-    if (!rec.parts.length || rec.total < rec.rate * 0.9) {
+    if (rec.error) {
+      lastTurnDiag = "mic:" + rec.error;
       rec.parts.forEach(part => part.fill(0));
       return null;
     }
+    if (!rec.connected || !rec.parts.length) {
+      lastTurnDiag = rec.connected ? "sin_frames" : "micro_lento";
+      rec.parts.forEach(part => part.fill(0));
+      return null;
+    }
+    if (rec.total < rec.rate * 0.9) {
+      lastTurnDiag = "corta:" + (rec.total / rec.rate).toFixed(1) + "s";
+      rec.parts.forEach(part => part.fill(0));
+      return null;
+    }
+    if (rec.peak < 0.004) {
+      lastTurnDiag = "silencio_paralelo";
+      rec.parts.forEach(part => part.fill(0));
+      return null;
+    }
+    lastTurnDiag = "ok";
     const floats = new Float32Array(rec.total);
     let offset = 0;
     for (const part of rec.parts) {
@@ -359,7 +397,7 @@
     if (!pcm || !pcm.length || !promptText) return "";
     try {
       const key = await keyStore();
-      if (!key) return "";
+      if (!key) { lastTurnDiag = "sin_clave_navegador"; return ""; }
       const promptHash = await sha256Hex(promptText);
       const { packet } = await sealEnvelope(key, {
         action: "command",
@@ -368,6 +406,7 @@
       });
       return b64(packet);
     } catch {
+      lastTurnDiag = "error_cifrado";
       return "";
     } finally {
       pcm.fill(0);
@@ -377,7 +416,7 @@
   async function capture(epoch,brief) {
     stopTurnAudio();
     const ctx = new AudioContext();
-    let stream, source, node, timeout, url;
+    let stream, source, node, timeout;
     const parts=[];
     try {
       await ctx.resume();
@@ -386,8 +425,7 @@
         audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}
       });
       if (epoch!==generation || document.hidden) throw new Error("Lectura cancelada.");
-      url=pcmWorkletUrl();
-      await ctx.audioWorklet.addModule(url);
+      await ctx.audioWorklet.addModule(workletUrl());
       if (epoch!==generation || document.hidden) throw new Error("Lectura cancelada.");
       source=ctx.createMediaStreamSource(stream);
       node=new AudioWorkletNode(ctx,"neo-pcm",{numberOfOutputs:0});
@@ -437,7 +475,6 @@
       }
       stream?.getTracks().forEach(t=>t.stop());
       source?.disconnect(); node?.disconnect(); node?.port.close();
-      if (url) URL.revokeObjectURL(url);
       parts.forEach(part=>part.fill(0));
       await ctx.close();
     }
@@ -671,7 +708,7 @@
     el("follow").checked=enabled();
     el("strong").hidden=!short;
     el("read").textContent=short ? "Responder con voz" : "Leer la frase";
-    el("phrase").textContent=short ? "«Sí, dale caña», «Sí, adelante, hazlo» o «Por supuesto, adelante»." :
+    el("phrase").textContent=short ? "«Sí, adelante, ejecuta la prueba», «Por supuesto, adelante, hazlo» o «Sí, Neo, dale caña ahora»." :
       (proposal.attempts ? proposal.phrase : "");
     el("feedback").textContent=!proposal.attempts ? "Intentos de voz agotados." :
       short ? briefHint() : "Revise la operación. Pulse «Leer la frase» y léala completa.";
@@ -716,6 +753,7 @@
 
   async function read(automatic=false) {
     if (running || listening || document.getElementById("send-btn").disabled) return;
+    if (automatic !== true) window.unlockAudioPlayback?.();
     disarm();
     if (!recovering && !reading && !proposal?.attempts) { await inspect(); return; }
     const epoch=generation;
@@ -818,6 +856,7 @@
     stopTurnAudio,
     finishTurnAudio,
     sealTurnAudio,
+    getTurnAudioDiag:()=>lastTurnDiag,
     busy:()=>running,
     handleMic(){
       if (!pending && !enrolling) return false;

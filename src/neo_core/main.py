@@ -682,7 +682,7 @@ def create_app(
 
     async def _sandbox_feedback(speech: str) -> str | None:
         try:
-            return await container.broadcaster.render_clip_url(speech, wait=False)
+            return await container.broadcaster.render_clip_url(speech, wait=True)
         except Exception:
             logger.warning("Voice receipt unavailable. The written receipt remains available.")
             return None

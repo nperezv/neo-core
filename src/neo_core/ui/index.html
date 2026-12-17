@@ -680,13 +680,20 @@
         recognition.stop();
         return;
       }
+      if (listening) {
+        listening = false;
+        micBtn.classList.remove("recording");
+        window.ownerMic?.stopTurnAudio?.();
+        voiceNote("");
+        return;
+      }
 
       const busy = document.getElementById("send-btn").disabled;
       unlockAudioPlayback();
       resetAudioQueue();
       clearSpeechTimer();
-      window.ownerMic?.startTurnAudio?.();
-      const run = recognition = new SpeechRec();
+      const startSpeech = () => {
+        const run = recognition = new SpeechRec();
       run.lang = "es-ES";
       // Keep recognition open across natural breathing pauses; submit only after sustained quiet.
       run.continuous = true;
@@ -781,6 +788,18 @@
         run.onerror({error: "start"});
         run.onend();
       }
+      };
+      if (window.ownerMic?.canPreAuth?.()) {
+        listening = true;
+        micBtn.classList.add("recording");
+        voiceNote("Abriendo micrófono…");
+        Promise.resolve(window.ownerMic.startTurnAudio()).finally(() => {
+          if (!listening) { window.ownerMic?.stopTurnAudio?.(); return; }
+          startSpeech();
+        });
+        return;
+      }
+      startSpeech();
     }
 
     function routineSummary(actions = {}) {

@@ -76,11 +76,6 @@ SHORT_CONFIRMATIONS = (
     "sí neo adelante con la prueba en el entorno aislado",
     "sí adelante con el cálculo",
     "sí neo adelante con el cálculo",
-    "sí adelante calcúlalo",
-    "adelante calcúlalo",
-    "sí adelante ejecútalo",
-    "sí ejecútalo",
-    "adelante ejecútalo",
     "sí dale caña",
     "sí neo dale caña",
     "dale caña",
@@ -371,16 +366,16 @@ def check_reply(result, free):
         and len(tokens) >= 2
         and all(
             words(t["word"]) == word
-            and (0.48 if word in _FUNCTION_WORDS else 0.58) <= t.get("conf", 0) <= 1
+            and (0.38 if word in _FUNCTION_WORDS else 0.50) <= t.get("conf", 0) <= 1
             for t, word in zip(tokens, answer_words, strict=True)
         )
-        and (sum(t.get("conf", 0) for t in tokens) / len(tokens)) >= 0.70
+        and (sum(t.get("conf", 0) for t in tokens) / len(tokens)) >= 0.58
     )
     span = (tokens[-1]["end"] - tokens[0]["start"]) if tokens else 0.0
     span_ok = 0.65 <= span <= 7.8
     if answer not in _CONFIRMATION_WORDS or not free_ok or not token_ok or not span_ok:
         confs = [round(float(t.get("conf", 0)), 2) for t in tokens]
-        logger.info(
+        logger.warning(
             "Brief reply rejected: answer=%r heard=%r in_grammar=%s free_ok=%s token_ok=%s "
             "span=%.2fs confs=%s",
             answer,
@@ -630,12 +625,12 @@ class Verifier:
         tokens = free.get("result") or []
         span = (tokens[-1]["end"] - tokens[0]["start"]) if tokens else 0.0
         if len(tokens) < 3 or span < 1.1:
-            logger.info(
+            logger.warning(
                 "Command voice too short for pre-auth: tokens=%d span=%.2fs", len(tokens), span
             )
             raise Retry("Muestra de voz insuficiente en la orden.")
         if not command_matches_prompt(heard, prompt_text):
-            logger.info("Command audio mismatch: heard=%r prompt=%r", heard, words(prompt_text))
+            logger.warning("Command audio mismatch: heard=%r prompt=%r", heard, words(prompt_text))
             raise Retry("La grabación no coincide con la orden recibida.")
         return self._embed(_speech_window(pcm, tokens)), heard
 

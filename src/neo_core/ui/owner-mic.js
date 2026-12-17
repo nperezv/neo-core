@@ -311,7 +311,7 @@
       ctx: null, stream: null, source: null, node: null, stopped: false,
     };
     turnRec = rec;
-    (async () => {
+    return (async () => {
       try {
         const streamPromise = navigator.mediaDevices.getUserMedia({
           audio:{channelCount:1,echoCancellation:false,noiseSuppression:false,autoGainControl:false}
@@ -856,6 +856,7 @@
     stopTurnAudio,
     finishTurnAudio,
     sealTurnAudio,
+    canPreAuth,
     getTurnAudioDiag:()=>lastTurnDiag,
     busy:()=>running,
     handleMic(){

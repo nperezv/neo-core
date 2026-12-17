@@ -290,7 +290,7 @@ class OwnerAudio:
             sims = [
                 round(math.sumprod(sample, row), 3) for row in samples if len(row) == len(sample)
             ]
-            logging.getLogger(__name__).info(
+            logging.getLogger(__name__).warning(
                 "Owner speaker mismatch: matcher=%s hud=%s sims=%s", matcher, hud, sims
             )
             raise Retry(
@@ -426,7 +426,7 @@ class OwnerAudio:
                 self._match(sample, profile, hud=True)
                 if self.identity != identity:
                     return BiometricTurn(verified=False, attempted=True, reason="profile_changed")
-                logging.getLogger(__name__).info(
+                logging.getLogger(__name__).warning(
                     "Biometric command turn verified: session=%s words=%d",
                     origin.session,
                     len(heard.split()),
@@ -441,7 +441,7 @@ class OwnerAudio:
                 )
             except (InvalidToken, Retry, ValueError, TypeError, KeyError) as exc:
                 reason = str(exc) if isinstance(exc, Retry) else "biometric_rejected"
-                logging.getLogger(__name__).info(
+                logging.getLogger(__name__).warning(
                     "Biometric command fallback to 2FA (%s): %s", origin.session, reason
                 )
                 return BiometricTurn(verified=False, attempted=True, reason=reason)

@@ -814,12 +814,27 @@ def create_app(
 
     async def _verify_turn_audio(origin: Origin, req: ChatRequest) -> BiometricTurn | None:
         if not req.owner_audio.strip():
+            if req.speak_mode in {"browser", "both"}:
+                logger.warning(
+                    "Voice chat without Turn-1 PCM packet (session=%s speak_mode=%s)",
+                    req.session_id,
+                    req.speak_mode,
+                )
             return None
         try:
             packet = base64.b64decode(req.owner_audio, validate=True)
         except (ValueError, TypeError):
+            logger.warning("Invalid base64 owner_audio packet (session=%s)", req.session_id)
             return BiometricTurn(verified=False, attempted=True, reason="invalid_packet")
-        return await container.agent.approvals.audio.authorize_turn(origin, packet, req.message)
+        result = await container.agent.approvals.audio.authorize_turn(origin, packet, req.message)
+        logger.warning(
+            "Turn-1 biometric check (session=%s bytes=%d): verified=%s reason=%s",
+            req.session_id,
+            len(packet),
+            result.verified,
+            result.reason or "ok",
+        )
+        return result
 
     @app.post("/v1/chat")
     async def chat(req: ChatRequest, request: Request, response: Response) -> dict[str, object]:

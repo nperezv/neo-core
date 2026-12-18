@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import secrets
 from collections.abc import Awaitable, Callable
@@ -514,11 +515,27 @@ class Approvals:
             or not calls
             or len(calls) > 5
         ):
+            if biometric and biometric.verified:
+                logging.getLogger(__name__).warning(
+                    "Biometric turn skipped: channel=%s tainted=%s running=%s calls=%d",
+                    origin.channel,
+                    untrusted_tainted,
+                    origin in self.running,
+                    len(calls),
+                )
             return None
-        linked = self.linked_identity
-        if not linked or linked != biometric.identity:
+        audio_id = self.audio.identity
+        if not audio_id or audio_id != biometric.identity or not self.audio.hud_linked:
+            logging.getLogger(__name__).warning(
+                "Biometric turn identity mismatch: linked=%s audio=%s",
+                bool(audio_id),
+                self.audio.hud_linked,
+            )
             return None
         if any(p.origin == origin and p.owner for p in self.pending.values()):
+            logging.getLogger(__name__).warning(
+                "Biometric turn skipped due to pending proposal on session=%s", origin.session
+            )
             return None
         prepared: list[tuple[ToolCall, dict, dict, str]] = []
         try:
@@ -528,6 +545,10 @@ class Approvals:
                 if is_destructive_tool(call.name, args) and not has_destructive_intent(
                     biometric.heard, biometric.prompt
                 ):
+                    logging.getLogger(__name__).warning(
+                        "Biometric turn refused destructive auto-exec without spoken verb: tool=%s",
+                        call.name,
+                    )
                     return None
                 snap, label, _ = await self._resolve(origin, call.name, args)
                 if call.name == "manage_routine" and args.get("action") in {
@@ -540,7 +561,10 @@ class Approvals:
                 elif protection(call.name, args) == "owner":
                     args["confirmed"] = True
                 prepared.append((call, args, snap, label))
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Biometric turn target resolution failed (%s): %s", origin.session, exc
+            )
             return None
         return prepared
 
@@ -554,7 +578,7 @@ class Approvals:
         *,
         readings=None,
     ) -> tuple[str, bool]:
-        """Execute one biometric-authorized call through the server's commit lock & audit trail."""
+        """Execute one biometric-authorized call through the server's commit lock."""
         async with self._commit:
             self.running.add(origin)
             try:
@@ -568,13 +592,12 @@ class Approvals:
                 )
             finally:
                 self.running.discard(origin)
-            self._remember(
-                origin,
-                Decision(
-                    f"Autorizado por voz biométrica: {label}.",
-                    call_name,
-                    method="Panel PC · voz biométrica",
-                ),
+            logging.getLogger(__name__).warning(
+                "Biometric call executed (%s): tool=%s label=%s err=%s",
+                origin.session,
+                call_name,
+                label,
+                err,
             )
             return payload, err
 

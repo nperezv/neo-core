@@ -908,10 +908,14 @@ def _seal_command(secret: bytes, session: str, prompt: str, pcm: bytes) -> str:
 
 
 def test_single_turn_biometric_executes_protected_tool_and_falls_back_cleanly(browser, monkeypatch):
+    from test_mobile import Phone
+
     from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
 
     browser.enroll()
     gate = browser.gate
+    # Paired Android + HUD voice together must keep 1-turn HUD biometrics active.
+    Phone(browser.client, gate).pair()
     app = browser.client.app
     router = app.state.container.router
     gate.audio.verifier.command = lambda pcm, prompt: (
@@ -962,6 +966,7 @@ def test_single_turn_biometric_executes_protected_tool_and_falls_back_cleanly(br
     assert done["biometric_verified"] is True
     assert done["reply"].startswith("El resultado es 13200, señor.")
     assert not gate.pending
+    assert gate.status(browser.origin)["receipt"] is None
     gate.tools.execute.assert_awaited_once()
     assert gate.tools.execute.await_args.args[1]["confirmed"] is True
 

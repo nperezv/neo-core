@@ -1557,3 +1557,41 @@ def test_is_destructive_tool_covers_real_proxmox_actions():
         assert is_destructive_tool("pve_lab_lifecycle", {"action": action})
     assert has_destructive_intent("neo revierte el snapshot 9000", "Neo revierte el snapshot 9000")
     assert has_destructive_intent("neo reinicia la maquina", "Neo reinicia la maquina")
+
+
+def test_command_active_speech_trim_strips_room_noise_and_tolerates_sparse_oov(tmp_path):
+    import struct
+
+    from neo_core.voice.verifier import Verifier, _active_speech_pcm
+
+    root = tmp_path / "models"
+    (root / ES / "am").mkdir(parents=True)
+    (root / ES / "am" / "final.mdl").touch()
+    (root / SPEAKER_MODEL).touch()
+
+    # Build 8.0s PCM: 3.5s low fan hum (amp ~150), 2.0s clear speech (amp ~6000), 2.5s post hum.
+    hum_chunk = struct.pack("<20h", *([150, -150] * 10))
+    speech_chunk = struct.pack("<20h", *([6000, -6000] * 10))
+    pre_hum = hum_chunk * (16_000 * 35 // 10 // 20)
+    speech = speech_chunk * (16_000 * 2 // 20)
+    post_hum = hum_chunk * (16_000 * 25 // 10 // 20)
+    noisy_pcm = pre_hum + speech + post_hum
+
+    trimmed, active_s = _active_speech_pcm(noisy_pcm)
+    assert 2.0 <= active_s <= 2.6
+    assert len(trimmed) < len(noisy_pcm) * 0.40
+
+    v = Verifier(str(root))
+    v._load = lambda: None
+    seen_pcm: list[bytes] = []
+    v._recognize = lambda pcm, grammar=None: {
+        "text": "elimina soy",
+        "result": [
+            {"word": "elimina", "conf": 0.90, "start": 3.8, "end": 4.2},
+            {"word": "soy", "conf": 0.90, "start": 4.3, "end": 4.52},
+        ],
+    }
+    v._embed = lambda pcm: seen_pcm.append(pcm) or [1.0] * 192
+    emb, heard = v.command(noisy_pcm, "Neo elimina la vm9000 soy yo Nelson")
+    assert len(emb) == 192 and heard == "elimina soy"
+    assert len(seen_pcm[0]) == len(trimmed)

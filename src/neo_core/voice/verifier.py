@@ -1,5 +1,6 @@
 """Local verification shared by the PC HUD and the future trusted Assist audio adapter."""
 
+import array
 import json
 import logging
 import math
@@ -544,6 +545,38 @@ def has_destructive_intent(heard: str, prompt: str) -> bool:
     return False
 
 
+def _active_speech_pcm(pcm: bytes) -> tuple[bytes, float]:
+    """Keep active speech bursts in 20 ms frames while stripping pre/post room noise."""
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    step = 320  # 20 ms at 16 kHz
+    n = len(samples) // step
+    if n < 5:
+        return pcm, len(samples) / RATE
+    rms = [
+        math.sqrt(sum(x * x for x in samples[i * step : (i + 1) * step]) / step) / 32768.0
+        for i in range(n)
+    ]
+    sorted_rms = sorted(rms)
+    bg = sorted_rms[int(len(sorted_rms) * 0.20)]
+    pk = sorted_rms[-1]
+    if pk < 0.005:
+        return pcm, len(samples) / RATE
+    thr = max(bg * 1.6, pk * 0.07, 0.005)
+    keep = [False] * n
+    for i, val in enumerate(rms):
+        if val >= thr:
+            for j in range(max(0, i - 6), min(n, i + 12)):
+                keep[j] = True
+    out = bytearray()
+    for i, flag in enumerate(keep):
+        if flag:
+            out.extend(pcm[2 * i * step : 2 * (i + 1) * step])
+    if len(out) < RATE:  # < 0.5 s active speech: fall back conservatively
+        return pcm, len(samples) / RATE
+    return bytes(out), (len(out) // 2) / RATE
+
+
 def _speech_window(
     pcm: bytes, tokens: list[dict], *, pad_before: float = 0.25, pad_after: float = 0.25
 ) -> bytes:
@@ -638,16 +671,22 @@ class Verifier:
         free = self._recognize(pcm)
         heard = words(free.get("text", ""))
         tokens = free.get("result") or []
-        span = (tokens[-1]["end"] - tokens[0]["start"]) if tokens else 0.0
-        if len(tokens) < 3 or span < 1.1:
+        token_span = (tokens[-1]["end"] - tokens[0]["start"]) if tokens else 0.0
+        active_pcm, active_span = _active_speech_pcm(pcm)
+        effective_span = max(token_span, active_span)
+        if effective_span < 1.1 or (len(tokens) < 3 and (len(tokens) < 2 or active_span < 1.1)):
             logger.warning(
-                "Command voice too short for pre-auth: tokens=%d span=%.2fs", len(tokens), span
+                "Command voice too short for pre-auth: tokens=%d token_span=%.2fs active=%.2fs",
+                len(tokens),
+                token_span,
+                active_span,
             )
             raise Retry("Muestra de voz insuficiente en la orden.")
-        if not command_matches_prompt(heard, prompt_text):
+        min_words = 2 if active_span >= 1.25 and len(tokens) >= 2 else 3
+        if not command_matches_prompt(heard, prompt_text, min_words=min_words):
             logger.warning("Command audio mismatch: heard=%r prompt=%r", heard, words(prompt_text))
             raise Retry("La grabación no coincide con la orden recibida.")
-        return self._embed(_speech_window(pcm, tokens)), heard
+        return self._embed(active_pcm), heard
 
     def _embed(self, pcm):
         import numpy as np

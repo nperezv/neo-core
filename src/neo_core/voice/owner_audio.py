@@ -38,6 +38,7 @@ from neo_core.voice.verifier import (
     matches,
     matches_centroid,
     phrase,
+    unit,
 )
 
 if TYPE_CHECKING:
@@ -287,11 +288,24 @@ class OwnerAudio:
             raise Retry("El motor de voz cambió a TitaNet. Re-registre su voz una sola vez en NEO.")
         compare = matches_centroid if matcher in (HUD_MATCHER, TITANET_MATCHER) and hud else matches
         if not compare(sample, samples):
-            sims = [
-                round(math.sumprod(sample, row), 3) for row in samples if len(row) == len(sample)
-            ]
+            valid_rows = [row for row in samples if len(row) == len(sample)]
+            sims = [round(math.sumprod(sample, row), 3) for row in valid_rows]
+            centroid_score = None
+            if len(valid_rows) == 3:
+                try:
+                    center = unit(
+                        [math.fsum(col) for col in zip(*valid_rows, strict=True)],
+                        expected_dim=len(sample),
+                    )
+                    centroid_score = round(math.sumprod(sample, center), 3)
+                except Retry:
+                    centroid_score = None
             logging.getLogger(__name__).warning(
-                "Owner speaker mismatch: matcher=%s hud=%s sims=%s", matcher, hud, sims
+                "Owner speaker mismatch: matcher=%s hud=%s centroid=%s sims=%s",
+                matcher,
+                hud,
+                centroid_score,
+                sims,
             )
             raise Retry(
                 "Entendí la frase, pero no pude verificar su voz. No he autorizado la operación."

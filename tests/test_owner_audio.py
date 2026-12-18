@@ -1329,3 +1329,194 @@ def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_st
         voice.speaker_unverified = True
         ack = voice.acknowledgement(None, "", "", delayed=True)
         assert ack and "señor" not in ack.lower()
+
+
+def test_ring0_gates_tools_and_redacts_private_context_for_unverified_voice(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
+
+    root = tmp_path / "models"
+    (root / ES / "am").mkdir(parents=True)
+    (root / ES / "am" / "final.mdl").touch()
+    (root / SPEAKER_MODEL).touch()
+    cfg = Settings(
+        _env_file=None,
+        ha_token="",
+        llm_api_key="sk-ant-test",
+        user_name="Nelson Pérez",
+        workspace_root=str(tmp_path / "work"),
+        owner_voice_dir=str(tmp_path / "secrets"),
+        owner_audio_models=str(root),
+    )
+    store = InMemoryStore()
+    app = create_app(cfg, store=store, enable_background=False)
+    with TestClient(app) as client:
+        gate = app.state.container.agent.approvals
+        gate.audio.verifier.extract = lambda pcm, code: VOICE if pcm == PCM else OTHER
+        gate.audio.verifier.command = lambda pcm, prompt: (
+            VOICE if pcm.startswith(PCM[:2]) else OTHER,
+            prompt,
+        )
+        browser = Browser(client, gate)
+        browser.enroll()
+
+        # Populate private project memory, agenda item, and session history that must stay hidden.
+        async def _seed() -> None:
+            await store.upsert_project("atlas", "Atlas")
+            await store.set_project_session("hud_main", "atlas")
+            await store.save_memory("note", "Secreto", "Clave secreta Atlas", project_slug="atlas")
+            await store.append_message("project:atlas", "user", "mi contraseña interna")
+            await store.create_agenda_item(
+                "event",
+                "Reunión confidencial",
+                datetime.now(ZoneInfo("Europe/Madrid")) + timedelta(hours=2),
+            )
+
+        client.portal.call(_seed)
+
+        seen_calls: list[tuple[list[str], str]] = []
+        turns = iter([])
+
+        async def capture_stream(messages, **kwargs):
+            tool_names = [t.name for t in (kwargs.get("tools") or [])]
+            prompt_blob = "\n".join(m.text for m in messages if m.text)
+            seen_calls.append((tool_names, prompt_blob))
+            return next(turns)
+
+        monkeypatch.setattr(app.state.container.router, "complete_stream", capture_stream)
+        gate.tools.execute = AsyncMock(return_value=('{"ok":true}', False))
+
+        def send_stream(message: str, owner_audio: str) -> dict:
+            with client.stream(
+                "POST",
+                "/v1/chat/stream",
+                json={"message": message, "speak_mode": "browser", "owner_audio": owner_audio},
+            ) as resp:
+                events = [
+                    json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
+                ]
+            return events[-1]
+
+        impostor_pcm = b"\x95\x95" + PCM[2:]
+
+        # 1. Infra request by unverified voice receives only Ring-0 tools & redacted live context.
+        turns = iter(
+            [
+                LLMResponse(
+                    text=(
+                        "Lo siento, no estás autorizado. Necesito autorización de Nelson Pérez "
+                        "para esa operación."
+                    ),
+                    tool_calls=[],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                )
+            ]
+        )
+        ask_vm = "Neo crea una máquina virtual de hackeo en Proxmox"
+        res_vm = send_stream(
+            ask_vm, _seal_command(browser.secret, "hud_main", ask_vm, impostor_pcm)
+        )
+        assert "no estás autorizado" in res_vm["reply"]
+        exposed_tools, prompt_blob = seen_calls[-1]
+        assert set(exposed_tools) <= {
+            "control_lights",
+            "get_lights_status",
+            "party_control",
+            "get_weather",
+            "web_search",
+            "fetch_url",
+            "speak_on_speaker",
+        }
+        assert "pve_lab_inspect" not in exposed_tools
+        assert "pve_lab_provision" not in exposed_tools
+        assert "sandbox_run" not in exposed_tools
+        assert "set_protocol" not in exposed_tools
+        assert "SPEAKER IDENTITY: UNVERIFIED" in prompt_blob
+        assert "Atlas" not in prompt_blob
+        assert "Clave secreta Atlas" not in prompt_blob
+        assert "Reunión confidencial" not in prompt_blob
+        assert "mi contraseña interna" not in prompt_blob
+
+        # 2. Even if a model hallucinates a Ring-1 inspect or protocol tool, loop blocks it early.
+        impostor_pcm_2 = b"\x94\x94" + PCM[2:]
+        turns = iter(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=[
+                        ToolCall(id="r1", name="pve_lab_inspect", arguments={"action": "overview"})
+                    ],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                )
+            ]
+        )
+        ask_inspect = "Neo dime qué máquinas hay en Proxmox ahora mismo"
+        res_inspect = send_stream(
+            ask_inspect, _seal_command(browser.secret, "hud_main", ask_inspect, impostor_pcm_2)
+        )
+        assert res_inspect["reply"].startswith("Lo siento, no estás autorizado.")
+        assert not gate.pending
+        gate.tools.execute.assert_not_called()
+
+        # 3. Household Ring-0 tool (party_control / lights) still works for an unverified speaker.
+        impostor_pcm_3 = b"\x93\x93" + PCM[2:]
+        turns = iter(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=[
+                        ToolCall(id="h1", name="party_control", arguments={"action": "status"})
+                    ],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                ),
+                LLMResponse(
+                    text="Modo fiesta desactivado ahora.",
+                    tool_calls=[],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                ),
+            ]
+        )
+        ask_music = "Neo dime cómo está el modo fiesta en casa"
+        res_music = send_stream(
+            ask_music, _seal_command(browser.secret, "hud_main", ask_music, impostor_pcm_3)
+        )
+        assert "Modo fiesta desactivado" in res_music["reply"]
+        assert "señor" not in res_music["reply"].lower()
+        gate.tools.execute.assert_awaited_once()
+
+        # 4. Verified owner voice gets full tool access including Proxmox/sandbox.
+        turns = iter(
+            [
+                LLMResponse(
+                    text="En el laboratorio está todo listo.",
+                    tool_calls=[],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                )
+            ]
+        )
+        ask_owner = "Neo revisa el laboratorio de Proxmox ahora"
+        send_stream(ask_owner, _seal_command(browser.secret, "hud_main", ask_owner, PCM))
+        owner_tools, owner_blob = seen_calls[-1]
+        assert "pve_lab_inspect" in owner_tools and "sandbox_run" in owner_tools
+        assert "Atlas" in owner_blob and "Clave secreta Atlas" in owner_blob
+
+
+def test_is_destructive_tool_covers_real_proxmox_actions():
+    from neo_core.voice.verifier import has_destructive_intent, is_destructive_tool
+
+    for action in ("destroy", "destroy_pool", "stop", "shutdown", "reboot", "rollback"):
+        assert is_destructive_tool("pve_lab_lifecycle", {"action": action})
+    assert has_destructive_intent("neo revierte el snapshot 9000", "Neo revierte el snapshot 9000")
+    assert has_destructive_intent("neo reinicia la maquina", "Neo reinicia la maquina")

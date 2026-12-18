@@ -63,6 +63,18 @@ _DIRECT = {
     "list_background_jobs",
 }
 _READ_ROUTINES = {"list", "preferences", "deliveries"}
+# Ring-0 household tools safe on unverified voice turns (home domotics, weather, web, speaker).
+_RING0_HOUSEHOLD_TOOLS: frozenset[str] = frozenset(
+    {
+        "control_lights",
+        "get_lights_status",
+        "party_control",
+        "get_weather",
+        "web_search",
+        "fetch_url",
+        "speak_on_speaker",
+    }
+)
 _VERBS = {
     "cancel": "cancelar",
     "pause": "pausar",
@@ -126,7 +138,7 @@ def protection(name: str, args: dict) -> str:
     if name in _DIRECT:
         return "direct"
     if name == "set_protocol":
-        return "owner" if args.get("name") == "clean_slate" else "direct"
+        return "owner" if args.get("name") in {"clean_slate", "private_server"} else "direct"
     if name == "manage_routine":
         return "direct" if action in _READ_ROUTINES else "session"
     if name in {"close_agenda_item", "cancel_background_job"}:
@@ -145,6 +157,11 @@ def protection(name: str, args: dict) -> str:
     if name == "awx_manage" and action == "wait_job":
         return "direct"
     return "owner"
+
+
+def is_ring0_tool(name: str) -> bool:
+    """Return True when a tool is permitted on unverified household voice turns."""
+    return name in _RING0_HOUSEHOLD_TOOLS
 
 
 def model_tools(tools: list[ToolDefinition]) -> list[ToolDefinition]:
@@ -317,6 +334,7 @@ def _action_phrase(p: Proposal, *, personal: bool = True, short_desc: str = "") 
         "pve_lab_provision": "aprovisionar recursos en el laboratorio",
         "pve_lab_lifecycle": "modificar máquinas del laboratorio",
         "awx_manage": "ejecutar cambios en AWX",
+        "set_protocol": "cambiar el protocolo del sistema",
     }
     return desc.get(p.tool, "realizar esta operación")
 
@@ -625,6 +643,14 @@ class Approvals:
     def _owner_name(self) -> str:
         return (self.cfg.user_name or "").strip() or "el propietario"
 
+    def unauthorized_turn_message(self, action: str = "esa operación") -> str:
+        """Return the JARVIS unauthorized refusal naming the owner and approved channels."""
+        return (
+            f"Lo siento, no estás autorizado. Necesito autorización de {self._owner_name()} "
+            f"para {action}. Puede autorizarlo con su voz verificada o desde el dispositivo "
+            "de autorización configurado."
+        )
+
     def _biometric_fallback_decision(
         self,
         proposals: list[Proposal],
@@ -641,11 +667,7 @@ class Approvals:
                 if len(proposals) > 1
                 else _action_phrase(p, personal=False, short_desc=short_desc)
             )
-            return Decision(
-                f"Lo siento, no estás autorizado. Necesito autorización de {self._owner_name()} "
-                f"para {action}. Puede autorizarlo con su voz verificada o desde el dispositivo "
-                "de autorización configurado."
-            )
+            return Decision(self.unauthorized_turn_message(action))
         action = (
             "ejecutar estas operaciones"
             if len(proposals) > 1

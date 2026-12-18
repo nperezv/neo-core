@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from neo_core.config import Settings
-from neo_core.core.approvals import Approvals, Origin, model_tools, protection
+from neo_core.core.approvals import Approvals, Origin, is_ring0_tool, model_tools, protection
 from neo_core.core.protocols import ProtocolManager
 from neo_core.db.store import InMemoryStore
 from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
@@ -67,6 +67,12 @@ def test_independent_gate_and_schema():
     assert protection("schedule_wake_up", {"days_of_week": [1]}) == "session"
     assert protection("control_lights", {}) == "direct"
     assert protection("set_protocol", {"name": "clean_slate", "confirmed": True}) == "owner"
+    assert protection("set_protocol", {"name": "private_server"}) == "owner"
+    assert protection("set_protocol", {"name": "sleep_mode"}) == "direct"
+    assert is_ring0_tool("control_lights") and is_ring0_tool("party_control")
+    assert is_ring0_tool("get_weather") and is_ring0_tool("web_search")
+    assert not is_ring0_tool("pve_lab_inspect") and not is_ring0_tool("sandbox_run")
+    assert not is_ring0_tool("set_protocol") and not is_ring0_tool("workspace_read")
     assert gate(telegram_allowed_user_ids="71,72").owner is None
     assert gate(telegram_allowed_user_ids="71,72", approval_telegram_user_id=71).owner == 71
     assert gate(approval_telegram_user_id=72).owner is None

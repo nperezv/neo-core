@@ -199,7 +199,13 @@ class VoiceTurn:
 
     def reconcile(self, text: str, *, personal: bool = True) -> str:
         body = self._join_opening(text)
-        if not personal or not self.title or not body.strip() or body.startswith(("~~~", "    ")):
+        if (
+            not personal
+            or self.speaker_unverified
+            or not self.title
+            or not body.strip()
+            or body.startswith(("~~~", "    "))
+        ):
             return body
         # Keep a single vocative, including a greeting already sent to the synthesizer.
         title = re.escape(self.title)

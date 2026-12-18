@@ -447,6 +447,19 @@ _DESTRUCTIVE_VERBS = frozenset(
         "reset",
         "restablece",
         "clean",
+        "reinicia",
+        "reiniciar",
+        "reinicies",
+        "revierte",
+        "revertir",
+        "reviertas",
+        "rollback",
+        "restaura",
+        "restaurar",
+        "cancela",
+        "cancelar",
+        "vacia",
+        "vaciar",
     }
 )
 _COMMAND_VETO_WORDS = frozenset({"cancela", "cancelar", "cancelo", "rechazo", "espera", "espere"})
@@ -494,9 +507,11 @@ def is_destructive_tool(name: str, args: dict) -> bool:
         return True
     if name == "pve_lab_lifecycle" and action in {
         "destroy",
+        "destroy_pool",
         "stop",
         "shutdown",
-        "rollback_snapshot",
+        "reboot",
+        "rollback",
     }:
         return True
     if name == "pve_lab_provision" and action in {"delete_inventory"}:

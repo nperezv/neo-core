@@ -14,7 +14,7 @@ from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
 from neo_core.config import Settings
-from neo_core.core.approvals import Approvals, Origin, model_tools, protection
+from neo_core.core.approvals import Approvals, Origin, is_ring0_tool, model_tools, protection
 from neo_core.core.conversation import Conversation, Intent
 from neo_core.core.incident_digest import spoken_incidents, summarize_events
 from neo_core.core.local_schedule import ScheduleContext
@@ -334,10 +334,23 @@ class NeoAgent:
         )
         static_prompt = build_static_system_prompt(self._settings)
         now = voice.now
-        live_ctx, agenda = await self._gather_live_context(
-            now, night_review=voice.intent.night_review
+        speaker_unverified = bool(
+            voice.speaker_unverified
+            or (biometric and biometric.attempted and not biometric.verified)
         )
-        interactive = channel != "background" and not private_mode
+        voice.speaker_unverified = speaker_unverified
+        live_ctx, agenda = await self._gather_live_context(
+            now, night_review=voice.intent.night_review and not speaker_unverified
+        )
+        if speaker_unverified:
+            live_ctx.pending_night_events = 0
+            live_ctx.pending_incident_groups = 0
+            live_ctx.night_summary = ""
+            live_ctx.unavailable_lights = None
+            live_ctx.pending_agenda_items = 0
+            live_ctx.active_project = None
+            agenda = []
+        interactive = channel != "background" and not private_mode and not speaker_unverified
         previous = {}
         if interactive:
             try:
@@ -357,7 +370,11 @@ class NeoAgent:
         )
         readings = TurnReadings(now, user_text)
 
-        start_project = (await self._store.project_session(session_id)).get("project")
+        start_project = (
+            None
+            if speaker_unverified
+            else (await self._store.project_session(session_id)).get("project")
+        )
         if start_project:
             slug = start_project["slug"]
             live_ctx.active_project = (
@@ -369,22 +386,28 @@ class NeoAgent:
         else:
             read_history_key = session_id
 
-        recent = self._tools.routines.recent(session_id, start_project)
+        recent = (
+            None if speaker_unverified else self._tools.routines.recent(session_id, start_project)
+        )
         if recent:
             live_ctx.extra_notes.append(f"Recent routine for follow-up edits: {recent}")
-        if self._tools.routines.has_offer(session_id, start_project):
+        if not speaker_unverified and self._tools.routines.has_offer(session_id, start_project):
             live_ctx.extra_notes.append(
                 "Pending one-time lighting and briefing suggestion. On acceptance use "
                 "propose manage_routine apply_suggestion. Do not save it yet."
             )
         schedule = None
         routine_turn = bool(_ROUTINE_TURN_RE.search(user_text))
-        if channel != "background" and (
-            routine_turn
-            or voice.intent.briefing
-            or voice.intent.night_review
-            or _PLANNING_RE.search(user_text)
-            or conversation.cue
+        if (
+            not speaker_unverified
+            and channel != "background"
+            and (
+                routine_turn
+                or voice.intent.briefing
+                or voice.intent.night_review
+                or _PLANNING_RE.search(user_text)
+                or conversation.cue
+            )
         ):
             try:
                 alarms = await self._store.list_wake_schedules(enabled_only=True)
@@ -396,9 +419,31 @@ class NeoAgent:
         live_ctx.extra_notes.append(conversation.guidance())
         if voice.guidance():
             live_ctx.extra_notes.append(voice.guidance())
-        live_block = build_live_context_block(self._settings, live_ctx, now=now)
+        if speaker_unverified:
+            live_ctx.extra_notes.append(
+                "SPEAKER IDENTITY: UNVERIFIED (Ring-0 household access ONLY). "
+                "Allowed without further verification: lighting (`control_lights`, "
+                "`get_lights_status`), `party_control`, weather (`get_weather`), public web "
+                "research (`web_search`, `fetch_url`), speaker announcements when explicitly "
+                "requested, direct mental math/homework help (never execute or propose a "
+                "sandbox), and general conversation. Do NOT address this speaker as "
+                f"«{self._settings.user_title}». NEVER inspect, list, plan specs for, or "
+                "discuss private infrastructure (Proxmox, VMs, LXC, AWX, servers, network), "
+                "sandbox execution, code/workspace files, protocols, routines/alarms/agenda, "
+                "memories, or private personal data. If the speaker asks for ANY operation or "
+                "inspection outside Ring-0, refuse immediately in the first turn—with NO tools "
+                "and NO confirmation question—using verbatim: "
+                f"«{self.approvals.unauthorized_turn_message()}»"
+            )
+        live_block = build_live_context_block(
+            self._settings, live_ctx, now=now, include_private=not speaker_unverified
+        )
 
-        history_rows = await self._store.get_recent_messages(read_history_key, limit=14)
+        history_rows = (
+            []
+            if speaker_unverified
+            else await self._store.get_recent_messages(read_history_key, limit=14)
+        )
         messages: list[ChatMessage] = [
             ChatMessage(role=row["role"], text=self._format_history_message(row))
             for row in history_rows
@@ -416,7 +461,12 @@ class NeoAgent:
         if not voice.allow_announcement:
             excluded.add("speak_on_speaker")
         tool_defs = model_tools(
-            [tool for tool in self._tools.definitions() if tool.name not in excluded]
+            [
+                tool
+                for tool in self._tools.definitions()
+                if tool.name not in excluded
+                and (not speaker_unverified or is_ring0_tool(tool.name))
+            ]
         )
         allowed = {t.name for t in tool_defs}
         tools_used: list[str] = []
@@ -490,7 +540,9 @@ class NeoAgent:
             protected = [
                 call
                 for call in resp.tool_calls
-                if call.name in allowed and protection(call.name, call.arguments) != "direct"
+                if (call.name in allowed or speaker_unverified)
+                and call.name not in excluded
+                and protection(call.name, call.arguments) != "direct"
             ]
             biometric_prepared: dict[str, tuple[dict, dict, str]] = {}
             if protected:
@@ -515,6 +567,11 @@ class NeoAgent:
                 for b_call, b_args, b_snap, b_label in authorized_batch:
                     biometric_prepared[b_call.id] = (b_args, b_snap, b_label)
                 biometric_used = True
+            if speaker_unverified and any(tc.name not in allowed for tc in resp.tool_calls):
+                voice.opening = ""
+                final_text = self.approvals.unauthorized_turn_message()
+                hold_speech = True
+                break
 
             messages.append(
                 ChatMessage(role="assistant", text=resp.text, tool_calls=resp.tool_calls)
@@ -597,10 +654,20 @@ class NeoAgent:
                 "Revise los últimos pasos ejecutados y dígame cómo desea continuar."
             )
 
-        end_project = (await self._store.project_session(session_id)).get("project")
+        end_project = (
+            None
+            if speaker_unverified
+            else (await self._store.project_session(session_id)).get("project")
+        )
         if not proposal:
             final_text = verified.render(final_text, tools_used)
-        if not proposal and voice.intent.night_review and not tools_used and not action_failed:
+        if (
+            not proposal
+            and not speaker_unverified
+            and voice.intent.night_review
+            and not tools_used
+            and not action_failed
+        ):
             final_text = conversation.verify_night_review(
                 final_text, live_ctx.night_summary, live_ctx.unavailable_lights
             )
@@ -619,10 +686,14 @@ class NeoAgent:
             switched=bool(
                 start_project and end_project and start_project["slug"] != end_project["slug"]
             ),
-            allow_cue=not (action_failed or verified.saved or voice.attempted or proposal)
+            allow_cue=not (
+                action_failed or verified.saved or voice.attempted or proposal or speaker_unverified
+            )
             and self._protocols.active_protocol == "standard",
         )
-        final_text = voice.reconcile(final_text, personal=not proposal and not verified.saved)
+        final_text = voice.reconcile(
+            final_text, personal=not proposal and not verified.saved and not speaker_unverified
+        )
         if (
             on_text_delta
             and not hold_speech

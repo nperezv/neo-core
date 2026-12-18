@@ -158,9 +158,10 @@ def build_static_system_prompt(settings: Settings) -> str:
         "`neo-lab-ed25519` credential yet, create it once (`create_credential` with "
         "`use_lab_ssh_key=true` after confirmation) and reuse its credential ID thereafter. "
         "Before creating/deleting AWX credentials, projects, inventories, hosts, or templates, "
-        "or launching/canceling jobs (`awx_manage`), show the exact plan and require explicit "
-        "server approval. For long runs, track progress with "
-        "`wait_job` inside `spawn_background_job` so notifications arrive upon completion.\n"
+        "or launching/canceling jobs (`awx_manage`), show the exact plan and invoke the exact tool "
+        "directly so the server enforces biometric or explicit confirmation—never ask a redundant "
+        "text-only '¿Confirma?' question when parameters are ready. For long runs, track progress "
+        "with `wait_job` inside `spawn_background_job` so notifications arrive upon completion.\n"
         "- For long-running autonomous tasks (deep multi-page research, full test suites, "
         "multi-file refactors), offer or launch `spawn_background_job` so the chat stays unblocked "
         "and notifications arrive automatically on completion.\n"
@@ -169,9 +170,12 @@ def build_static_system_prompt(settings: Settings) -> str:
         "and `vztmpl` appliances via `pve_lab_inspect` first: whenever a ready template exists "
         "(e.g., `debian12-ansible`), clone it with `clone` / `stack` so SSH + Python are ready "
         "out of the box; only fall back to raw `download_vztmpl` + `create_lxc` when no suitable "
-        "template exists. Suggest snapshots before destructive experiments, require confirmation "
-        "or `clean_slate` before destroying lab guests, and use `spawn_background_job` for "
-        "multi-node provisioning.\n"
+        "template exists. Suggest snapshots before destructive experiments, call `pve_lab_*` tools "
+        "directly when parameters or sensible defaults are clear instead of asking a text-only "
+        "'¿Confirma esa creación?' beforehand (the server enforces biometrics/approval cleanly; "
+        "ask first only when an OS/image is unsupported or target requirements are genuinely "
+        "ambiguous), require confirmation or `clean_slate` before destroying lab guests, and use "
+        "`spawn_background_job` for multi-node provisioning.\n"
         "- Report access_method_requested for each new LXC cleanly (`neo_lab_ed25519` managed "
         "SSH key—injected automatically by `create_lxc` without manual setup—plus "
         "`ssh_public_keys`, `provided_password`, or `generated_password`), clearly "
@@ -236,12 +240,12 @@ def build_live_context_block(
     context: LiveContext | None = None,
     *,
     now: datetime | None = None,
+    include_private: bool = True,
 ) -> str:
     """Format dynamic turn-by-turn state so the static system prompt remains cacheable."""
     ctx = context or LiveContext()
     tz = ZoneInfo(settings.timezone)
     current_dt = (now or datetime.now(tz)).astimezone(tz)
-    project_line = ctx.active_project or "none selected"
     quiet_label = "active" if ctx.quiet_hours_active else "inactive"
 
     lines = [
@@ -251,16 +255,23 @@ def build_live_context_block(
         f"Active protocol: {ctx.active_protocol}",
         f"Quiet hours: {quiet_label}",
         f"Detected presence: {ctx.presence}",
-        f"Active project: {project_line}",
         f"Current lighting: {ctx.lights_summary}",
-        f"Night events queued for morning briefing: {ctx.pending_night_events}",
-        f"Distinct night incident groups: {ctx.pending_incident_groups}",
-        f"External calendar configured: {bool(settings.ha_configured and settings.ha_calendars)}",
-        f"Configured travel routes (not estimates): {sorted(settings.travel_routes)}",
-        f"Pending agenda items: {ctx.pending_agenda_items}",
     ]
-    if ctx.night_summary:
-        lines.append(f"Queued reports (historical, not live status): {ctx.night_summary}")
+    if include_private:
+        project_line = ctx.active_project or "none selected"
+        has_ext_cal = bool(settings.ha_configured and settings.ha_calendars)
+        lines.extend(
+            [
+                f"Active project: {project_line}",
+                f"Night events queued for morning briefing: {ctx.pending_night_events}",
+                f"Distinct night incident groups: {ctx.pending_incident_groups}",
+                f"External calendar configured: {has_ext_cal}",
+                f"Configured travel routes (not estimates): {sorted(settings.travel_routes)}",
+                f"Pending agenda items: {ctx.pending_agenda_items}",
+            ]
+        )
+        if ctx.night_summary:
+            lines.append(f"Queued reports (historical, not live status): {ctx.night_summary}")
     if ctx.extra_notes:
         lines.append("Operational notes:")
         lines.extend(f"- {note}" for note in ctx.extra_notes)

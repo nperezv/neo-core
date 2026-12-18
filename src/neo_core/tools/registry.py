@@ -29,6 +29,7 @@ from neo_core.db.store import NeoStore
 from neo_core.llm.router import ToolDefinition
 from neo_core.tools.awx import AWXClient, audit_ansible_playbook, scaffold_awx_bundle
 from neo_core.tools.home_assistant import HomeAssistantClient
+from neo_core.tools.lab_missions import LabMissionManager
 from neo_core.tools.proxmox_lab import ProxmoxLabOrchestrator
 from neo_core.tools.watchdog import InfraWatchdog
 from neo_core.tools.weather import WMO_CODES, fetch_weather
@@ -134,6 +135,7 @@ class ToolRegistry:
         awx: AWXClient | None = None,
         jobs: BackgroundJobManager | None = None,
         pve_lab: ProxmoxLabOrchestrator | None = None,
+        lab_missions: LabMissionManager | None = None,
         speak: Callable[..., Awaitable[dict]] | None = None,
     ) -> None:
         self._settings = settings
@@ -149,6 +151,7 @@ class ToolRegistry:
         self._pve_lab = pve_lab or ProxmoxLabOrchestrator(
             settings, protocols, workshop=self._workshop
         )
+        self._lab_missions = lab_missions or LabMissionManager(settings, self._pve_lab)
         self._tz = ZoneInfo(settings.timezone)
         self.routines = Routines(settings, store)
         self.recent_deliveries: Callable[[], list[dict]] = lambda: []
@@ -1076,6 +1079,74 @@ class ToolRegistry:
                         "description": {"type": "string"},
                         "vmstate": {"type": "boolean"},
                         "confirmed": {"type": "boolean"},
+                    },
+                    "required": ["action"],
+                },
+            ),
+            ToolDefinition(
+                name="lab_ssh_exec",
+                description=(
+                    "Execute a non-interactive shell command over SSH inside a running guest "
+                    "strictly confined to the neo-lab pool (VMIDs 9000..9999) using the managed "
+                    "neo_lab_ed25519 key (never runs on production VMIDs 100..8999)."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "vmid": {"type": "integer", "minimum": 100},
+                        "command": {"type": "string"},
+                        "username": {"type": "string"},
+                        "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 600},
+                    },
+                    "required": ["vmid", "command"],
+                },
+            ),
+            ToolDefinition(
+                name="lab_docker_mission",
+                description=(
+                    "Manage an isolated Docker worker VM in neo-lab and ephemeral per-session "
+                    "Docker containers inside it (`status`, `bootstrap_worker`, `start_mission`, "
+                    "`exec_mission`, `fetch_and_import_image`, `close_mission`). Handles JS web "
+                    "tasks, non-CAPTCHA form downloads, and unpacking `.7z`/`.xz`/`.zip` images "
+                    "(e.g. Kali) directly into Proxmox storage; aborts cleanly on CAPTCHAs."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": [
+                                "status",
+                                "bootstrap_worker",
+                                "start_mission",
+                                "exec_mission",
+                                "fetch_and_import_image",
+                                "close_mission",
+                            ],
+                        },
+                        "name": {"type": "string"},
+                        "profile": {
+                            "type": "string",
+                            "enum": ["research", "download", "browser"],
+                        },
+                        "mission_id": {"type": "string"},
+                        "command": {"type": "string"},
+                        "url": {"type": "string"},
+                        "filename": {"type": "string"},
+                        "storage": {"type": "string"},
+                        "browser_form": {
+                            "type": "object",
+                            "properties": {
+                                "fields": {"type": "object"},
+                                "submit_selector": {"type": "string"},
+                                "download_selector": {"type": "string"},
+                            },
+                        },
+                        "install_browser": {"type": "boolean"},
+                        "keep_mission": {"type": "boolean"},
+                        "all_missions": {"type": "boolean"},
+                        "shutdown_worker": {"type": "boolean"},
+                        "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 600},
                     },
                     "required": ["action"],
                 },
@@ -2132,5 +2203,48 @@ class ToolRegistry:
                     confirmed=bool(args.get("confirmed", False))
                 )
             raise ValueError(f"Unsupported pve_lab_lifecycle action: {act!r}")
+
+        if name == "lab_ssh_exec":
+            return await self._pve_lab.ssh_exec(
+                int(args["vmid"]),
+                str(args["command"]),
+                username=str(args.get("username", "")),
+                timeout_seconds=args.get("timeout_seconds"),
+            )
+
+        if name == "lab_docker_mission":
+            act = args["action"]
+            if act == "status":
+                return await self._lab_missions.status()
+            if act == "bootstrap_worker":
+                return await self._lab_missions.bootstrap_worker(
+                    install_browser=bool(args.get("install_browser", False))
+                )
+            if act == "start_mission":
+                return await self._lab_missions.start_mission(
+                    name=str(args.get("name") or "session"),
+                    profile=str(args.get("profile") or "research"),
+                )
+            if act == "exec_mission":
+                return await self._lab_missions.exec_mission(
+                    mission_id=str(args["mission_id"]),
+                    command=str(args["command"]),
+                    timeout_seconds=int(args.get("timeout_seconds", 180)),
+                )
+            if act == "fetch_and_import_image":
+                return await self._lab_missions.fetch_and_import_image(
+                    url=str(args["url"]),
+                    filename=str(args.get("filename", "")),
+                    storage=str(args.get("storage") or "local"),
+                    browser_form=args.get("browser_form"),
+                    keep_mission=bool(args.get("keep_mission", False)),
+                )
+            if act == "close_mission":
+                return await self._lab_missions.close_mission(
+                    mission_id=str(args.get("mission_id", "")),
+                    all_missions=bool(args.get("all_missions", False)),
+                    shutdown_worker=bool(args.get("shutdown_worker", False)),
+                )
+            raise ValueError(f"Unsupported lab_docker_mission action: {act!r}")
 
         raise ValueError(f"Unknown tool: {name!r}")

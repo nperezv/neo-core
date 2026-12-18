@@ -168,6 +168,8 @@ def protection(name: str, args: dict) -> str:
         return "direct"
     if name == "awx_manage" and action == "wait_job":
         return "direct"
+    if name == "lab_docker_mission" and action == "status":
+        return "direct"
     return "owner"
 
 
@@ -347,6 +349,20 @@ def _action_phrase(p: Proposal, *, personal: bool = True, short_desc: str = "") 
         }
         if action in lifecycle_desc:
             return lifecycle_desc[action]
+    if p.tool == "lab_docker_mission":
+        try:
+            action = json.loads(p.arguments).get("action")
+        except Exception:
+            action = ""
+        mission_desc = {
+            "bootstrap_worker": "preparar la máquina worker de contenedores del laboratorio",
+            "start_mission": "iniciar un contenedor efímero de trabajo en el laboratorio",
+            "exec_mission": "ejecutar comandos dentro del contenedor efímero",
+            "fetch_and_import_image": "descargar e importar la imagen a Proxmox",
+            "close_mission": "cerrar y destruir el contenedor efímero del laboratorio",
+        }
+        if action in mission_desc:
+            return mission_desc[action]
     desc = {
         "sandbox_run": "ejecutar la prueba en el entorno aislado",
         "workspace_delete": "eliminar el archivo indicado",
@@ -360,6 +376,8 @@ def _action_phrase(p: Proposal, *, personal: bool = True, short_desc: str = "") 
         "close_agenda_item": "cerrar ese elemento de la agenda",
         "pve_lab_provision": "aprovisionar recursos en el laboratorio",
         "pve_lab_lifecycle": "modificar máquinas del laboratorio",
+        "lab_ssh_exec": "ejecutar comandos por SSH en el laboratorio",
+        "lab_docker_mission": "operar contenedores efímeros en el laboratorio",
         "awx_manage": "ejecutar cambios en AWX",
         "set_protocol": "cambiar el protocolo del sistema",
     }

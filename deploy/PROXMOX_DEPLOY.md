@@ -100,15 +100,29 @@ Abre en tu navegador:
 
 ## Ampliación de disco y mantenimiento de invitados fuera de `neo-lab` (opcional)
 
-Por seguridad, `neo-lab@pve` solo puede operar dentro del pool `neo-lab` (`9000..9999`). Si quieres permitir que NEO amplíe el disco o ajuste recursos de contenedores/VMs puntuales fuera del pool (por ejemplo CT `106`, `pmadinf-neo01`), ejecuta en el host Proxmox (`root@pve`):
+Por seguridad, `neo-lab@pve` solo puede operar dentro del pool `neo-lab` (`9000..9999`). Si quieres permitir que NEO amplíe el disco o ajuste recursos de contenedores/VMs puntuales fuera del pool (por ejemplo CT `104`, `pmadinf-neo01`), ejecuta en el host Proxmox (`root@pve`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nperezv/neo-core/main/deploy/proxmox/enable-managed-guest-acl.sh -o /tmp/enable-managed-guest-acl.sh
-bash /tmp/enable-managed-guest-acl.sh 106
+bash /tmp/enable-managed-guest-acl.sh 104
 ```
 
-Esto crea roles mínimos sin `VM.Allocate` (el borrado y conversión a plantilla siguen bloqueados tanto en Proxmox como en NEO) y luego añade en `/opt/neo-core/.env` del CT `106`:
+Esto crea roles mínimos sin `VM.Allocate` (el borrado y conversión a plantilla siguen bloqueados tanto en Proxmox como en NEO) y luego añade en `/opt/neo-core/.env` del CT `104`:
 
 ```env
-NEO_PVE_MANAGED_VMIDS=106
+NEO_PVE_MANAGED_VMIDS=104
 ```
+
+---
+
+## Aislamiento de red (VLAN recomendada para `neo-lab` y Docker Worker)
+
+Por defecto, `neo-lab` arranca sobre `NEO_PVE_LAB_BRIDGE=vmbr0` (sin tag VLAN). Para aislar las descargas de Internet, contenedores efímeros Docker y pruebas de pentesting respecto a tu red doméstica (`10.100.30.0/24`):
+
+1. **En Proxmox:** asegúrate de que `vmbr0` tenga marcado **VLAN aware** (o usa un bridge separado como `vmbr1`).
+2. **En OPNsense:** crea una interfaz VLAN dedicada (por ejemplo `VLAN 40`, subred `10.100.40.0/24` con DHCP activado) y aplica en ese orden:
+   - **Pass** desde `10.100.30.106` (`pmadinf-neo01`) hacia `10.100.40.0/24` puerto TCP **`22`** (SSH confinado de NEO).
+   - **Pass** desde `10.100.30.101` (`Proxmox`) hacia `10.100.40.0/24` puerto TCP **`8877`** (importación temporal de imágenes `.qcow2`/`.iso` al almacenamiento `local`).
+   - **Block** desde `10.100.40.0/24` hacia **RFC1918** (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) para impedir acceso lateral a LAN/Proxmox/HA/AWX (permitiendo DNS/DHCP hacia su propia puerta `10.100.40.1`).
+   - **Pass** desde `10.100.40.0/24` hacia **Any** (solo Internet).
+3. **En `/opt/neo-core/.env`:** define `NEO_PVE_LAB_BRIDGE=vmbr0` y `NEO_PVE_LAB_VLAN_TAG=40`.

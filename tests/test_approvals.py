@@ -301,3 +301,45 @@ def test_pve_lifecycle_protection_destructive_flags_and_action_phrases():
             [proposal], BiometricTurn(attempted=True, verified=False, reason="mismatch")
         )
         assert phrase in decision.message
+
+
+def test_lab_ssh_and_docker_mission_security_boundaries():
+    assert not is_ring0_tool("lab_ssh_exec")
+    assert not is_ring0_tool("lab_docker_mission")
+    assert protection("lab_ssh_exec", {"vmid": 9001, "command": "uptime"}) == "owner"
+    assert protection("lab_docker_mission", {"action": "status"}) == "direct"
+    for act in ("bootstrap_worker", "start_mission", "exec_mission", "fetch_and_import_image"):
+        assert protection("lab_docker_mission", {"action": act}) == "owner"
+        assert not is_destructive_tool("lab_docker_mission", {"action": act})
+
+    assert protection("lab_docker_mission", {"action": "close_mission"}) == "owner"
+    assert not is_destructive_tool("lab_docker_mission", {"action": "close_mission"})
+    assert is_destructive_tool(
+        "lab_docker_mission", {"action": "close_mission", "shutdown_worker": True}
+    )
+
+    ssh_prop = Proposal(
+        "k1",
+        HUD,
+        9e9,
+        "voice",
+        "lab_ssh_exec",
+        json.dumps({"vmid": 9001, "command": "ls"}),
+        {},
+        "lbl",
+        "owner",
+    )
+    assert _action_phrase(ssh_prop, personal=False) == "ejecutar comandos por SSH en el laboratorio"
+
+    dl_prop = Proposal(
+        "k2",
+        HUD,
+        9e9,
+        "voice",
+        "lab_docker_mission",
+        json.dumps({"action": "fetch_and_import_image", "url": "https://example.org/kali.7z"}),
+        {},
+        "lbl",
+        "owner",
+    )
+    assert _action_phrase(dl_prop, personal=False) == "descargar e importar la imagen a Proxmox"

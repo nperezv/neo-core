@@ -236,6 +236,14 @@ class Settings(BaseSettings):
     pve_lab_ssh_public_key: str = ""
     lab_secrets_dir: str = ""
     pve_managed_vmids: str = ""
+    pve_lab_bridge: str = "vmbr0"
+    pve_lab_vlan_tag: int | None = Field(default=None, ge=1, le=4094)
+    pve_lab_worker_name: str = "docker-worker"
+    pve_lab_worker_memory_mb: int = Field(default=2048, ge=512, le=16384)
+    pve_lab_worker_disk_gb: int = Field(default=40, ge=16, le=200)
+    pve_lab_worker_http_port: int = Field(default=8877, ge=1024, le=65535)
+    pve_lab_worker_browser_image: str = "mcr.microsoft.com/playwright/python:v1.50.0-noble"
+    pve_lab_ssh_timeout_seconds: int = Field(default=120, ge=5, le=600)
 
     # Optional OPNsense Read-Only DHCP/ARP Lookup (fallback IP discovery for Cloud-Init VMs)
     opnsense_url: str = ""
@@ -261,6 +269,13 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_tts_pitch(cls, value: str) -> str:
         return normalize_tts_pitch(str(value))
+
+    @field_validator("pve_lab_vlan_tag", mode="before")
+    @classmethod
+    def _validate_optional_vlan(cls, value: object) -> int | None:
+        if value is None or str(value).strip() == "":
+            return None
+        return int(str(value).strip())
 
     @property
     def resolved_provider(self) -> Literal["anthropic", "openai"]:

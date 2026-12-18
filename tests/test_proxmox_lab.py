@@ -84,6 +84,7 @@ class _FakePVEBackend:
         self.accepted_auth_headers: set[str] = {"PVEAPIToken=neo-lab@pve!lab=secret"}
         self.auth_calls: list[tuple[str, str, str]] = []
         self.qemu_create_calls: list[dict[str, Any]] = []
+        self.download_url_calls: list[dict[str, Any]] = []
         self.resize_calls: list[dict[str, Any]] = []
         self.config_calls: list[dict[str, Any]] = []
         self.lxc_create_calls: list[dict[str, Any]] = []
@@ -162,14 +163,15 @@ class _FakePVEBackend:
                     item["status"] = "running"
             return httpx.Response(200, json={"data": self._next_upid("start")})
 
-        if method == "POST" and path.endswith("/status/stop"):
+        if method == "POST" and path.endswith(("/status/stop", "/status/shutdown")):
             vmid = int(path.split("/")[6])
             if vmid in self.pool_members:
                 self.pool_members[vmid]["status"] = "stopped"
             for item in self.resources:
                 if item.get("vmid") == vmid:
                     item["status"] = "stopped"
-            return httpx.Response(200, json={"data": self._next_upid("stop")})
+            tag = "shutdown" if path.endswith("/status/shutdown") else "stop"
+            return httpx.Response(200, json={"data": self._next_upid(tag)})
 
         if method == "GET" and path.endswith("/status/current"):
             vmid = int(path.split("/")[6])
@@ -242,7 +244,9 @@ class _FakePVEBackend:
 
         if method == "POST" and path == "/api2/json/nodes/pve01/storage/local/download-url":
             body = dict(httpx.QueryParams(request.content.decode()))
-            self.import_items.append(
+            self.download_url_calls.append(body)
+            target_bucket = self.iso_items if body.get("content") == "iso" else self.import_items
+            target_bucket.append(
                 {
                     "volid": f"local:{body['content']}/{body['filename']}",
                     "size": 450 * 1024 * 1024,
@@ -265,8 +269,17 @@ class _FakePVEBackend:
             self.resources.append(guest)
             self.pool_members[newid] = dict(guest)
             self.snapshots[newid] = []
+            net0_req = body.get("net0", "bridge=vmbr0")
+            net0_mac = (
+                net0_req.replace("model=virtio", f"virtio=BC:24:11:00:90:{newid % 100:02X}")
+                if "model=virtio" in net0_req
+                else net0_req
+            )
             self.vm_configs[newid] = {
-                "net0": f"virtio=BC:24:11:00:90:{newid % 100:02X},bridge=vmbr0"
+                "net0": net0_mac,
+                "ciuser": body.get("ciuser", "debian"),
+                "cores": int(body.get("cores", 2)),
+                "memory": int(body.get("memory", 2048)),
             }
             return httpx.Response(200, json={"data": self._next_upid("createvm")})
 
@@ -1147,3 +1160,120 @@ async def test_pve_lab_lifecycle_resize_update_resources_delete_snapshot_and_man
             await orch_optin.destroy_guest(106, confirmed=True)
         with pytest.raises(PermissionError, match="outside isolated lab range"):
             await orch_optin.convert_to_template(106, confirmed=True)
+
+
+@pytest.mark.asyncio
+async def test_confined_lab_ssh_exec_vlan_defaults_and_worker_import_guards(
+    tmp_path: Path,
+) -> None:
+    backend = _FakePVEBackend()
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir(parents=True)
+    priv_key = secrets_dir / "neo_lab_ed25519"
+    pub_key = secrets_dir / "neo_lab_ed25519.pub"
+    priv_key.write_text("PRIVATE-TEST-KEY", encoding="utf-8")
+    pub_key.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey neo@lab\n", encoding="utf-8")
+
+    backend.pool_members[9001] = {
+        "type": "qemu",
+        "vmid": 9001,
+        "name": "neo-lab-box1",
+        "node": "pve01",
+        "status": "running",
+        "template": 0,
+    }
+    backend.resources.append(dict(backend.pool_members[9001]))
+    backend.vm_configs[9001] = {"ciuser": "debian"}
+
+    ssh_calls: list[tuple[list[str], str, float]] = []
+
+    async def fake_ssh(argv: list[str], stdin_data: bytes, timeout: float) -> tuple[int, str, str]:
+        ssh_calls.append((argv, stdin_data.decode("utf-8"), timeout))
+        return 0, f"using key {priv_key} -> OK_HOST", ""
+
+    cfg = Settings(
+        _env_file=None,
+        llm_api_key="sk-ant-test",
+        ha_token="",
+        workspace_root=str(tmp_path / "ws"),
+        lab_secrets_dir=str(secrets_dir),
+        pve_url="https://10.100.30.101:8006",
+        pve_lab_token_id="neo-lab@pve!lab",
+        pve_lab_token_secret="secret",
+        pve_lab_pool="neo-lab",
+        pve_lab_vmid_min=9000,
+        pve_lab_vmid_max=9999,
+        pve_managed_vmids="106",
+        pve_lab_bridge="vmbr1",
+        pve_lab_vlan_tag="40",
+    )
+    protocols = ProtocolManager()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg,
+            protocols,
+            workshop=WorkspaceWorkshop(cfg),
+            client=client,
+            ssh_runner=fake_ssh,
+            task_poll_interval=0.01,
+        )
+        registry = ToolRegistry(cfg, InMemoryStore(), protocols, pve_lab=orch)
+
+        # Even if VMID 106 is in NEO_PVE_MANAGED_VMIDS, lab_ssh_exec MUST forbid non-lab VMIDs.
+        _, err = await registry.execute(
+            "lab_ssh_exec",
+            {"vmid": 106, "command": "id"},
+            session_id="s1",
+            model_used="test",
+        )
+        assert err
+
+        # Valid confined lab SSH uses managed key, resolves ciuser + live IP, and redacts key path.
+        raw, err = await registry.execute(
+            "lab_ssh_exec",
+            {"vmid": 9001, "command": "uname -a", "timeout_seconds": 30},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        res = json.loads(raw)
+        assert res["ok"] is True
+        assert res["username"] == "debian"
+        assert res["host"] == "10.100.50.11"
+        assert "<lab-ssh-key>" in res["stdout"]
+        assert str(priv_key) not in res["stdout"]
+        argv, sent_cmd, timeout = ssh_calls[-1]
+        assert str(priv_key) in argv
+        assert "debian@10.100.50.11" in argv
+        assert sent_cmd == "uname -a"
+        assert timeout == 30.0
+
+        # Network defaults (bridge=vmbr1, vlan_tag=40) flow into new lab LXC and Cloud VMs.
+        backend.vztmpl_items.append(
+            {"volid": "local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst"}
+        )
+        lxc_res = await orch.create_lxc(
+            "vlan-ct", "local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst", wait_seconds=0
+        )
+        assert lxc_res["vmid"] >= 9000
+        assert "bridge=vmbr1" in backend.lxc_create_calls[0]["net0"]
+        assert "tag=40" in backend.lxc_create_calls[0]["net0"]
+
+        # Known hosts file entry for 10.100.50.11 is evicted when 9001 is destroyed.
+        kh_file = secrets_dir / "neo_lab_known_hosts"
+        kh_file.write_text(
+            "10.100.50.11 ssh-ed25519 AAAA\n10.100.50.99 ssh-ed25519 BBBB\n", encoding="utf-8"
+        )
+        await orch.destroy_guest(9001, confirmed=True)
+        remaining_kh = kh_file.read_text(encoding="utf-8")
+        assert "10.100.50.11" not in remaining_kh
+        assert "10.100.50.99" in remaining_kh
+
+        # Worker import guard rejects arbitrary external or wrong-host HTTP URLs.
+        with pytest.raises(PermissionError, match="running neo-lab worker IP"):
+            await orch.import_from_lab_worker(
+                source_vmid=lxc_res["vmid"],
+                url="http://169.254.169.254/latest/meta-data.qcow2",
+                filename="bad.qcow2",
+                content_type="import",
+            )

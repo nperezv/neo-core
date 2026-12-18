@@ -518,6 +518,8 @@ def is_destructive_tool(name: str, args: dict) -> bool:
         return True
     if name == "pve_lab_provision" and action in {"delete_inventory"}:
         return True
+    if name == "lab_docker_mission" and action == "close_mission" and args.get("shutdown_worker"):
+        return True
     if name == "awx_manage" and action in {
         "delete_inventory",
         "delete_host",

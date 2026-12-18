@@ -66,21 +66,21 @@
 
 ---
 
-### Bloque A — Administración integral de Proxmox y laboratorio con red aislada *(en curso)*
+### Bloque A — Administración integral de Proxmox y laboratorio con red aislada *(implementado)*
 - [x] Visibilidad de clúster completo en solo lectura (Anillo 1 vía `PVEAuditor` / `pve_lab_inspect` `cluster_guests` y `guest_detail` para VMs/LXC `100–9999`, ISOs y configuración de discos).
 - [x] Ampliación de ciclo de vida Proxmox bajo autorización `owner`: ampliación de discos (`resize_disk`), ajuste de CPU/RAM/arranque (`update_resources`), borrado de instantáneas (`delete_snapshot`) y lista blanca opcional `NEO_PVE_MANAGED_VMIDS` para mantenimiento no destructivo fuera de `neo-lab`.
-- [ ] Ejecución remota SSH confinada al laboratorio + VM/LXC Linux Staging en VLAN aislada para descargas de Internet, descompresión `.7z` (Kali) e importación a Proxmox + plantilla Windows opcional para apps/impresión Windows.
+- [x] Ejecución remota SSH confinada al laboratorio (`lab_ssh_exec`, `neo_lab_ed25519` solo en `9000..9999`) + **1 VM Worker Docker en `neo-lab`** (`40 GB` disco, `2 GB` RAM por defecto bajo demanda, red configurable por `NEO_PVE_LAB_BRIDGE`/`NEO_PVE_LAB_VLAN_TAG`) + motor de **contenedores Docker efímeros por misión/sesión** (`start_mission`, `exec_mission`, `fetch_and_import_image`, `close_mission`) para navegación JS/formularios sin CAPTCHA y descarga+descompresión `.7z`/`.tar.xz` (Kali/ISOs) con importación directa a Proxmox. *(Plantilla Windows aparcada; pendiente cierre de VLAN aislada en OPNsense y prueba en vivo.)*
 
 ---
 
-### Bloque B — Taller de entregables, imágenes, impresión y hogar ampliado *(siguiente)*
-- [ ] Flujo de entregables por etapas: búsqueda de imágenes (`SearXNG`) + selección visual con Claude Vision + previsualización en HUD / envío por Telegram (`sendPhoto` / `sendDocument`) + generación de `PDF` en carpeta compartida de revisión + impresión bajo confirmación (`CUPS`/IPP o puente Windows).
+### Bloque B — Taller de entregables, imágenes, impresión Wi-Fi y hogar ampliado *(siguiente)*
+- [ ] Flujo de entregables por etapas: búsqueda de imágenes (`SearXNG`) + selección visual con Claude Vision + previsualización en HUD / envío por Telegram (`sendPhoto` / `sendDocument`) + generación de `PDF` en carpeta compartida de revisión + impresión directa por Wi-Fi bajo confirmación (**IPP/CUPS**).
 - [ ] Música en Anillo 0 con **YouTube Music** (vía **Music Assistant** en Home Assistant) y nuevas entidades de domótica (`climate` / TV).
 
 ---
 
 ## Fase 3 — Mark III: Comunicación Segura (Correos y Mensajes)
-- [ ] Lector de bandeja entrante (Gmail API o IMAP) con clasificación de urgencia y resumen en el briefing matinal.
+- [ ] Lector de bandeja entrante bajo demanda (Gmail API o IMAP) sin lectura pasiva en segundo plano, con clasificación de urgencia y análisis opcional de enlaces/adjuntos en contenedor Docker efímero destruido al terminar la sesión.
 - [ ] Flujo blindado en código de 2 pasos: `create_draft` -> lectura/muestra obligatoria al usuario -> `approve_and_send` tras confirmación explícita.
 - [ ] Integración opcional con mensajería externa bajo la misma regla de lectura previa.
 

@@ -7,8 +7,11 @@ import ipaddress
 import logging
 import re
 import secrets
+import shutil
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 import yaml
@@ -26,7 +29,9 @@ _IMPORT_VOL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*:import/[a-zA-Z0-9._-]+
 _TPL_FILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]+$")
 _MAC_RE = re.compile(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
 _DISK_NAME_RE = re.compile(r"^(?:rootfs|scsi\d+|virtio\d+|sata\d+|ide\d+|efidisk\d+|mp\d+)$")
+_SSH_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 _PRIMARY_QEMU_DISKS: tuple[str, ...] = ("scsi0", "virtio0", "sata0", "ide0")
+_MAX_SSH_OUTPUT_CHARS = 24000
 _POWER_ACTIONS: frozenset[str] = frozenset({"start", "shutdown", "stop", "reboot"})
 logger = logging.getLogger(__name__)
 
@@ -158,6 +163,8 @@ class ProxmoxLabOrchestrator:
         workshop: WorkspaceWorkshop | None = None,
         client: httpx.AsyncClient | None = None,
         opnsense_client: httpx.AsyncClient | None = None,
+        ssh_runner: Callable[[list[str], bytes, float], Awaitable[tuple[int, str, str]]]
+        | None = None,
         task_poll_interval: float = 1.0,
     ) -> None:
         self._settings = settings
@@ -165,6 +172,7 @@ class ProxmoxLabOrchestrator:
         self._workshop = workshop or WorkspaceWorkshop(settings)
         self._external_client = client
         self._opnsense_client = opnsense_client
+        self._ssh_runner = ssh_runner
         self._poll_interval = max(0.01, float(task_poll_interval))
 
     def with_workshop(self, workshop: WorkspaceWorkshop) -> ProxmoxLabOrchestrator:
@@ -174,6 +182,7 @@ class ProxmoxLabOrchestrator:
             workshop=workshop,
             client=self._external_client,
             opnsense_client=self._opnsense_client,
+            ssh_runner=self._ssh_runner,
             task_poll_interval=self._poll_interval,
         )
 
@@ -1148,13 +1157,17 @@ class ProxmoxLabOrchestrator:
             if pub_key:
                 cfg_updates["sshkeys"] = quote(pub_key, safe="")
         if kind == "lxc" and (
-            bridge.strip() or ip.strip() or gateway.strip() or vlan_tag is not None
+            bridge.strip()
+            or ip.strip()
+            or gateway.strip()
+            or vlan_tag is not None
+            or self._settings.pve_lab_vlan_tag is not None
         ):
             cfg_updates["net0"] = self._build_lxc_net0(
-                bridge=bridge.strip() or "vmbr0",
+                bridge=bridge.strip() or self._settings.pve_lab_bridge.strip() or "vmbr0",
                 ip=ip.strip() or "dhcp",
                 gateway=gateway,
-                vlan_tag=vlan_tag,
+                vlan_tag=self._settings.pve_lab_vlan_tag if vlan_tag is None else vlan_tag,
             )
 
         if cfg_updates:
@@ -1451,7 +1464,12 @@ class ProxmoxLabOrchestrator:
                 "GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/status/current"
             )
             status = str((current or {}).get("status") or status)
+        known_ips: list[str] = []
         if status == "running":
+            try:
+                known_ips = (await self.get_guest_interfaces(int(vmid))).get("ipv4") or []
+            except Exception:
+                known_ips = []
             stop_upid = await self._request(
                 "POST", f"/nodes/{node_q}/{kind}/{int(vmid)}/status/stop"
             )
@@ -1462,6 +1480,8 @@ class ProxmoxLabOrchestrator:
             params={"purge": 1, "destroy-unreferenced-disks": 1},
         )
         await self.wait_task(node, str(del_upid or ""))
+        if known_ips:
+            self._forget_known_host_ips(known_ips)
         return {"ok": True, "destroyed_vmid": int(vmid), "name": name, "type": kind}
 
     async def destroy_pool(self, *, confirmed: bool = False) -> dict[str, Any]:
@@ -1609,7 +1629,7 @@ class ProxmoxLabOrchestrator:
         cores: int = 2,
         memory_mb: int = 1024,
         swap_mb: int = 512,
-        bridge: str = "vmbr0",
+        bridge: str = "",
         ip: str = "dhcp",
         gateway: str = "",
         vlan_tag: int | None = None,
@@ -1633,10 +1653,10 @@ class ProxmoxLabOrchestrator:
             raise ValueError(f"Invalid rootfs_storage: {rootfs_storage!r}")
 
         net0 = self._build_lxc_net0(
-            bridge=bridge,
+            bridge=bridge.strip() or self._settings.pve_lab_bridge.strip() or "vmbr0",
             ip=ip,
             gateway=gateway,
-            vlan_tag=vlan_tag,
+            vlan_tag=self._settings.pve_lab_vlan_tag if vlan_tag is None else vlan_tag,
         )
 
         resources = await self._request("GET", "/cluster/resources") or []
@@ -1729,7 +1749,7 @@ class ProxmoxLabOrchestrator:
         disk_gb: int = 12,
         cores: int = 2,
         memory_mb: int = 2048,
-        bridge: str = "vmbr0",
+        bridge: str = "",
         vlan_tag: int | None = None,
         ipconfig0: str = "ip=dhcp",
         ciuser: str = "",
@@ -1744,7 +1764,7 @@ class ProxmoxLabOrchestrator:
         clean_storage = storage.strip() or "local-lvm"
         if not _STORAGE_RE.fullmatch(clean_storage):
             raise ValueError(f"Invalid VM disk storage: {storage!r}")
-        clean_bridge = bridge.strip() or "vmbr0"
+        clean_bridge = bridge.strip() or self._settings.pve_lab_bridge.strip() or "vmbr0"
         if not _STORAGE_RE.fullmatch(clean_bridge):
             raise ValueError(f"Invalid network bridge name: {bridge!r}")
 
@@ -1792,9 +1812,10 @@ class ProxmoxLabOrchestrator:
         effective_user = ciuser.strip() or (spec["ciuser"] if spec else "debian")
         effective_ipcfg = ipconfig0.strip() or "ip=dhcp"
 
+        effective_vlan = self._settings.pve_lab_vlan_tag if vlan_tag is None else vlan_tag
         net0 = f"model=virtio,bridge={clean_bridge}"
-        if vlan_tag is not None:
-            tag_val = int(vlan_tag)
+        if effective_vlan is not None:
+            tag_val = int(effective_vlan)
             if tag_val < 1 or tag_val > 4094:
                 raise ValueError("vlan_tag must be between 1 and 4094.")
             net0 += f",tag={tag_val}"
@@ -1912,7 +1933,7 @@ class ProxmoxLabOrchestrator:
                     disk_gb=int(spec.get("disk_gb", 8)),
                     cores=int(spec.get("cores", 2)),
                     memory_mb=int(spec.get("memory_mb", 1024)),
-                    bridge=str(spec.get("bridge", "vmbr0")),
+                    bridge=str(spec.get("bridge", "")),
                     ip=str(spec.get("ip", "dhcp")),
                     gateway=str(spec.get("gateway", "")),
                     vlan_tag=spec.get("vlan_tag"),
@@ -1933,7 +1954,7 @@ class ProxmoxLabOrchestrator:
                     disk_gb=int(spec.get("disk_gb", 12)),
                     cores=int(spec.get("cores", 2)),
                     memory_mb=int(spec.get("memory_mb", 2048)),
-                    bridge=str(spec.get("bridge", "vmbr0")),
+                    bridge=str(spec.get("bridge", "")),
                     vlan_tag=spec.get("vlan_tag"),
                     ipconfig0=str(spec.get("ipconfig0", "ip=dhcp")),
                     ciuser=str(spec.get("ciuser", "")),
@@ -1971,3 +1992,195 @@ class ProxmoxLabOrchestrator:
             require_ready=start,
         )
         return {"ok": inv["ok"], "lab_name": lab_name, "created": created, "inventory": inv}
+
+    def _lab_known_hosts_path(self) -> Path:
+        return self._workshop._lab_secrets_dir() / "neo_lab_known_hosts"
+
+    def _forget_known_host_ips(self, ips: list[str]) -> None:
+        kh = self._lab_known_hosts_path()
+        if not kh.exists() or not ips:
+            return
+        targets = {ip.strip() for ip in ips if ip.strip()}
+        try:
+            lines = kh.read_text(encoding="utf-8", errors="replace").splitlines()
+            kept = [
+                line
+                for line in lines
+                if not any(line.startswith(f"{ip} ") or line.startswith(f"{ip},") for ip in targets)
+            ]
+            kh.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+        except OSError:
+            pass
+
+    @staticmethod
+    async def _default_ssh_runner(
+        argv: list[str], stdin_data: bytes, timeout: float
+    ) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            raw_out, raw_err = await asyncio.wait_for(proc.communicate(stdin_data), timeout=timeout)
+        except TimeoutError as exc:
+            proc.kill()
+            await proc.wait()
+            raise TimeoutError(f"SSH command timed out after {timeout:.0f}s.") from exc
+        return (
+            int(proc.returncode or 0),
+            raw_out.decode("utf-8", errors="replace"),
+            raw_err.decode("utf-8", errors="replace"),
+        )
+
+    async def ssh_exec(
+        self,
+        vmid: int,
+        command: str,
+        *,
+        username: str = "",
+        timeout_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Run a remote command over SSH against a running guest confined to neo-lab."""
+        clean_cmd = command.strip()
+        if not clean_cmd:
+            raise ValueError("SSH command must not be empty.")
+        kind, node, name, status = await self._require_confined_guest(int(vmid))
+        if status != "running":
+            raise RuntimeError(f"Lab guest VMID {int(vmid)} ({name}) is {status}; start it first.")
+        ifaces = await self.get_guest_interfaces(int(vmid))
+        ips = ifaces.get("ipv4") or []
+        if not ips:
+            raise RuntimeError(f"Lab guest VMID {int(vmid)} ({name}) has no active IPv4 yet.")
+        target_ip = str(ips[0])
+
+        clean_user = username.strip()
+        if clean_user:
+            if not _SSH_USER_RE.fullmatch(clean_user):
+                raise ValueError(f"Invalid SSH username: {username!r}")
+        else:
+            cfg = (
+                await self._request(
+                    "GET",
+                    f"/nodes/{quote(node, safe='')}/{kind}/{int(vmid)}/config",
+                    audit=True,
+                )
+                or {}
+            )
+            cfg_user = str(cfg.get("ciuser") or "").strip()
+            if cfg_user and _SSH_USER_RE.fullmatch(cfg_user):
+                clean_user = cfg_user
+            else:
+                clean_user = "root" if kind == "lxc" else "debian"
+
+        priv_path, _ = self._workshop.ensure_lab_ssh_key()
+        kh_file = self._lab_known_hosts_path()
+
+        runner = self._ssh_runner
+        if runner is None:
+            ssh_bin = shutil.which("ssh")
+            if not ssh_bin:
+                raise RuntimeError("OpenSSH client (`ssh`) is not available in neo-core.")
+            runner = self._default_ssh_runner
+        else:
+            ssh_bin = shutil.which("ssh") or "ssh"
+
+        argv = [
+            ssh_bin,
+            "-i",
+            str(priv_path),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"UserKnownHostsFile={kh_file}",
+            f"{clean_user}@{target_ip}",
+            "sh -s",
+        ]
+        bounded_timeout = float(
+            max(5, min(int(timeout_seconds or self._settings.pve_lab_ssh_timeout_seconds), 600))
+        )
+        rc, out_raw, err_raw = await runner(argv, clean_cmd.encode("utf-8"), bounded_timeout)
+
+        key_marker = str(priv_path)
+        out_clean = out_raw.replace(key_marker, "<lab-ssh-key>")
+        err_clean = err_raw.replace(key_marker, "<lab-ssh-key>")
+        truncated = len(out_clean) > _MAX_SSH_OUTPUT_CHARS or len(err_clean) > _MAX_SSH_OUTPUT_CHARS
+        return {
+            "ok": rc == 0,
+            "vmid": int(vmid),
+            "name": name,
+            "type": kind,
+            "host": target_ip,
+            "username": clean_user,
+            "returncode": rc,
+            "stdout": out_clean[:_MAX_SSH_OUTPUT_CHARS],
+            "stderr": err_clean[:_MAX_SSH_OUTPUT_CHARS],
+            "truncated": truncated,
+        }
+
+    async def import_from_lab_worker(
+        self,
+        *,
+        source_vmid: int,
+        url: str,
+        filename: str,
+        content_type: str,
+        storage: str = "local",
+        node: str = "",
+    ) -> dict[str, Any]:
+        """Pull an unpacked image/ISO from a confined neo-lab worker into Proxmox storage."""
+        _, worker_node, worker_name, worker_status = await self._require_confined_guest(
+            int(source_vmid)
+        )
+        if worker_status != "running":
+            raise RuntimeError(
+                f"Worker VMID {int(source_vmid)} ({worker_name}) must be running to serve imports."
+            )
+        ifaces = await self.get_guest_interfaces(int(source_vmid))
+        live_ips = set(ifaces.get("ipv4") or [])
+        parsed = urlparse(url.strip())
+        if parsed.scheme != "http" or not parsed.hostname or parsed.hostname not in live_ips:
+            raise PermissionError(
+                "Worker import URL must resolve directly to the running neo-lab worker IP."
+            )
+        clean_kind = content_type.strip().lower()
+        if clean_kind not in {"import", "iso"}:
+            raise ValueError(f"Unsupported Proxmox import content_type: {content_type!r}")
+        clean_file = filename.strip().rsplit("/", 1)[-1]
+        if not _TPL_FILE_RE.fullmatch(clean_file):
+            raise ValueError(f"Invalid target image filename: {filename!r}")
+        expected_exts = (".qcow2", ".raw", ".vmdk") if clean_kind == "import" else (".iso",)
+        if not clean_file.lower().endswith(expected_exts):
+            exts_str = " / ".join(expected_exts)
+            raise ValueError(f"Filename {clean_file!r} must end with {exts_str} for {clean_kind}.")
+        clean_storage = storage.strip() or "local"
+        if not _STORAGE_RE.fullmatch(clean_storage):
+            raise ValueError(f"Invalid Proxmox storage name: {storage!r}")
+        resources = await self._request("GET", "/cluster/resources") or []
+        target_node = self._pick_online_node(resources, explicit=node or worker_node)
+        upid = await self._request(
+            "POST",
+            f"/nodes/{quote(target_node, safe='')}/storage/{quote(clean_storage, safe='')}"
+            "/download-url",
+            data={
+                "content": clean_kind,
+                "url": url.strip(),
+                "filename": clean_file,
+            },
+        )
+        await self.wait_task(target_node, str(upid or ""), timeout_seconds=600.0)
+        return {
+            "ok": True,
+            "node": target_node,
+            "storage": clean_storage,
+            "content": clean_kind,
+            "filename": clean_file,
+            "volid": f"{clean_storage}:{clean_kind}/{clean_file}",
+        }

@@ -984,11 +984,12 @@ def create_app(
                     for segment in ready:
                         await _push_voice_segment(segment)
 
-            if wants_voice:
-                ack_task = asyncio.create_task(_ack_watchdog(), name="voice-ack-watchdog")
-
             try:
                 biometric = await _verify_turn_audio(Origin("web", req.session_id, device), req)
+                if biometric and biometric.attempted and not biometric.verified:
+                    voice.speaker_unverified = True
+                if wants_voice:
+                    ack_task = asyncio.create_task(_ack_watchdog(), name="voice-ack-watchdog")
                 reply = await container.agent.chat(
                     req.message,
                     session_id=req.session_id,

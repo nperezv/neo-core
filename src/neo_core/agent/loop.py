@@ -429,6 +429,8 @@ class NeoAgent:
         final_text = ""
         verified = RoutineReply(self._settings)
         proposal = None
+        if biometric and biometric.attempted and not biometric.verified:
+            voice.speaker_unverified = True
         # Do not let speculative numbers reach the speech synthesizer before tool results.
         hold_speech = bool(
             routine_turn
@@ -499,7 +501,14 @@ class NeoAgent:
                     untrusted_tainted=external_untrusted_read,
                 )
                 if authorized_batch is None:
-                    proposal = await self.approvals.propose(origin, protected)
+                    proposal = await self.approvals.propose(
+                        origin,
+                        protected,
+                        biometric=biometric,
+                        untrusted_tainted=external_untrusted_read,
+                    )
+                    if biometric and biometric.attempted and not biometric.verified:
+                        voice.opening = ""
                     final_text = proposal.message
                     hold_speech = True
                     break

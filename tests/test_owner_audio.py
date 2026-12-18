@@ -1164,3 +1164,168 @@ def test_biometric_turn_passes_real_tool_registry_protection_gate(tmp_path, monk
         assert done["biometric_verified"] is True
         assert "13200" in done["reply"]
         assert not gate.pending
+
+
+def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_style(
+    tmp_path, monkeypatch
+):
+    from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
+
+    root = tmp_path / "models"
+    (root / ES / "am").mkdir(parents=True)
+    (root / ES / "am" / "final.mdl").touch()
+    (root / SPEAKER_MODEL).touch()
+    cfg = Settings(
+        _env_file=None,
+        ha_token="",
+        llm_api_key="sk-ant-test",
+        user_name="Nelson Pérez",
+        workspace_root=str(tmp_path / "work"),
+        owner_voice_dir=str(tmp_path / "secrets"),
+        owner_audio_models=str(root),
+    )
+    app = create_app(cfg, store=InMemoryStore(), enable_background=False)
+    with TestClient(app) as client:
+        gate = app.state.container.agent.approvals
+        gate.audio.verifier.extract = lambda pcm, code: VOICE if pcm == PCM else OTHER
+        gate.audio.verifier.command = lambda pcm, prompt: (
+            VOICE if pcm.startswith(PCM[:2]) else OTHER,
+            prompt,
+        )
+        browser = Browser(client, gate)
+        browser.enroll()
+        gate.tools.execute = AsyncMock(return_value=('{"ok":true}', False))
+
+        turns = iter([])
+        monkeypatch.setattr(
+            app.state.container.router,
+            "complete_stream",
+            AsyncMock(side_effect=lambda *a, **kw: next(turns)),
+        )
+
+        def send_stream(message: str, owner_audio: str = "") -> dict:
+            payload = {"message": message, "speak_mode": "browser"}
+            if owner_audio:
+                payload["owner_audio"] = owner_audio
+            with client.stream("POST", "/v1/chat/stream", json=payload) as resp:
+                events = [
+                    json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
+                ]
+            return events[-1]
+
+        impostor_pcm = b"\x99\x99" + PCM[2:]
+        ask_calc = "hola Neo ejecuta cinco por cinco en el entorno aislado"
+        calc_call = ToolCall(
+            id="u1", name="sandbox_run", arguments={"command": 'python -c "print(5 * 5)"'}
+        )
+
+        # 1. Protected command spoken by unrecognized speaker gets JARVIS unauthorized denial.
+        turns = iter(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=[calc_call],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                )
+            ]
+        )
+        denied = send_stream(
+            ask_calc, _seal_command(browser.secret, "hud_main", ask_calc, impostor_pcm)
+        )
+        assert denied["biometric_verified"] is False
+        assert denied["biometric_fallback"]
+        assert denied["followup_id"] == ""
+        assert denied["reply"].startswith("Lo siento, no estás autorizado.")
+        assert (
+            "Necesito autorización de Nelson Pérez para calcular 5 por 5 en el entorno aislado."
+            in denied["reply"]
+        )
+        assert (
+            "voz verificada o desde el dispositivo de autorización configurado" in denied["reply"]
+        )
+        assert "señor" not in denied["reply"].lower()
+        assert "telegram" not in denied["reply"].lower()
+        assert len(gate.pending) == 1
+        assert gate.status(browser.origin)["waiting"] is True
+        assert not browser.send("inspect")["short_reply"]
+        gate.tools.execute.assert_not_called()
+
+        # 2. Repeated unverified attempt while pending still denies without calling caller señor.
+        impostor_pcm_2 = b"\x98\x98" + PCM[2:]
+        turns = iter(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=[calc_call],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                )
+            ]
+        )
+        repeat = send_stream(
+            ask_calc, _seal_command(browser.secret, "hud_main", ask_calc, impostor_pcm_2)
+        )
+        assert repeat["reply"].startswith("Lo siento, no estás autorizado.")
+        assert "Nelson Pérez" in repeat["reply"]
+        assert "señor" not in repeat["reply"].lower()
+        assert "telegram" not in repeat["reply"].lower()
+
+        # 3. Destructive command by unrecognized speaker also demands owner authorization.
+        client.portal.call(gate.reply, browser.origin, "cancelar")
+        ask_del = "Neo elimina el archivo de pruebas"
+        impostor_pcm_3 = b"\x97\x97" + PCM[2:]
+        turns = iter(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="u2",
+                            name="workspace_delete",
+                            arguments={"path": "tmp.txt"},
+                        )
+                    ],
+                    model="claude-sonnet-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                )
+            ]
+        )
+        denied_del = send_stream(
+            ask_del, _seal_command(browser.secret, "hud_main", ask_del, impostor_pcm_3)
+        )
+        assert denied_del["reply"].startswith("Lo siento, no estás autorizado.")
+        assert (
+            "Necesito autorización de Nelson Pérez para eliminar el archivo indicado."
+            in denied_del["reply"]
+        )
+        assert "señor" not in denied_del["reply"].lower()
+        assert "telegram" not in denied_del["reply"].lower()
+
+        # 4. Typed text turn without voice still asks the owner normally.
+        client.portal.call(gate.reply, browser.origin, "cancelar")
+        turns = iter(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=[calc_call],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                )
+            ]
+        )
+        typed = send_stream("Calcula 5 por 5 en el sandbox")
+        assert typed["reply"].startswith(
+            "Señor, ¿me autoriza a calcular 5 por 5 en el entorno aislado?"
+        )
+        assert typed["followup_id"]
+
+        # 5. Greeting ack watchdog avoids calling an unverified speaker "señor".
+        voice = app.state.container.agent.voice_turn("hola Neo calcula cinco por cinco", "browser")
+        voice.speaker_unverified = True
+        ack = voice.acknowledgement(None, "", "", delayed=True)
+        assert ack and "señor" not in ack.lower()

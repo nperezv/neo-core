@@ -107,6 +107,7 @@ class VoiceTurn:
     announced: bool = False
     attempted: bool = False
     finalized: bool = False
+    speaker_unverified: bool = False
 
     @property
     def speaker(self) -> bool:
@@ -185,7 +186,10 @@ class VoiceTurn:
             # Leave incongruous greetings and playful replies to the conversational model.
             if intent.greeting not in {"hola", words(salutation)}:
                 return ""
-            self.opening = f"{salutation}, {self.title}." if self.title else f"{salutation}."
+            if self.speaker_unverified:
+                self.opening = f"{salutation}."
+            else:
+                self.opening = f"{salutation}, {self.title}." if self.title else f"{salutation}."
             if self.opening == previous:
                 self.opening = ""
             return self.opening

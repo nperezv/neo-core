@@ -297,6 +297,30 @@ def _options(args: dict) -> str:
     return ", ".join(parts)
 
 
+def _action_phrase(p: Proposal, *, personal: bool = True, short_desc: str = "") -> str:
+    """Return a concise Spanish infinitive describing a proposal without leaking secrets."""
+    if short_desc:
+        return short_desc
+    if p.short_prompt:
+        return p.short_prompt
+    desc = {
+        "sandbox_run": "ejecutar la prueba en el entorno aislado",
+        "workspace_delete": "eliminar el archivo indicado",
+        "workspace_write": "modificar el archivo indicado",
+        "workspace_git": "realizar cambios en el repositorio",
+        "manage_routine": "modificar su rutina" if personal else "modificar la rutina",
+        "schedule_wake_up": "crear la alarma",
+        "create_agenda_item": (
+            "añadir el compromiso a su agenda" if personal else "añadir el compromiso a la agenda"
+        ),
+        "close_agenda_item": "cerrar ese elemento de la agenda",
+        "pve_lab_provision": "aprovisionar recursos en el laboratorio",
+        "pve_lab_lifecycle": "modificar máquinas del laboratorio",
+        "awx_manage": "ejecutar cambios en AWX",
+    }
+    return desc.get(p.tool, "realizar esta operación")
+
+
 class Approvals:
     """In-memory tickets: single worker, bounded lifetime and fail closed on restart."""
 
@@ -598,7 +622,57 @@ class Approvals:
             )
             return payload, err
 
-    async def propose(self, origin: Origin, calls: list[ToolCall]) -> Decision:
+    def _owner_name(self) -> str:
+        return (self.cfg.user_name or "").strip() or "el propietario"
+
+    def _biometric_fallback_decision(
+        self,
+        proposals: list[Proposal],
+        biometric: BiometricTurn,
+        *,
+        untrusted_tainted: bool = False,
+        include_followup: bool = True,
+        short_desc: str = "",
+    ) -> Decision:
+        p = proposals[0]
+        if not biometric.verified:
+            action = (
+                "ejecutar estas operaciones"
+                if len(proposals) > 1
+                else _action_phrase(p, personal=False, short_desc=short_desc)
+            )
+            return Decision(
+                f"Lo siento, no estás autorizado. Necesito autorización de {self._owner_name()} "
+                f"para {action}. Puede autorizarlo con su voz verificada o desde el dispositivo "
+                "de autorización configurado."
+            )
+        action = (
+            "ejecutar estas operaciones"
+            if len(proposals) > 1
+            else _action_phrase(p, personal=True, short_desc=short_desc)
+        )
+        followup = (
+            p.request_id if (include_followup and len(proposals) == 1 and p.short_prompt) else ""
+        )
+        requirement = (
+            "tras consultar contenido externo necesito su autorización expresa"
+            if untrusted_tainted
+            else "necesito su confirmación expresa"
+        )
+        return Decision(
+            f"Señor, {requirement} para {action}. Puede autorizarlo con su voz o desde el "
+            "dispositivo de autorización configurado.",
+            followup_id=followup,
+        )
+
+    async def propose(
+        self,
+        origin: Origin,
+        calls: list[ToolCall],
+        *,
+        biometric: BiometricTurn | None = None,
+        untrusted_tainted: bool = False,
+    ) -> Decision:
         self._expire()
         if origin.channel == "background":
             return Decision("La tarea requiere aprobación. Pídame el cambio directamente.")
@@ -606,10 +680,19 @@ class Approvals:
             return Decision("Ya estoy ejecutando la operación autorizada. No la repetiré.")
         existing = [p for p in self.pending.values() if p.origin == origin and p.owner]
         if existing:
+            if existing[0].challenge and biometric and biometric.attempted:
+                return self._biometric_fallback_decision(
+                    [existing[0]],
+                    biometric,
+                    untrusted_tainted=untrusted_tainted,
+                    include_followup=False,
+                )
             return self._waiting(existing[0])
         if len(calls) > 5 or len(self.pending) + len(calls) > 100:
             return Decision("Hay demasiados cambios pendientes. Pídame uno cada vez.")
         prepared = []
+        first_short_desc = ""
+        voice_unverified = bool(biometric and biometric.attempted and not biometric.verified)
         try:
             linked = self.linked_identity
             if (
@@ -652,7 +735,12 @@ class Approvals:
                     and self.audio.hud_linked
                     and (safe := simple_python(args))
                 ):
-                    args["command"], short_prompt = safe
+                    args["command"], parsed_short = safe
+                    if not first_short_desc:
+                        first_short_desc = parsed_short
+                    # Do not invite a casual short reply after speaker biometrics failed.
+                    if not voice_unverified:
+                        short_prompt = parsed_short
                 snap, label, kind = await self._resolve(origin, call.name, args)
                 prepared.append(
                     Proposal(
@@ -697,6 +785,13 @@ class Approvals:
                     self.pending.pop(p.key, None)
                     lines.append("No se pudo entregar la solicitud. Ese cambio sigue bloqueado.")
         if linked:
+            if biometric and biometric.attempted:
+                return self._biometric_fallback_decision(
+                    prepared,
+                    biometric,
+                    untrusted_tainted=untrusted_tainted,
+                    short_desc=first_short_desc,
+                )
             if prepared[0].short_prompt:
                 p = prepared[0]
                 return Decision(
@@ -715,14 +810,7 @@ class Approvals:
     @staticmethod
     def _waiting(p: Proposal) -> Decision:
         if p.challenge:
-            action = {
-                "sandbox_run": "ejecutar la prueba en el entorno aislado",
-                "workspace_delete": "eliminar el archivo indicado",
-                "manage_routine": "modificar su rutina",
-                "schedule_wake_up": "crear la alarma",
-                "create_agenda_item": "añadir el compromiso a su agenda",
-            }.get(p.tool, "realizar esta operación")
-            return Decision(f"Señor, ¿me autoriza a {action}?")
+            return Decision(f"Señor, ¿me autoriza a {_action_phrase(p, personal=True)}?")
         return Decision("Esa operación requiere el botón de aprobación de su Telegram privado.")
 
     @staticmethod

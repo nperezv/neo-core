@@ -1,6 +1,7 @@
 """Tests for Mark II Proxmox VE Lab Orchestrator (guards, cloning, snapshots, inventory)."""
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -77,8 +78,11 @@ class _FakePVEBackend:
         self.pool_members: dict[int, dict[str, Any]] = {}
         self.snapshots: dict[int, list[dict[str, Any]]] = {}
         self.vztmpl_items: list[dict[str, Any]] = []
+        self.iso_items: list[dict[str, Any]] = []
         self.import_items: list[dict[str, Any]] = []
         self.vm_configs: dict[int, dict[str, Any]] = {}
+        self.accepted_auth_headers: set[str] = {"PVEAPIToken=neo-lab@pve!lab=secret"}
+        self.auth_calls: list[tuple[str, str, str]] = []
         self.qemu_create_calls: list[dict[str, Any]] = []
         self.resize_calls: list[dict[str, Any]] = []
         self.config_calls: list[dict[str, Any]] = []
@@ -94,9 +98,11 @@ class _FakePVEBackend:
         return upid
 
     def handle(self, request: httpx.Request) -> httpx.Response:
-        assert request.headers.get("Authorization") == "PVEAPIToken=neo-lab@pve!lab=secret"
+        auth = request.headers.get("Authorization", "")
+        assert auth in self.accepted_auth_headers
         path = request.url.path
         method = request.method
+        self.auth_calls.append((method, path, auth))
 
         if method == "GET" and path == "/api2/json/cluster/resources":
             return httpx.Response(200, json={"data": self.resources})
@@ -104,9 +110,7 @@ class _FakePVEBackend:
         if method == "GET" and path == "/api2/json/pools/neo-lab":
             return httpx.Response(
                 200,
-                json={
-                    "data": {"poolid": "neo-lab", "members": list(self.pool_members.values())}
-                },
+                json={"data": {"poolid": "neo-lab", "members": list(self.pool_members.values())}},
             )
 
         if method == "GET" and "/tasks/" in path and path.endswith("/status"):
@@ -138,17 +142,51 @@ class _FakePVEBackend:
         if method == "PUT" and "/config" in path:
             body = dict(httpx.QueryParams(request.content.decode()))
             self.config_calls.append({"path": path, **body})
+            parts = path.strip("/").split("/")
+            if len(parts) >= 6 and parts[5].isdigit():
+                vmid = int(parts[5])
+                cfg = self.vm_configs.setdefault(vmid, {})
+                for key, val in body.items():
+                    if key in {"cores", "memory", "onboot"}:
+                        cfg[key] = int(val)
+                    else:
+                        cfg[key] = val
             return httpx.Response(200, json={"data": None})
 
         if method == "POST" and path.endswith("/status/start"):
             vmid = int(path.split("/")[6])
-            self.pool_members[vmid]["status"] = "running"
+            if vmid in self.pool_members:
+                self.pool_members[vmid]["status"] = "running"
+            for item in self.resources:
+                if item.get("vmid") == vmid:
+                    item["status"] = "running"
             return httpx.Response(200, json={"data": self._next_upid("start")})
 
         if method == "POST" and path.endswith("/status/stop"):
             vmid = int(path.split("/")[6])
-            self.pool_members[vmid]["status"] = "stopped"
+            if vmid in self.pool_members:
+                self.pool_members[vmid]["status"] = "stopped"
+            for item in self.resources:
+                if item.get("vmid") == vmid:
+                    item["status"] = "stopped"
             return httpx.Response(200, json={"data": self._next_upid("stop")})
+
+        if method == "GET" and path.endswith("/status/current"):
+            vmid = int(path.split("/")[6])
+            match = self.pool_members.get(vmid) or next(
+                (r for r in self.resources if r.get("vmid") == vmid), {}
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "vmid": vmid,
+                        "name": match.get("name", f"vm-{vmid}"),
+                        "status": match.get("status", "stopped"),
+                        "uptime": 12345,
+                    }
+                },
+            )
 
         if method == "GET" and path.endswith("/agent/network-get-interfaces"):
             vmid = int(path.split("/")[6])
@@ -198,6 +236,8 @@ class _FakePVEBackend:
             kind_filter = request.url.params.get("content")
             if kind_filter == "import":
                 return httpx.Response(200, json={"data": self.import_items})
+            if kind_filter == "iso":
+                return httpx.Response(200, json={"data": self.iso_items})
             return httpx.Response(200, json={"data": self.vztmpl_items})
 
         if method == "POST" and path == "/api2/json/nodes/pve01/storage/local/download-url":
@@ -233,6 +273,22 @@ class _FakePVEBackend:
         if method == "PUT" and path.endswith("/resize"):
             body = dict(httpx.QueryParams(request.content.decode()))
             self.resize_calls.append({"path": path, **body})
+            vmid = int(path.split("/")[6])
+            disk = body.get("disk", "")
+            size_arg = body.get("size", "")
+            if (
+                size_arg.startswith("+")
+                and size_arg.endswith("G")
+                and disk in self.vm_configs.get(vmid, {})
+            ):
+                delta = int(size_arg[1:-1])
+                cur_spec = str(self.vm_configs[vmid][disk])
+                updated = re.sub(
+                    r"size=(\d+)G",
+                    lambda m: f"size={int(m.group(1)) + delta}G",
+                    cur_spec,
+                )
+                self.vm_configs[vmid][disk] = updated
             return httpx.Response(200, json={"data": self._next_upid("resize")})
 
         if method == "GET" and path.endswith("/config"):
@@ -293,15 +349,22 @@ class _FakePVEBackend:
 
         if method == "GET" and path.endswith("/interfaces") and "/lxc/" in path:
             vmid = int(path.split("/")[6])
-            octet = 50 + (vmid - 9000)
+            octet = vmid if vmid < 250 else 50 + (vmid - 9000)
             return httpx.Response(
                 200,
                 json={"data": [{"name": "eth0", "inet": f"10.100.50.{octet}/24"}]},
             )
 
-        if method == "DELETE" and (
-            "/nodes/pve01/qemu/" in path or "/nodes/pve01/lxc/" in path
-        ):
+        if method == "DELETE" and "/snapshot/" in path:
+            parts = path.strip("/").split("/")
+            vmid = int(parts[5])
+            snap_name = parts[7]
+            self.snapshots[vmid] = [
+                s for s in self.snapshots.get(vmid, []) if s.get("name") != snap_name
+            ]
+            return httpx.Response(200, json={"data": self._next_upid("delsnap")})
+
+        if method == "DELETE" and ("/nodes/pve01/qemu/" in path or "/nodes/pve01/lxc/" in path):
             vmid = int(path.rsplit("/", 1)[-1])
             self.deleted_vmids.append(vmid)
             self.pool_members.pop(vmid, None)
@@ -602,7 +665,8 @@ async def test_resume_existing_lxc_inventory_after_dhcp(tmp_path: Path) -> None:
         out, error = await registry.execute(
             "pve_lab_provision",
             {"action": "export_inventory", "lab_name": "test-debian", "vmids": [9000]},
-            session_id="test", model_used="test",
+            session_id="test",
+            model_used="test",
         )
         assert not error and json.loads(out)["ready"]
         assert json.loads(out)["ssh_authentication"] == "not_checked"
@@ -788,3 +852,284 @@ async def test_cloud_init_vm_and_opnsense_ip_fallback(tmp_path: Path) -> None:
         clone_res = await orch.clone_template(900, "cloud-clone", wait_seconds=0)
         assert clone_res["ssh_key_source"] == "configured_ssh_public_key"
         assert any("%20" in c.get("sshkeys", "") for c in backend.config_calls)
+
+
+@pytest.mark.asyncio
+async def test_pve_lab_overview_cluster_guests_and_auditor_token(tmp_path: Path) -> None:
+    backend = _FakePVEBackend()
+    backend.accepted_auth_headers.add("PVEAPIToken=neo-audit@pve!audit=audit-secret")
+    backend.iso_items.append(
+        {"volid": "local:iso/debian-12.7.0-amd64-netinst.iso", "size": 650 * 1024 * 1024}
+    )
+    backend.vm_configs[106] = {
+        "rootfs": "local-lvm:vm-106-disk-0,size=32G",
+        "cores": 4,
+        "memory": 4096,
+        "onboot": 1,
+        "ostype": "debian",
+        "net0": "name=eth0,bridge=vmbr0,ip=dhcp",
+        "description": "NEO Core host",
+    }
+    backend.snapshots[106] = [
+        {"name": "pre-upgrade", "description": "before upgrade", "snaptime": 1700000000}
+    ]
+    backend.pool_members[9001] = {
+        "type": "qemu",
+        "vmid": 9001,
+        "name": "neo-lab-box1",
+        "node": "pve01",
+        "status": "running",
+    }
+    backend.resources.append(dict(backend.pool_members[9001]))
+
+    cfg = Settings(
+        _env_file=None,
+        llm_api_key="sk-ant-test",
+        ha_token="",
+        workspace_root=str(tmp_path),
+        pve_url="https://10.100.30.101:8006",
+        pve_token_id="neo-audit@pve!audit",
+        pve_token_secret="audit-secret",
+        pve_lab_token_id="neo-lab@pve!lab",
+        pve_lab_token_secret="secret",
+        pve_lab_pool="neo-lab",
+        pve_lab_vmid_min=9000,
+        pve_lab_vmid_max=9999,
+    )
+    protocols = ProtocolManager()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg, protocols, workshop=WorkspaceWorkshop(cfg), client=client, task_poll_interval=0.01
+        )
+        registry = ToolRegistry(cfg, InMemoryStore(), protocols, pve_lab=orch)
+
+        over_raw, err = await registry.execute(
+            "pve_lab_inspect", {"action": "overview"}, session_id="s1", model_used="test"
+        )
+        assert not err
+        over = json.loads(over_raw)
+        iso_volids = [item["volid"] for item in over["isos"]]
+        assert "local:iso/debian-12.7.0-amd64-netinst.iso" in iso_volids
+        assert "local:iso/debian-12.7.0-amd64-netinst.iso" not in [
+            item["volid"] for item in over["vztmpl"]
+        ]
+        by_id = {g["vmid"]: g for g in over["cluster_guests"]}
+        assert by_id[106]["scope"] == "production"
+        assert by_id[9001]["scope"] == "lab"
+        assert by_id[9050]["scope"] == "production"
+
+        filtered_raw, err = await registry.execute(
+            "pve_lab_inspect",
+            {
+                "action": "cluster_guests",
+                "scope": "production",
+                "status": "running",
+                "search": "neo01",
+            },
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        filtered = json.loads(filtered_raw)
+        assert [g["vmid"] for g in filtered["guests"]] == [106]
+
+        detail_raw, err = await registry.execute(
+            "pve_lab_inspect",
+            {"action": "guest_detail", "vmid": 106},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        detail = json.loads(detail_raw)
+        assert detail["vmid"] == 106
+        assert detail["type"] == "lxc"
+        assert detail["scope"] == "production"
+        assert detail["cores"] == 4
+        assert detail["memory_mb"] == 4096
+        assert detail["onboot"] is True
+        assert detail["disks"] == {"rootfs": "local-lvm:vm-106-disk-0,size=32G"}
+        assert detail["ipv4"] == ["10.100.50.106"]
+        assert [s["name"] for s in detail["snapshots"]] == ["pre-upgrade"]
+
+        snaps_raw, err = await registry.execute(
+            "pve_lab_inspect",
+            {"action": "snapshots", "vmid": 106},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(snaps_raw)["snapshots"][0]["name"] == "pre-upgrade"
+
+        assert (
+            "GET",
+            "/api2/json/cluster/resources",
+            "PVEAPIToken=neo-audit@pve!audit=audit-secret",
+        ) in backend.auth_calls
+        assert (
+            "GET",
+            "/api2/json/nodes/pve01/lxc/106/config",
+            "PVEAPIToken=neo-audit@pve!audit=audit-secret",
+        ) in backend.auth_calls
+        assert (
+            "GET",
+            "/api2/json/pools/neo-lab",
+            "PVEAPIToken=neo-lab@pve!lab=secret",
+        ) in backend.auth_calls
+
+
+@pytest.mark.asyncio
+async def test_pve_lab_lifecycle_resize_update_resources_delete_snapshot_and_managed_allowlist(
+    tmp_path: Path,
+) -> None:
+    backend = _FakePVEBackend()
+    backend.pool_members[9001] = {
+        "type": "qemu",
+        "vmid": 9001,
+        "name": "neo-lab-box1",
+        "node": "pve01",
+        "status": "running",
+        "template": 0,
+    }
+    backend.resources.append(dict(backend.pool_members[9001]))
+    backend.vm_configs[9001] = {
+        "scsi0": "local-lvm:vm-9001-disk-0,size=20G",
+        "cores": 2,
+        "memory": 2048,
+        "onboot": 0,
+    }
+    backend.vm_configs[106] = {
+        "rootfs": "local-lvm:vm-106-disk-0,size=32G",
+        "cores": 4,
+        "memory": 4096,
+        "onboot": 1,
+    }
+
+    cfg_default = _lab_settings(tmp_path)
+    assert cfg_default.managed_pve_vmid_set == set()
+    protocols = ProtocolManager()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend.handle)) as client:
+        orch = ProxmoxLabOrchestrator(
+            cfg_default,
+            protocols,
+            workshop=WorkspaceWorkshop(cfg_default),
+            client=client,
+            task_poll_interval=0.01,
+        )
+        registry = ToolRegistry(cfg_default, InMemoryStore(), protocols, pve_lab=orch)
+
+        # Without NEO_PVE_MANAGED_VMIDS, non-lab CT 106 cannot be resized or modified.
+        _, err = await registry.execute(
+            "pve_lab_lifecycle",
+            {"action": "resize_disk", "vmid": 106, "add_gb": 10, "confirmed": True},
+            session_id="s1",
+            model_used="test",
+        )
+        assert err
+
+        # Unconfirmed resize_disk / update_resources / delete_snapshot return confirmation gate.
+        for act_args in (
+            {"action": "resize_disk", "vmid": 9001, "add_gb": 10},
+            {"action": "update_resources", "vmid": 9001, "cores": 4},
+            {"action": "delete_snapshot", "vmid": 9001, "snap_name": "pre-patch"},
+        ):
+            raw, err = await registry.execute(
+                "pve_lab_lifecycle", act_args, session_id="s1", model_used="test"
+            )
+            assert not err and json.loads(raw)["requires_confirmation"] is True
+
+        # Bounds check & unknown disk validation.
+        with pytest.raises(ValueError, match="between 1 and 100"):
+            await orch.resize_disk(9001, 150, confirmed=True)
+        with pytest.raises(ValueError, match="not attached"):
+            await orch.resize_disk(9001, 5, disk="virtio0", confirmed=True)
+
+        # Resize lab VM auto-detects scsi0 and reads back updated size.
+        resized_raw, err = await registry.execute(
+            "pve_lab_lifecycle",
+            {"action": "resize_disk", "vmid": 9001, "add_gb": 10, "confirmed": True},
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        resized = json.loads(resized_raw)
+        assert resized["disk"] == "scsi0"
+        assert resized["previous_spec"].endswith("size=20G")
+        assert resized["new_spec"].endswith("size=30G")
+
+        # Update CPU / RAM / onboot / description on lab VM.
+        upd_raw, err = await registry.execute(
+            "pve_lab_lifecycle",
+            {
+                "action": "update_resources",
+                "vmid": 9001,
+                "cores": 4,
+                "memory_mb": 4096,
+                "onboot": True,
+                "description": "lab runner",
+                "confirmed": True,
+            },
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err
+        upd = json.loads(upd_raw)
+        assert upd["cores"] == 4
+        assert upd["memory_mb"] == 4096
+        assert upd["onboot"] is True
+
+        # Snapshot create + delete on lab VM.
+        await orch.create_snapshot(9001, "pre-patch", description="before patch")
+        assert any(s["name"] == "pre-patch" for s in backend.snapshots[9001])
+        del_raw, err = await registry.execute(
+            "pve_lab_lifecycle",
+            {
+                "action": "delete_snapshot",
+                "vmid": 9001,
+                "snap_name": "pre-patch",
+                "confirmed": True,
+            },
+            session_id="s1",
+            model_used="test",
+        )
+        assert not err and json.loads(del_raw)["deleted_snapshot"] == "pre-patch"
+        assert all(s["name"] != "pre-patch" for s in backend.snapshots[9001])
+
+        # Opt-in NEO_PVE_MANAGED_VMIDS=106 unlocks non-destructive lifecycle ops on CT 106,
+        # while destroy and convert_template remain permanently forbidden outside neo-lab.
+        cfg_optin = Settings(
+            _env_file=None,
+            llm_api_key="sk-ant-test",
+            ha_token="",
+            workspace_root=str(tmp_path),
+            pve_url="https://10.100.30.101:8006",
+            pve_lab_token_id="neo-lab@pve!lab",
+            pve_lab_token_secret="secret",
+            pve_lab_pool="neo-lab",
+            pve_lab_vmid_min=9000,
+            pve_lab_vmid_max=9999,
+            pve_managed_vmids="106, invalid, 50",
+        )
+        assert cfg_optin.managed_pve_vmid_set == {106}
+        orch_optin = ProxmoxLabOrchestrator(
+            cfg_optin,
+            protocols,
+            workshop=WorkspaceWorkshop(cfg_optin),
+            client=client,
+            task_poll_interval=0.01,
+        )
+        managed_only = await orch_optin.list_cluster_guests(scope="managed")
+        assert [g["vmid"] for g in managed_only["guests"]] == [106]
+        assert managed_only["guests"][0]["scope"] == "managed"
+        resized_ct = await orch_optin.resize_disk(106, 20, confirmed=True)
+        assert resized_ct["type"] == "lxc"
+        assert resized_ct["disk"] == "rootfs"
+        assert resized_ct["previous_spec"].endswith("size=32G")
+        assert resized_ct["new_spec"].endswith("size=52G")
+
+        await orch_optin.create_snapshot(106, "pre-resize")
+        del_ct = await orch_optin.delete_snapshot(106, "pre-resize", confirmed=True)
+        assert del_ct["deleted_snapshot"] == "pre-resize"
+
+        with pytest.raises(PermissionError, match="outside isolated lab range"):
+            await orch_optin.destroy_guest(106, confirmed=True)
+        with pytest.raises(PermissionError, match="outside isolated lab range"):
+            await orch_optin.convert_to_template(106, confirmed=True)

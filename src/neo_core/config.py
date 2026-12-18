@@ -31,6 +31,7 @@ def normalize_tts_pitch(value: str) -> str:
     """Normalize speech pitch into edge-tts format ('+NHz' / '-NHz')."""
     return _normalize_signed_unit(value, "Hz", "pitch")
 
+
 DEFAULT_LIGHT_TARGETS: dict[str, list[str]] = {
     "kitchen_1": ["light.kitchen_light_1"],
     "kitchen_2": ["light.kitchen_light_2"],
@@ -137,9 +138,7 @@ class Settings(BaseSettings):
     ha_url: str = "http://10.100.30.102"
     ha_token: str = ""
     ha_timeout_seconds: float = Field(default=10.0, ge=1.0, le=60.0)
-    light_targets: dict[str, list[str]] = Field(
-        default_factory=lambda: dict(DEFAULT_LIGHT_TARGETS)
-    )
+    light_targets: dict[str, list[str]] = Field(default_factory=lambda: dict(DEFAULT_LIGHT_TARGETS))
 
     # Weather (Open-Meteo)
     weather_city: str = "Madrid"
@@ -236,6 +235,7 @@ class Settings(BaseSettings):
     pve_lab_timeout_seconds: float = Field(default=20.0, ge=5.0, le=120.0)
     pve_lab_ssh_public_key: str = ""
     lab_secrets_dir: str = ""
+    pve_managed_vmids: str = ""
 
     # Optional OPNsense Read-Only DHCP/ARP Lookup (fallback IP discovery for Cloud-Init VMs)
     opnsense_url: str = ""
@@ -316,10 +316,7 @@ class Settings(BaseSettings):
         has_token = bool(token and "replace" not in token and "reemplazar" not in token)
         pwd = self.awx_password.strip().lower()
         has_basic = bool(
-            self.awx_username.strip()
-            and pwd
-            and "replace" not in pwd
-            and "reemplazar" not in pwd
+            self.awx_username.strip() and pwd and "replace" not in pwd and "reemplazar" not in pwd
         )
         return has_token or has_basic
 
@@ -362,6 +359,16 @@ class Settings(BaseSettings):
             and self.pve_lab_pool.strip()
             and self.pve_lab_vmid_min <= self.pve_lab_vmid_max
         )
+
+    @property
+    def managed_pve_vmid_set(self) -> set[int]:
+        """Parse comma-separated non-lab VMIDs opted into non-destructive management."""
+        result: set[int] = set()
+        for raw in self.pve_managed_vmids.split(","):
+            cleaned = raw.strip()
+            if cleaned.isdigit() and int(cleaned) >= 100:
+                result.add(int(cleaned))
+        return result
 
     @property
     def watched_ha_entities(self) -> list[str]:

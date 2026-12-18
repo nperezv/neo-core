@@ -25,6 +25,8 @@ _OSTEMPLATE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*:vztmpl/[a-zA-Z0-9._-]+
 _IMPORT_VOL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]*:import/[a-zA-Z0-9._-]+$")
 _TPL_FILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]+$")
 _MAC_RE = re.compile(r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})")
+_DISK_NAME_RE = re.compile(r"^(?:rootfs|scsi\d+|virtio\d+|sata\d+|ide\d+|efidisk\d+|mp\d+)$")
+_PRIMARY_QEMU_DISKS: tuple[str, ...] = ("scsi0", "virtio0", "sata0", "ide0")
 _POWER_ACTIONS: frozenset[str] = frozenset({"start", "shutdown", "stop", "reboot"})
 logger = logging.getLogger(__name__)
 
@@ -41,8 +43,7 @@ _CLOUD_IMAGE_CATALOG: dict[str, dict[str, str]] = {
     "debian13": {
         "label": "Debian 13 (Trixie GenericCloud)",
         "url": (
-            "https://cloud.debian.org/images/cloud/trixie/latest/"
-            "debian-13-genericcloud-amd64.qcow2"
+            "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2"
         ),
         "filename": "debian-13-genericcloud-amd64.qcow2",
         "ciuser": "debian",
@@ -115,9 +116,7 @@ def _extract_ipv4_list(raw_interfaces: Any, guest_kind: str) -> list[str]:
     ips: list[str] = []
     if guest_kind == "qemu":
         ifaces = (
-            raw_interfaces.get("result")
-            if isinstance(raw_interfaces, dict)
-            else raw_interfaces
+            raw_interfaces.get("result") if isinstance(raw_interfaces, dict) else raw_interfaces
         )
         if not isinstance(ifaces, list):
             return ips
@@ -178,8 +177,9 @@ class ProxmoxLabOrchestrator:
             task_poll_interval=self._poll_interval,
         )
 
-    def _base_api_url(self) -> str:
-        base = self._settings.effective_pve_lab_url.rstrip("/")
+    def _base_api_url(self, *, audit: bool = False) -> str:
+        raw = self._settings.pve_url.strip() if (audit and self._settings.pve_configured) else ""
+        base = (raw or self._settings.effective_pve_lab_url).rstrip("/")
         if not base:
             raise RuntimeError(
                 "Proxmox Lab URL is not configured (set NEO_PVE_URL or NEO_PVE_LAB_URL)."
@@ -188,7 +188,11 @@ class ProxmoxLabOrchestrator:
             return base
         return f"{base}/api2/json"
 
-    def _auth_headers(self) -> dict[str, str]:
+    def _auth_headers(self, *, audit: bool = False) -> dict[str, str]:
+        if audit and self._settings.pve_configured:
+            tid = self._settings.pve_token_id.strip()
+            sec = self._settings.pve_token_secret.strip()
+            return {"Authorization": f"PVEAPIToken={tid}={sec}"}
         if not self._settings.pve_lab_configured:
             raise RuntimeError(
                 "Proxmox Lab API token is not configured "
@@ -205,9 +209,11 @@ class ProxmoxLabOrchestrator:
         *,
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
+        audit: bool = False,
     ) -> Any:
-        url = f"{self._base_api_url()}/{path.lstrip('/')}"
-        headers = self._auth_headers()
+        use_audit = bool(audit and self._settings.pve_configured)
+        url = f"{self._base_api_url(audit=use_audit)}/{path.lstrip('/')}"
+        headers = self._auth_headers(audit=use_audit)
         if self._external_client is not None:
             resp = await self._external_client.request(
                 method, url, params=params, data=data, headers=headers
@@ -215,13 +221,60 @@ class ProxmoxLabOrchestrator:
             resp.raise_for_status()
             return (resp.json() or {}).get("data")
 
+        verify = (
+            self._settings.pve_verify_ssl
+            if use_audit
+            else self._settings.effective_pve_lab_verify_ssl
+        )
         async with httpx.AsyncClient(
-            verify=self._settings.effective_pve_lab_verify_ssl,
+            verify=verify,
             timeout=self._settings.pve_lab_timeout_seconds,
         ) as client:
             resp = await client.request(method, url, params=params, data=data, headers=headers)
             resp.raise_for_status()
             return (resp.json() or {}).get("data")
+
+    async def _find_cluster_guest(
+        self, vmid: int
+    ) -> tuple[str, str, str, str, str, dict[str, Any]]:
+        """Locate any QEMU/LXC guest across the Proxmox cluster using read-only audit scope."""
+        target_id = int(vmid)
+        resources = await self._request("GET", "/cluster/resources", audit=True) or []
+        for res in resources:
+            if res.get("type") not in {"qemu", "lxc"}:
+                continue
+            try:
+                rid = int(res.get("vmid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if rid != target_id:
+                continue
+            kind = str(res["type"])
+            node = str(res.get("node") or "")
+            if not node:
+                raise RuntimeError(f"Proxmox did not report node for VMID {target_id}.")
+            name = str(res.get("name") or f"vm-{target_id}")
+            status = str(res.get("status") or "unknown")
+            pool = str(res.get("pool") or "")
+            return kind, node, name, status, pool, res
+        raise LookupError(f"VMID {target_id} was not found in Proxmox cluster.")
+
+    async def _require_manageable_guest(
+        self, vmid: int, *, allow_managed: bool = False
+    ) -> tuple[str, str, str, str]:
+        """Verify guest is inside neo-lab, or opted into NEO_PVE_MANAGED_VMIDS."""
+        target_id = int(vmid)
+        if allow_managed and target_id in self._settings.managed_pve_vmid_set:
+            lo = self._settings.pve_lab_vmid_min
+            hi = self._settings.pve_lab_vmid_max
+            if not (lo <= target_id <= hi):
+                kind, node, name, status, _, entry = await self._find_cluster_guest(target_id)
+                if entry.get("template"):
+                    raise PermissionError(
+                        f"VMID {target_id} is marked as a Proxmox template; refusing modification."
+                    )
+                return kind, node, name, status
+        return await self._require_confined_guest(target_id)
 
     def _assert_vmid_in_range(self, vmid: int) -> int:
         val = int(vmid)
@@ -310,15 +363,55 @@ class ProxmoxLabOrchestrator:
                 raise TimeoutError(f"Proxmox task {upid} did not finish within {timeout_seconds}s.")
             await asyncio.sleep(self._poll_interval)
 
+    def _format_cluster_guest(
+        self,
+        res: dict[str, Any],
+        pool_members: dict[int, dict[str, Any]],
+    ) -> dict[str, Any]:
+        vmid = int(res["vmid"])
+        lo = self._settings.pve_lab_vmid_min
+        hi = self._settings.pve_lab_vmid_max
+        pool_name = str(res.get("pool") or "")
+        if vmid in pool_members and lo <= vmid <= hi:
+            scope = "lab"
+            if not pool_name:
+                pool_name = self._settings.pve_lab_pool
+        elif vmid in self._settings.managed_pve_vmid_set:
+            scope = "managed"
+        else:
+            scope = "production"
+        maxmem = float(res.get("maxmem") or 0.0)
+        used_mem = float(res.get("mem") or 0.0)
+        maxdisk = float(res.get("maxdisk") or 0.0)
+        used_disk = float(res.get("disk") or 0.0)
+        return {
+            "vmid": vmid,
+            "type": str(res.get("type") or ""),
+            "name": str(res.get("name") or f"vm-{vmid}"),
+            "node": str(res.get("node") or ""),
+            "pool": pool_name,
+            "status": str(res.get("status") or "unknown"),
+            "scope": scope,
+            "cpu_pct": round(float(res.get("cpu") or 0.0) * 100.0, 1),
+            "mem_used_gb": round(used_mem / (1024**3), 2) if maxmem else 0.0,
+            "mem_max_gb": round(maxmem / (1024**3), 2) if maxmem else 0.0,
+            "mem_used_pct": round((used_mem / maxmem) * 100.0, 1) if maxmem else 0.0,
+            "disk_used_gb": round(used_disk / (1024**3), 2) if maxdisk else 0.0,
+            "disk_max_gb": round(maxdisk / (1024**3), 2) if maxdisk else 0.0,
+            "disk_used_pct": round((used_disk / maxdisk) * 100.0, 1) if maxdisk else 0.0,
+            "uptime_seconds": int(res.get("uptime") or 0),
+        }
+
     async def inspect_overview(self) -> dict[str, Any]:
-        """List cluster nodes, storages, cloneable templates, and isolated lab guests."""
-        resources = await self._request("GET", "/cluster/resources") or []
+        """List cluster nodes, storages, templates, ISOs, cluster guests, and lab guests."""
+        resources = await self._request("GET", "/cluster/resources", audit=True) or []
         pool_members = await self._get_pool_members()
 
         nodes: list[dict[str, Any]] = []
         storages: list[dict[str, Any]] = []
         templates: list[dict[str, Any]] = []
         lab_guests: list[dict[str, Any]] = []
+        cluster_guests: list[dict[str, Any]] = []
 
         for res in resources:
             rtype = res.get("type")
@@ -357,6 +450,8 @@ class ProxmoxLabOrchestrator:
                         "node": res.get("node", ""),
                     }
                 )
+            elif rtype in {"qemu", "lxc"} and res.get("vmid") is not None:
+                cluster_guests.append(self._format_cluster_guest(res, pool_members))
 
         lo = self._settings.pve_lab_vmid_min
         hi = self._settings.pve_lab_vmid_max
@@ -374,6 +469,7 @@ class ProxmoxLabOrchestrator:
 
         vztmpl_list: list[dict[str, Any]] = []
         cloud_img_list: list[dict[str, Any]] = []
+        iso_list: list[dict[str, Any]] = []
         for st in storages:
             if st.get("status") != "available":
                 continue
@@ -382,7 +478,11 @@ class ProxmoxLabOrchestrator:
             if not st_node or not st_name:
                 continue
             supported = set(str(st.get("content", "")).split(","))
-            for kind_name, bucket in (("vztmpl", vztmpl_list), ("import", cloud_img_list)):
+            for kind_name, bucket in (
+                ("vztmpl", vztmpl_list),
+                ("import", cloud_img_list),
+                ("iso", iso_list),
+            ):
                 if kind_name not in supported:
                     continue
                 try:
@@ -393,6 +493,7 @@ class ProxmoxLabOrchestrator:
                             "GET",
                             f"/nodes/{node_q}/storage/{st_q}/content",
                             params={"content": kind_name},
+                            audit=True,
                         )
                         or []
                     )
@@ -417,12 +518,145 @@ class ProxmoxLabOrchestrator:
             "templates": sorted(templates, key=lambda t: t["vmid"]),
             "vztmpl": sorted(vztmpl_list, key=lambda item: str(item["volid"])),
             "cloud_images": sorted(cloud_img_list, key=lambda item: str(item["volid"])),
+            "isos": sorted(iso_list, key=lambda item: str(item["volid"])),
             "lab_guests": lab_guests,
+            "cluster_guests": sorted(cluster_guests, key=lambda g: g["vmid"]),
         }
 
-    def _choose_lab_vmid(
-        self, resources: list[dict[str, Any]], newid: int | None = None
-    ) -> int:
+    async def list_cluster_guests(
+        self,
+        *,
+        search: str = "",
+        status: str = "",
+        scope: str = "",
+    ) -> dict[str, Any]:
+        """List all QEMU/LXC guests across the cluster (100..9999) in read-only audit scope."""
+        resources = await self._request("GET", "/cluster/resources", audit=True) or []
+        pool_members = await self._get_pool_members()
+        term = search.strip().lower()
+        want_status = status.strip().lower()
+        want_scope = scope.strip().lower()
+        if want_scope in {"all", ""}:
+            want_scope = ""
+        guests: list[dict[str, Any]] = []
+        for res in resources:
+            if res.get("type") not in {"qemu", "lxc"} or res.get("template"):
+                continue
+            if res.get("vmid") is None:
+                continue
+            item = self._format_cluster_guest(res, pool_members)
+            if want_status and item["status"].lower() != want_status:
+                continue
+            if want_scope and item["scope"] != want_scope:
+                continue
+            if term and term not in item["name"].lower() and term != str(item["vmid"]):
+                continue
+            guests.append(item)
+        guests.sort(key=lambda g: g["vmid"])
+        return {
+            "ok": True,
+            "pool": self._settings.pve_lab_pool,
+            "vmid_range": f"{self._settings.pve_lab_vmid_min}..{self._settings.pve_lab_vmid_max}",
+            "count": len(guests),
+            "guests": guests,
+        }
+
+    async def get_guest_detail(self, vmid: int) -> dict[str, Any]:
+        """Inspect disks, hardware/compute resources, snapshots, and IPs of any cluster VM/LXC."""
+        kind, node, name, status, pool, entry = await self._find_cluster_guest(int(vmid))
+        pool_members = await self._get_pool_members()
+        formatted = self._format_cluster_guest(entry, pool_members)
+        node_q = quote(node, safe="")
+        try:
+            cur = (
+                await self._request(
+                    "GET",
+                    f"/nodes/{node_q}/{kind}/{int(vmid)}/status/current",
+                    audit=True,
+                )
+                or {}
+            )
+        except Exception:
+            cur = {}
+        try:
+            cfg = (
+                await self._request(
+                    "GET",
+                    f"/nodes/{node_q}/{kind}/{int(vmid)}/config",
+                    audit=True,
+                )
+                or {}
+            )
+        except Exception:
+            cfg = {}
+        try:
+            raw_snaps = (
+                await self._request(
+                    "GET",
+                    f"/nodes/{node_q}/{kind}/{int(vmid)}/snapshot",
+                    audit=True,
+                )
+                or []
+            )
+        except Exception:
+            raw_snaps = []
+
+        disks = {str(k): str(v) for k, v in sorted(cfg.items()) if _DISK_NAME_RE.fullmatch(str(k))}
+        networks = {
+            str(k): str(v) for k, v in sorted(cfg.items()) if re.fullmatch(r"net\d+", str(k))
+        }
+        snapshots = [
+            {
+                "name": s.get("name"),
+                "description": s.get("description", ""),
+                "snaptime": s.get("snaptime"),
+            }
+            for s in raw_snaps
+            if s.get("name") != "current"
+        ]
+        ipv4: list[str] = []
+        if (cur.get("status") or status) == "running":
+            iface_path = (
+                f"/nodes/{node_q}/qemu/{int(vmid)}/agent/network-get-interfaces"
+                if kind == "qemu"
+                else f"/nodes/{node_q}/lxc/{int(vmid)}/interfaces"
+            )
+            try:
+                ipv4 = _extract_ipv4_list(await self._request("GET", iface_path, audit=True), kind)
+            except Exception:
+                ipv4 = []
+
+        return {
+            "ok": True,
+            "vmid": int(vmid),
+            "name": str(cur.get("name") or name),
+            "type": kind,
+            "node": node,
+            "pool": formatted["pool"] or pool,
+            "scope": formatted["scope"],
+            "template": bool(entry.get("template") or cfg.get("template")),
+            "status": str(cur.get("status") or status),
+            "cores": cfg.get("cores"),
+            "sockets": cfg.get("sockets"),
+            "memory_mb": cfg.get("memory"),
+            "onboot": bool(cfg.get("onboot", 0)),
+            "ostype": cfg.get("ostype"),
+            "tags": cfg.get("tags", ""),
+            "description": str(cfg.get("description") or "")[:300],
+            "cpu_pct": formatted["cpu_pct"],
+            "mem_used_gb": formatted["mem_used_gb"],
+            "mem_max_gb": formatted["mem_max_gb"],
+            "disk_used_gb": formatted["disk_used_gb"],
+            "disk_max_gb": formatted["disk_max_gb"],
+            "disk_used_pct": formatted["disk_used_pct"],
+            "uptime_seconds": int(cur.get("uptime") or formatted["uptime_seconds"]),
+            "disks": disks,
+            "networks": networks,
+            "ipv4": ipv4,
+            "snapshots": snapshots,
+        }
+
+    def _choose_lab_vmid(self, resources: list[dict[str, Any]], newid: int | None = None) -> int:
         used_vmids = {int(r["vmid"]) for r in resources if r.get("vmid") is not None}
         lo = self._settings.pve_lab_vmid_min
         hi = self._settings.pve_lab_vmid_max
@@ -548,9 +782,7 @@ class ProxmoxLabOrchestrator:
         cleaned = raw_name.strip().rsplit("/", 1)[-1]
         if cleaned.endswith(".img"):
             cleaned = cleaned[:-4] + ".qcow2"
-        if not _TPL_FILE_RE.fullmatch(cleaned) or not cleaned.endswith(
-            (".qcow2", ".raw", ".vmdk")
-        ):
+        if not _TPL_FILE_RE.fullmatch(cleaned) or not cleaned.endswith((".qcow2", ".raw", ".vmdk")):
             raise ValueError(
                 f"Invalid Cloud-Init image filename {raw_name!r}; must end with .qcow2/.raw/.vmdk."
             )
@@ -818,10 +1050,10 @@ class ProxmoxLabOrchestrator:
         return res
 
     async def list_snapshots(self, vmid: int) -> dict[str, Any]:
-        """List snapshots on a confined lab guest."""
-        kind, node, name, _ = await self._require_confined_guest(vmid)
+        """List snapshots on a cluster guest using read-only audit access."""
+        kind, node, name, _, _, _ = await self._find_cluster_guest(int(vmid))
         raw = await self._request(
-            "GET", f"/nodes/{quote(node, safe='')}/{kind}/{int(vmid)}/snapshot"
+            "GET", f"/nodes/{quote(node, safe='')}/{kind}/{int(vmid)}/snapshot", audit=True
         )
         snaps = [
             {
@@ -958,9 +1190,7 @@ class ProxmoxLabOrchestrator:
             "ip_ready": runtime["ip_ready"],
         }
 
-    async def convert_to_template(
-        self, vmid: int, *, confirmed: bool = False
-    ) -> dict[str, Any]:
+    async def convert_to_template(self, vmid: int, *, confirmed: bool = False) -> dict[str, Any]:
         """Convert a confined neo-lab guest into a reusable Proxmox template."""
         if not confirmed:
             return {
@@ -988,11 +1218,11 @@ class ProxmoxLabOrchestrator:
         return {"ok": True, "template_vmid": int(vmid), "name": name, "type": kind, "node": node}
 
     async def power_action(self, vmid: int, action: str) -> dict[str, Any]:
-        """Run start, shutdown, stop, or reboot on a confined lab guest."""
+        """Run start, shutdown, stop, or reboot on a confined lab or opted-in guest."""
         act = action.strip().lower()
         if act not in _POWER_ACTIONS:
             raise ValueError(f"Unsupported power action {action!r}.")
-        kind, node, name, _ = await self._require_confined_guest(vmid)
+        kind, node, name, _ = await self._require_manageable_guest(vmid, allow_managed=True)
         upid = await self._request(
             "POST", f"/nodes/{quote(node, safe='')}/{kind}/{int(vmid)}/status/{act}"
         )
@@ -1007,13 +1237,13 @@ class ProxmoxLabOrchestrator:
         description: str = "",
         vmstate: bool = False,
     ) -> dict[str, Any]:
-        """Create a point-in-time snapshot on a confined lab guest."""
+        """Create a point-in-time snapshot on a confined lab or opted-in guest."""
         clean_snap = snap_name.strip()
         if not _SNAP_NAME_RE.fullmatch(clean_snap):
             raise ValueError(
                 "Snapshot name must start with a letter and use 2-40 [a-zA-Z0-9_-] characters."
             )
-        kind, node, name, _ = await self._require_confined_guest(vmid)
+        kind, node, name, _ = await self._require_manageable_guest(vmid, allow_managed=True)
         payload: dict[str, Any] = {"snapname": clean_snap}
         if description.strip():
             payload["description"] = description.strip()[:256]
@@ -1028,11 +1258,11 @@ class ProxmoxLabOrchestrator:
         return {"ok": True, "vmid": int(vmid), "name": name, "snapshot": clean_snap}
 
     async def rollback_snapshot(self, vmid: int, snap_name: str) -> dict[str, Any]:
-        """Roll back a confined lab guest to a named snapshot."""
+        """Roll back a confined lab or opted-in guest to a named snapshot."""
         clean_snap = snap_name.strip()
         if not _SNAP_NAME_RE.fullmatch(clean_snap):
             raise ValueError("Invalid snapshot name.")
-        kind, node, name, _ = await self._require_confined_guest(vmid)
+        kind, node, name, _ = await self._require_manageable_guest(vmid, allow_managed=True)
         upid = await self._request(
             "POST",
             f"/nodes/{quote(node, safe='')}/{kind}/{int(vmid)}/snapshot/"
@@ -1040,6 +1270,148 @@ class ProxmoxLabOrchestrator:
         )
         await self.wait_task(node, str(upid or ""))
         return {"ok": True, "vmid": int(vmid), "name": name, "rolled_back_to": clean_snap}
+
+    async def delete_snapshot(
+        self, vmid: int, snap_name: str, *, confirmed: bool = False
+    ) -> dict[str, Any]:
+        """Delete a named snapshot on a confined lab or opted-in guest."""
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "delete_snapshot",
+                "vmid": int(vmid),
+                "message": "Deleting a Proxmox snapshot requires explicit confirmed=true.",
+            }
+        clean_snap = snap_name.strip()
+        if not _SNAP_NAME_RE.fullmatch(clean_snap):
+            raise ValueError("Invalid snapshot name.")
+        kind, node, name, _ = await self._require_manageable_guest(vmid, allow_managed=True)
+        node_q = quote(node, safe="")
+        snap_q = quote(clean_snap, safe="")
+        upid = await self._request(
+            "DELETE",
+            f"/nodes/{node_q}/{kind}/{int(vmid)}/snapshot/{snap_q}",
+        )
+        if upid:
+            await self.wait_task(node, str(upid))
+        return {"ok": True, "vmid": int(vmid), "name": name, "deleted_snapshot": clean_snap}
+
+    async def resize_disk(
+        self,
+        vmid: int,
+        add_gb: int,
+        *,
+        disk: str = "",
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Grow a QEMU/LXC disk by +add_gb GiB (1..100, never shrinks) with config readback."""
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "resize_disk",
+                "vmid": int(vmid),
+                "message": "Enlarging a Proxmox disk requires explicit confirmed=true.",
+            }
+        add_val = int(add_gb)
+        if not 1 <= add_val <= 100:
+            raise ValueError("add_gb must be an integer between 1 and 100.")
+        kind, node, name, _ = await self._require_manageable_guest(vmid, allow_managed=True)
+        node_q = quote(node, safe="")
+        cfg = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config") or {}
+        if cfg.get("template"):
+            raise PermissionError(f"VMID {int(vmid)} is a template; refusing disk resize.")
+        clean_disk = disk.strip()
+        if clean_disk:
+            if not _DISK_NAME_RE.fullmatch(clean_disk):
+                raise ValueError(f"Unsupported Proxmox disk identifier: {disk!r}")
+            if clean_disk not in cfg:
+                raise ValueError(f"Disk {clean_disk!r} is not attached to VMID {int(vmid)}.")
+        elif kind == "lxc" and "rootfs" in cfg:
+            clean_disk = "rootfs"
+        else:
+            clean_disk = next((cand for cand in _PRIMARY_QEMU_DISKS if cand in cfg), "")
+            if not clean_disk:
+                raise ValueError(f"No primary disk found in config for VMID {int(vmid)}.")
+        previous_spec = str(cfg.get(clean_disk) or "")
+        upid = await self._request(
+            "PUT",
+            f"/nodes/{node_q}/{kind}/{int(vmid)}/resize",
+            data={"disk": clean_disk, "size": f"+{add_val}G"},
+        )
+        if isinstance(upid, str) and upid.startswith("UPID:"):
+            await self.wait_task(node, upid)
+        after = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config") or {}
+        return {
+            "ok": True,
+            "vmid": int(vmid),
+            "name": name,
+            "type": kind,
+            "disk": clean_disk,
+            "added_gb": add_val,
+            "previous_spec": previous_spec,
+            "new_spec": str(after.get(clean_disk) or previous_spec),
+        }
+
+    async def update_resources(
+        self,
+        vmid: int,
+        *,
+        cores: int | None = None,
+        memory_mb: int | None = None,
+        onboot: bool | None = None,
+        description: str | None = None,
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Update CPU cores, RAM, onboot flag, or description on a confined lab/opted-in guest."""
+        if not confirmed:
+            return {
+                "ok": False,
+                "requires_confirmation": True,
+                "action": "update_resources",
+                "vmid": int(vmid),
+                "message": "Modifying guest compute resources requires explicit confirmed=true.",
+            }
+        payload: dict[str, Any] = {}
+        if cores is not None:
+            c = int(cores)
+            if not 1 <= c <= 32:
+                raise ValueError("cores must be between 1 and 32.")
+            payload["cores"] = c
+        if memory_mb is not None:
+            m = int(memory_mb)
+            if not 128 <= m <= 131072:
+                raise ValueError("memory_mb must be between 128 and 131072.")
+            payload["memory"] = m
+        if onboot is not None:
+            payload["onboot"] = 1 if onboot else 0
+        if description is not None:
+            payload["description"] = description.strip()[:512]
+        if not payload:
+            raise ValueError(
+                "Provide at least one resource option "
+                "(`cores`, `memory_mb`, `onboot`, `description`)."
+            )
+        kind, node, name, _ = await self._require_manageable_guest(vmid, allow_managed=True)
+        node_q = quote(node, safe="")
+        upid = await self._request(
+            "PUT",
+            f"/nodes/{node_q}/{kind}/{int(vmid)}/config",
+            data=payload,
+        )
+        if isinstance(upid, str) and upid.startswith("UPID:"):
+            await self.wait_task(node, upid)
+        after = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config") or {}
+        return {
+            "ok": True,
+            "vmid": int(vmid),
+            "name": name,
+            "type": kind,
+            "cores": after.get("cores"),
+            "memory_mb": after.get("memory"),
+            "onboot": bool(after.get("onboot", 0)),
+        }
 
     def _destruction_authorized(self, confirmed: bool) -> dict[str, Any] | None:
         if confirmed or self._protocols.active_protocol == "clean_slate":
@@ -1096,14 +1468,10 @@ class ProxmoxLabOrchestrator:
 
         for vmid, member in sorted(members.items()):
             if member.get("template"):
-                skipped.append(
-                    {"vmid": vmid, "reason": "Protected Proxmox template"}
-                )
+                skipped.append({"vmid": vmid, "reason": "Protected Proxmox template"})
                 continue
             if vmid < lo or vmid > hi:
-                skipped.append(
-                    {"vmid": vmid, "reason": f"Outside allowed VMID range {lo}..{hi}"}
-                )
+                skipped.append({"vmid": vmid, "reason": f"Outside allowed VMID range {lo}..{hi}"})
                 continue
             res = await self.destroy_guest(vmid, confirmed=True)
             destroyed.append(res)
@@ -1116,8 +1484,12 @@ class ProxmoxLabOrchestrator:
         }
 
     async def export_ansible_inventory(
-        self, lab_name: str = "current", *, vmids: list[int] | None = None,
-        wait_seconds: float = 60, require_ready: bool = True,
+        self,
+        lab_name: str = "current",
+        *,
+        vmids: list[int] | None = None,
+        wait_seconds: float = 60,
+        require_ready: bool = True,
     ) -> dict[str, Any]:
         """Export selected guests once ready, or take an explicit pool-wide snapshot."""
         clean_lab = lab_name.strip().lower()
@@ -1168,8 +1540,14 @@ class ProxmoxLabOrchestrator:
                 break
             remaining = deadline - loop.time()
             if remaining <= 0:
-                return {"ok": False, "status": "pending", "pending": pending,
-                        "lab_name": clean_lab, "vmids": selected, "inventory_written": False}
+                return {
+                    "ok": False,
+                    "status": "pending",
+                    "pending": pending,
+                    "lab_name": clean_lab,
+                    "vmids": selected,
+                    "inventory_written": False,
+                }
             await asyncio.sleep(min(self._poll_interval, remaining))
 
         inv_doc = {"all": {"children": {"neo_lab": {"hosts": hosts}}}}
@@ -1190,9 +1568,7 @@ class ProxmoxLabOrchestrator:
             "hosts": hosts,
         }
 
-    def delete_ansible_inventory(
-        self, lab_name: str, *, confirmed: bool = False
-    ) -> dict[str, Any]:
+    def delete_ansible_inventory(self, lab_name: str, *, confirmed: bool = False) -> dict[str, Any]:
         """Remove a generated workspace ansible/labs/<lab_name>/ folder after confirmation."""
         clean_lab = lab_name.strip().lower()
         if not _SLUG_RE.fullmatch(clean_lab):
@@ -1434,9 +1810,7 @@ class ProxmoxLabOrchestrator:
             "ipconfig0": effective_ipcfg,
         }
 
-        pub_key, ssh_source = self._resolve_lab_ssh_key(
-            ssh_public_keys, auto_ssh_key=auto_ssh_key
-        )
+        pub_key, ssh_source = self._resolve_lab_ssh_key(ssh_public_keys, auto_ssh_key=auto_ssh_key)
         access_method = "none"
         if pub_key:
             payload["sshkeys"] = quote(pub_key, safe="")
@@ -1517,9 +1891,7 @@ class ProxmoxLabOrchestrator:
         created: list[dict[str, Any]] = []
         for idx, spec in enumerate(nodes, start=1):
             node_name = str(spec.get("name") or f"{lab_name}-{idx}")
-            guest_slug = (
-                node_name if node_name.startswith(lab_name) else f"{lab_name}-{node_name}"
-            )
+            guest_slug = node_name if node_name.startswith(lab_name) else f"{lab_name}-{node_name}"
             if spec.get("ostemplate"):
                 st_target = str(spec.get("storage", spec.get("rootfs_storage", "local-lvm")))
                 res = await self.create_lxc(
@@ -1585,6 +1957,8 @@ class ProxmoxLabOrchestrator:
             created.append(res)
 
         inv = await self.export_ansible_inventory(
-            lab_name, vmids=[guest["vmid"] for guest in created], require_ready=start,
+            lab_name,
+            vmids=[guest["vmid"] for guest in created],
+            require_ready=start,
         )
         return {"ok": inv["ok"], "lab_name": lab_name, "created": created, "inventory": inv}

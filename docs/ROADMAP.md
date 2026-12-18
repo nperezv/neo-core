@@ -57,11 +57,25 @@
 - [x] Vincular un [PC de autorización por voz](VOZ_PERSONAL.md) y devolver el resultado al panel de origen.
 - [x] Separar el [perfil central de voz](VOZ_PANEL.md) del navegador y verificar en local la continuidad de Assist al cambiar el HUD.
 - [x] Permitir una respuesta de voz tras una prueba simple de Python y mantener activa la vía de Android.
+- [x] **Checkpoint seguridad y voz familiar (`5468a38`):** biometría Turn-1 con `NVIDIA TitaNet-Large` + recorte acústico `_active_speech_pcm`, modelo de **3 anillos** (Anillo 0 abierto en casa para luces, modo fiesta, clima, web y cálculo/deberes sin sandbox; corte temprano en Turno 1 sin fugar contexto privado ni consultar Proxmox ante voces no verificadas; respuestas variadas con humor seco estilo JARVIS citando solo a «Nelson») y `is_destructive_tool` alineado al ciclo real de Proxmox.
 - [ ] Validar en casa la respuesta conversacional, el eco de Cast y la cancelación durante una pregunta.
 - [ ] Validar el alta con la voz del propietario, falsos rechazos y otras voces con dispositivos simulados.
 - [ ] Validar el botón del propietario en Telegram y la continuidad de las sesiones de Assist en casa.
 - [ ] Calibrar el satélite con adultos voluntarios, medir errores y probar televisión, eco e interrupciones.
 - [ ] Escuchar el resultado con Claude, la voz configurada y el altavoz de casa.
+
+---
+
+### Bloque A — Administración integral de Proxmox y laboratorio con red aislada *(en curso)*
+- [x] Visibilidad de clúster completo en solo lectura (Anillo 1 vía `PVEAuditor` / `pve_lab_inspect` `cluster_guests` y `guest_detail` para VMs/LXC `100–9999`, ISOs y configuración de discos).
+- [x] Ampliación de ciclo de vida Proxmox bajo autorización `owner`: ampliación de discos (`resize_disk`), ajuste de CPU/RAM/arranque (`update_resources`), borrado de instantáneas (`delete_snapshot`) y lista blanca opcional `NEO_PVE_MANAGED_VMIDS` para mantenimiento no destructivo fuera de `neo-lab`.
+- [ ] Ejecución remota SSH confinada al laboratorio + VM/LXC Linux Staging en VLAN aislada para descargas de Internet, descompresión `.7z` (Kali) e importación a Proxmox + plantilla Windows opcional para apps/impresión Windows.
+
+---
+
+### Bloque B — Taller de entregables, imágenes, impresión y hogar ampliado *(siguiente)*
+- [ ] Flujo de entregables por etapas: búsqueda de imágenes (`SearXNG`) + selección visual con Claude Vision + previsualización en HUD / envío por Telegram (`sendPhoto` / `sendDocument`) + generación de `PDF` en carpeta compartida de revisión + impresión bajo confirmación (`CUPS`/IPP o puente Windows).
+- [ ] Música en Anillo 0 con **YouTube Music** (vía **Music Assistant** en Home Assistant) y nuevas entidades de domótica (`climate` / TV).
 
 ---
 

@@ -513,6 +513,7 @@ def is_destructive_tool(name: str, args: dict) -> bool:
         "shutdown",
         "reboot",
         "rollback",
+        "delete_snapshot",
     }:
         return True
     if name == "pve_lab_provision" and action in {"delete_inventory"}:

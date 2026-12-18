@@ -332,6 +332,21 @@ def _action_phrase(p: Proposal, *, personal: bool = True, short_desc: str = "") 
         return short_desc
     if p.short_prompt:
         return p.short_prompt
+    if p.tool == "pve_lab_lifecycle":
+        try:
+            action = json.loads(p.arguments).get("action")
+        except Exception:
+            action = ""
+        lifecycle_desc = {
+            "resize_disk": "ampliar el disco de la máquina",
+            "update_resources": "ajustar los recursos de la máquina",
+            "delete_snapshot": "eliminar una instantánea",
+            "destroy": "eliminar la máquina del laboratorio",
+            "destroy_pool": "eliminar todas las máquinas del laboratorio",
+            "convert_template": "convertir la máquina en plantilla",
+        }
+        if action in lifecycle_desc:
+            return lifecycle_desc[action]
     desc = {
         "sandbox_run": "ejecutar la prueba en el entorno aislado",
         "workspace_delete": "eliminar el archivo indicado",

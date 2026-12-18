@@ -929,10 +929,11 @@ class ToolRegistry:
             ToolDefinition(
                 name="pve_lab_inspect",
                 description=(
-                    "Inspect isolated Proxmox VE lab status: cluster nodes, storages, templates, "
-                    "downloaded/catalog LXC OS appliances (vztmpl), official Cloud-Init images "
-                    "(`cloud_images`), lab guests, IPs (including OPNsense ARP/DHCP fallback), or "
-                    "snapshots."
+                    "Read-only Proxmox VE cluster & lab inspection: nodes, storages, ISOs, "
+                    "templates, ALL cluster guests (`overview` / `cluster_guests` / "
+                    "`guest_detail` across VMIDs 100..9999), LXC appliances (`appliances`), "
+                    "Cloud-Init catalog (`cloud_images`), guest interfaces/IPs (`interfaces`), "
+                    "or snapshots."
                 ),
                 input_schema={
                     "type": "object",
@@ -941,6 +942,8 @@ class ToolRegistry:
                             "type": "string",
                             "enum": [
                                 "overview",
+                                "cluster_guests",
+                                "guest_detail",
                                 "appliances",
                                 "cloud_images",
                                 "interfaces",
@@ -951,6 +954,11 @@ class ToolRegistry:
                         "vmid": {"type": "integer", "minimum": 100},
                         "node": {"type": "string"},
                         "search": {"type": "string"},
+                        "status": {"type": "string"},
+                        "scope": {
+                            "type": "string",
+                            "enum": ["all", "lab", "managed", "production"],
+                        },
                         "limit": {"type": "integer", "minimum": 1, "maximum": 60},
                     },
                     "required": ["action"],
@@ -1033,9 +1041,10 @@ class ToolRegistry:
             ToolDefinition(
                 name="pve_lab_lifecycle",
                 description=(
-                    "Manage power (start/shutdown/stop/reboot), snapshots/rollback, confirmed "
-                    "template conversion (`convert_template`), or confirmed destruction strictly "
-                    "for guests confined inside the neo-lab Proxmox pool."
+                    "Manage Proxmox guest power (start/shutdown/stop/reboot), snapshots/rollback/"
+                    "delete_snapshot, disk expansion (`resize_disk`), CPU/RAM updates "
+                    "(`update_resources`), confirmed template conversion (`convert_template`), or "
+                    "confirmed destruction confined inside the neo-lab pool."
                 ),
                 input_schema={
                     "type": "object",
@@ -1049,12 +1058,20 @@ class ToolRegistry:
                                 "reboot",
                                 "snapshot",
                                 "rollback",
+                                "delete_snapshot",
+                                "resize_disk",
+                                "update_resources",
                                 "convert_template",
                                 "destroy",
                                 "destroy_pool",
                             ],
                         },
                         "vmid": {"type": "integer", "minimum": 100},
+                        "disk": {"type": "string"},
+                        "add_gb": {"type": "integer", "minimum": 1, "maximum": 100},
+                        "cores": {"type": "integer", "minimum": 1, "maximum": 32},
+                        "memory_mb": {"type": "integer", "minimum": 128, "maximum": 131072},
+                        "onboot": {"type": "boolean"},
                         "snap_name": {"type": "string"},
                         "description": {"type": "string"},
                         "vmstate": {"type": "boolean"},
@@ -1940,6 +1957,14 @@ class ToolRegistry:
             act = args["action"]
             if act == "overview":
                 return await self._pve_lab.inspect_overview()
+            if act == "cluster_guests":
+                return await self._pve_lab.list_cluster_guests(
+                    search=args.get("search", ""),
+                    status=args.get("status", ""),
+                    scope=args.get("scope", ""),
+                )
+            if act == "guest_detail":
+                return await self._pve_lab.get_guest_detail(int(args["vmid"]))
             if act == "appliances":
                 return await self._pve_lab.list_appliances(
                     node=args.get("node", ""),
@@ -2072,6 +2097,28 @@ class ToolRegistry:
                 )
             if act == "rollback":
                 return await self._pve_lab.rollback_snapshot(int(args["vmid"]), args["snap_name"])
+            if act == "delete_snapshot":
+                return await self._pve_lab.delete_snapshot(
+                    int(args["vmid"]),
+                    args["snap_name"],
+                    confirmed=bool(args.get("confirmed", False)),
+                )
+            if act == "resize_disk":
+                return await self._pve_lab.resize_disk(
+                    int(args["vmid"]),
+                    int(args["add_gb"]),
+                    disk=args.get("disk", ""),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
+            if act == "update_resources":
+                return await self._pve_lab.update_resources(
+                    int(args["vmid"]),
+                    cores=args.get("cores"),
+                    memory_mb=args.get("memory_mb"),
+                    onboot=args.get("onboot"),
+                    description=args.get("description"),
+                    confirmed=bool(args.get("confirmed", False)),
+                )
             if act == "convert_template":
                 return await self._pve_lab.convert_to_template(
                     int(args["vmid"]), confirmed=bool(args.get("confirmed", False))

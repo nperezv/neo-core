@@ -11,12 +11,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 from neo_core.config import Settings
-from neo_core.core.approvals import Approvals, Origin, is_ring0_tool, model_tools, protection
+from neo_core.core.approvals import (
+    Approvals,
+    Origin,
+    Proposal,
+    _action_phrase,
+    is_ring0_tool,
+    model_tools,
+    protection,
+)
 from neo_core.core.protocols import ProtocolManager
 from neo_core.db.store import InMemoryStore
 from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
 from neo_core.main import create_app
 from neo_core.tools.registry import ToolRegistry
+from neo_core.voice.owner_audio import BiometricTurn
+from neo_core.voice.verifier import is_destructive_tool
 
 HUD = Origin("web", "room", "tab-1")
 WHEN = datetime(2032, 12, 13, 10, 30, tzinfo=ZoneInfo("Europe/Madrid"))
@@ -258,3 +268,36 @@ def test_browser_cookie_binds_followup_to_one_device():
             client.post("/v1/chat", json={"message": "sí", "session_id": "tg_71"}).status_code
             == 400
         )
+
+
+def test_pve_lifecycle_protection_destructive_flags_and_action_phrases():
+    for act in ("resize_disk", "update_resources", "delete_snapshot", "destroy"):
+        assert protection("pve_lab_lifecycle", {"action": act, "vmid": 9001}) == "owner"
+
+    assert is_destructive_tool("pve_lab_lifecycle", {"action": "delete_snapshot", "vmid": 9001})
+    assert is_destructive_tool("pve_lab_lifecycle", {"action": "destroy", "vmid": 9001})
+    assert not is_destructive_tool("pve_lab_lifecycle", {"action": "resize_disk", "vmid": 9001})
+
+    expected_phrases = {
+        "resize_disk": "ampliar el disco de la máquina",
+        "update_resources": "ajustar los recursos de la máquina",
+        "delete_snapshot": "eliminar una instantánea",
+    }
+    a = gate()
+    for act, phrase in expected_phrases.items():
+        proposal = Proposal(
+            "k",
+            HUD,
+            9e9,
+            "voice",
+            "pve_lab_lifecycle",
+            json.dumps({"action": act, "vmid": 106, "add_gb": 10}),
+            {},
+            "lbl",
+            "owner",
+        )
+        assert _action_phrase(proposal, personal=False) == phrase
+        decision = a._biometric_fallback_decision(
+            [proposal], BiometricTurn(attempted=True, verified=False, reason="mismatch")
+        )
+        assert phrase in decision.message

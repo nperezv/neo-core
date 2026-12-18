@@ -95,3 +95,20 @@ systemctl status neo-core
 Abre en tu navegador:
 * **Web HUD:** `http://<IP_DEL_CT>:8080/`
 * **Estado JSON:** `http://<IP_DEL_CT>:8080/v1/status`
+
+---
+
+## Ampliación de disco y mantenimiento de invitados fuera de `neo-lab` (opcional)
+
+Por seguridad, `neo-lab@pve` solo puede operar dentro del pool `neo-lab` (`9000..9999`). Si quieres permitir que NEO amplíe el disco o ajuste recursos de contenedores/VMs puntuales fuera del pool (por ejemplo CT `106`, `pmadinf-neo01`), ejecuta en el host Proxmox (`root@pve`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nperezv/neo-core/main/deploy/proxmox/enable-managed-guest-acl.sh -o /tmp/enable-managed-guest-acl.sh
+bash /tmp/enable-managed-guest-acl.sh 106
+```
+
+Esto crea roles mínimos sin `VM.Allocate` (el borrado y conversión a plantilla siguen bloqueados tanto en Proxmox como en NEO) y luego añade en `/opt/neo-core/.env` del CT `106`:
+
+```env
+NEO_PVE_MANAGED_VMIDS=106
+```

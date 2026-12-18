@@ -1319,7 +1319,10 @@ class ProxmoxLabOrchestrator:
             raise ValueError("add_gb must be an integer between 1 and 100.")
         kind, node, name, _ = await self._require_manageable_guest(vmid, allow_managed=True)
         node_q = quote(node, safe="")
-        cfg = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config") or {}
+        cfg = (
+            await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config", audit=True)
+            or {}
+        )
         if cfg.get("template"):
             raise PermissionError(f"VMID {int(vmid)} is a template; refusing disk resize.")
         clean_disk = disk.strip()
@@ -1342,7 +1345,10 @@ class ProxmoxLabOrchestrator:
         )
         if isinstance(upid, str) and upid.startswith("UPID:"):
             await self.wait_task(node, upid)
-        after = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config") or {}
+        after = (
+            await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config", audit=True)
+            or {}
+        )
         return {
             "ok": True,
             "vmid": int(vmid),
@@ -1402,7 +1408,10 @@ class ProxmoxLabOrchestrator:
         )
         if isinstance(upid, str) and upid.startswith("UPID:"):
             await self.wait_task(node, upid)
-        after = await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config") or {}
+        after = (
+            await self._request("GET", f"/nodes/{node_q}/{kind}/{int(vmid)}/config", audit=True)
+            or {}
+        )
         return {
             "ok": True,
             "vmid": int(vmid),

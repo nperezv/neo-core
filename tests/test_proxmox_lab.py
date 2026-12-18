@@ -1095,12 +1095,16 @@ async def test_pve_lab_lifecycle_resize_update_resources_delete_snapshot_and_man
 
         # Opt-in NEO_PVE_MANAGED_VMIDS=106 unlocks non-destructive lifecycle ops on CT 106,
         # while destroy and convert_template remain permanently forbidden outside neo-lab.
+        backend.accepted_auth_headers.add("PVEAPIToken=neo-audit@pve!audit=audit-secret")
+        backend.auth_calls.clear()
         cfg_optin = Settings(
             _env_file=None,
             llm_api_key="sk-ant-test",
             ha_token="",
             workspace_root=str(tmp_path),
             pve_url="https://10.100.30.101:8006",
+            pve_token_id="neo-audit@pve!audit",
+            pve_token_secret="audit-secret",
             pve_lab_token_id="neo-lab@pve!lab",
             pve_lab_token_secret="secret",
             pve_lab_pool="neo-lab",
@@ -1124,6 +1128,16 @@ async def test_pve_lab_lifecycle_resize_update_resources_delete_snapshot_and_man
         assert resized_ct["disk"] == "rootfs"
         assert resized_ct["previous_spec"].endswith("size=32G")
         assert resized_ct["new_spec"].endswith("size=52G")
+        assert (
+            "GET",
+            "/api2/json/nodes/pve01/lxc/106/config",
+            "PVEAPIToken=neo-audit@pve!audit=audit-secret",
+        ) in backend.auth_calls
+        assert (
+            "PUT",
+            "/api2/json/nodes/pve01/lxc/106/resize",
+            "PVEAPIToken=neo-lab@pve!lab=secret",
+        ) in backend.auth_calls
 
         await orch_optin.create_snapshot(106, "pre-resize")
         del_ct = await orch_optin.delete_snapshot(106, "pre-resize", confirmed=True)

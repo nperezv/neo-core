@@ -2224,6 +2224,8 @@ class ToolRegistry:
                 return await self._lab_missions.start_mission(
                     name=str(args.get("name") or "session"),
                     profile=str(args.get("profile") or "research"),
+                    command=str(args.get("command") or ""),
+                    timeout_seconds=int(args.get("timeout_seconds", 180)),
                 )
             if act == "exec_mission":
                 return await self._lab_missions.exec_mission(

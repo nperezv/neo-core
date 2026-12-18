@@ -228,6 +228,10 @@ def test_postgres_upgrade_and_lifecycle():
             assert len(await store.list_agenda_items()) == 1
             assert (await store.list_agenda_items())[0]["actions"] == {}
             await store.close_agenda_item(1, "completed")
+            r_imm = await store.enqueue_event("ha", "warning", "Light off", "immediate")
+            assert r_imm["delivery_status"] == "pending"
+            r_sil = await store.enqueue_event("ha", "info", "Recovered", "silent_log")
+            assert r_sil["delivery_status"] == "dismissed"
             await scenario(store)
         finally:
             await store.close()

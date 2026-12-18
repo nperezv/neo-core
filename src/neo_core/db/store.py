@@ -1344,6 +1344,15 @@ class PostgresStore:
         delivery_status: str,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        normalized_status = {
+            "pending": "pending",
+            "queued_for_morning": "queued_for_morning",
+            "delivered": "delivered",
+            "dismissed": "dismissed",
+            "immediate": "pending",
+            "digest": "queued_for_morning",
+            "silent_log": "dismissed",
+        }.get(str(delivery_status).strip().lower(), "pending")
         pool = self._require_pool()
         async with pool.connection() as conn:
             cur = await conn.execute(
@@ -1352,7 +1361,7 @@ class PostgresStore:
                 VALUES (%s, %s, %s, %s::jsonb, %s)
                 RETURNING id, source, severity, title, payload, delivery_status, occurred_at
                 """,
-                (source, severity, title, json.dumps(payload or {}), delivery_status),
+                (source, severity, title, json.dumps(payload or {}), normalized_status),
             )
             row = await cur.fetchone()
         return _normalize_row(row) if row else {}

@@ -19,7 +19,14 @@ from tests.test_proxmox_lab import _FakePVEBackend
 
 
 @pytest.mark.asyncio
-async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(tmp_path: Path) -> None:
+async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _fast_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr("neo_core.tools.lab_missions.asyncio.sleep", _fast_sleep)
+
     backend = _FakePVEBackend()
     backend.import_items.append(
         {"volid": "local:import/rocky-9-genericcloud-amd64.qcow2", "size": 300 * 1024 * 1024}
@@ -34,12 +41,20 @@ async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(tmp_path: 
     ssh_history: list[str] = []
     ssh_argvs: list[list[str]] = []
     running_containers: list[str] = []
+    probe_attempts = 0
     captcha_mode = False
 
     async def fake_ssh(argv: list[str], stdin_data: bytes, timeout: float) -> tuple[int, str, str]:
+        nonlocal probe_attempts
         script = stdin_data.decode("utf-8")
         ssh_history.append(script)
         ssh_argvs.append(argv)
+
+        if script == "true":
+            probe_attempts += 1
+            if probe_attempts == 1:
+                return 255, "", "ssh: connect to host 10.100.50.10 port 22: Connection refused"
+            return 0, "", ""
 
         if "WORKER_READY=1" in script:
             return 0, "WORKER_READY=1 IMAGES=neo-mission-base:latest\n", ""
@@ -147,22 +162,35 @@ async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(tmp_path: 
         )
         assert not err and json.loads(st0_raw)["worker_exists"] is False
 
-        # Starting first research mission auto-provisions the 40 GB / 2 GB worker VM on bridge/VLAN.
+        # Starting first research mission auto-provisions the 40 GB / 2 GB worker VM on bridge/VLAN
+        # and executes the initial command in a single tool call.
         m1_raw, err = await registry.execute(
             "lab_docker_mission",
-            {"action": "start_mission", "name": "investigacion pandas", "profile": "research"},
+            {
+                "action": "start_mission",
+                "name": "investigacion pandas",
+                "profile": "research",
+                "command": "uname -a",
+            },
             session_id="s1",
             model_used="test",
         )
         assert not err
         m1 = json.loads(m1_raw)
         assert m1["mission_id"].startswith("neo-mission-investigacion-pandas-")
+        assert "MISSION_EXEC_OK" in m1["stdout"]
+        assert probe_attempts >= 2
         assert backend.qemu_create_calls[0]["memory"] == "2048"
         assert backend.qemu_create_calls[0]["ciuser"] == "rocky"
         assert "bridge=vmbr1,tag=40" in backend.qemu_create_calls[0]["net0"]
         assert any(f"rocky@{m1['host']}" in argv for argv in ssh_argvs)
         assert any(
-            "docker-ce" in s and "p7zip-plugins" in s and "firewall-cmd" in s for s in ssh_history
+            "cloud-init status --wait" in s
+            and "pgrep -x dnf" in s
+            and "docker-ce" in s
+            and "p7zip-plugins" in s
+            and "firewall-cmd" in s
+            for s in ssh_history
         )
         assert any(":/work:z" in s for s in ssh_history)
 

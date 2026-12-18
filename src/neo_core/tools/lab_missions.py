@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -187,9 +188,11 @@ class LabMissionManager:
                 wait_seconds=60.0,
             )
             vmid = int(created["vmid"])
+            just_booted = True
         else:
             vmid = int(worker["vmid"])
-            if str(worker.get("status") or "") != "running":
+            just_booted = str(worker.get("status") or "") != "running"
+            if just_booted:
                 await self._pve_lab.power_action(vmid, "start")
                 await self._pve_lab._wait_guest_ready(vmid, wait_seconds=45.0)
         ifaces = await self._pve_lab.get_guest_interfaces(vmid)
@@ -198,12 +201,33 @@ class LabMissionManager:
             raise RuntimeError(
                 f"Worker VMID {vmid} is running but has not acquired an IPv4 address yet."
             )
+        if just_booted:
+            await self._wait_ssh_ready(vmid)
         return {
             "vmid": vmid,
             "name": self.worker_guest_name(),
             "host": str(ips[0]),
             "newly_created": worker is None,
         }
+
+    async def _wait_ssh_ready(self, vmid: int, *, attempts: int = 8) -> None:
+        """Retry brief SSH probes while first-boot Cloud-Init finishes sshd startup."""
+        for idx in range(attempts):
+            try:
+                probe = await self._pve_lab.ssh_exec(vmid, "true", timeout_seconds=12)
+                if probe["ok"]:
+                    return
+                err_low = f"{probe.get('stderr', '')} {probe.get('stdout', '')}".lower()
+                transient = any(
+                    tok in err_low
+                    for tok in ("refused", "timed out", "route", "banner", "reset", "255")
+                )
+                if not transient and probe["returncode"] != 255:
+                    return
+            except TimeoutError:
+                pass
+            if idx + 1 < attempts:
+                await asyncio.sleep(4.0)
 
     async def bootstrap_worker(self, *, install_browser: bool = False) -> dict[str, Any]:
         """Ensure the neo-lab Docker worker VM exists, is running, and has mission images ready."""
@@ -225,6 +249,17 @@ class LabMissionManager:
                 "if ! command -v docker >/dev/null 2>&1 "
                 "|| (! command -v 7z >/dev/null 2>&1 && ! command -v 7za >/dev/null 2>&1) "
                 "|| ! command -v qemu-img >/dev/null 2>&1; then",
+                "  if command -v cloud-init >/dev/null 2>&1; then",
+                "    timeout 180 cloud-init status --wait >/dev/null 2>&1 || true",
+                "  fi",
+                "  for _w in $(seq 1 36); do",
+                "    if ! pgrep -x dnf >/dev/null 2>&1 && ! pgrep -x yum >/dev/null 2>&1 "
+                "&& ! pgrep -x rpm >/dev/null 2>&1 "
+                "&& ! pgrep -x apt-get >/dev/null 2>&1 && ! pgrep -x dpkg >/dev/null 2>&1; then",
+                "      break",
+                "    fi",
+                "    sleep 5",
+                "  done",
                 "  if command -v dnf >/dev/null 2>&1; then",
                 "    sudo dnf install -y -q dnf-plugins-core epel-release",
                 "    if [ ! -f /etc/yum.repos.d/docker-ce.repo ]; then",
@@ -324,8 +359,15 @@ class LabMissionManager:
             "active_missions": missions,
         }
 
-    async def start_mission(self, name: str, *, profile: str = "research") -> dict[str, Any]:
-        """Start an isolated ephemeral Docker container inside the neo-lab worker VM."""
+    async def start_mission(
+        self,
+        name: str,
+        *,
+        profile: str = "research",
+        command: str = "",
+        timeout_seconds: int = 180,
+    ) -> dict[str, Any]:
+        """Start an isolated ephemeral Docker container, optionally running an initial command."""
         clean_profile = profile.strip().lower() or "research"
         if clean_profile not in _PROFILES:
             raise ValueError(f"Unsupported mission profile {profile!r}; use {sorted(_PROFILES)}.")
@@ -354,7 +396,7 @@ class LabMissionManager:
                 f"Could not launch ephemeral container {mission_id}: "
                 f"{(res['stderr'] or res['stdout']).strip()}"
             )
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "vmid": vmid,
             "host": boot["host"],
@@ -363,6 +405,14 @@ class LabMissionManager:
             "image": image,
             "work_dir": work_dir,
         }
+        if command.strip():
+            exec_res = await self.exec_mission(mission_id, command, timeout_seconds=timeout_seconds)
+            out["ok"] = exec_res["ok"]
+            out["returncode"] = exec_res["returncode"]
+            out["stdout"] = exec_res["stdout"]
+            out["stderr"] = exec_res["stderr"]
+            out["truncated"] = exec_res["truncated"]
+        return out
 
     async def exec_mission(
         self, mission_id: str, command: str, *, timeout_seconds: int = 180

@@ -57,7 +57,7 @@ async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(
             return 0, "", ""
 
         if "WORKER_READY=1" in script:
-            return 0, "WORKER_READY=1 IMAGES=neo-mission-base:latest\n", ""
+            return 0, "WORKER_READY=1 IMAGES=neo-mission-base:rocky9\n", ""
 
         if "docker run -d" in script:
             name = ""
@@ -70,7 +70,7 @@ async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(
             return 0, f"{name or 'cid'}\n", ""
 
         if "---DF---" in script:
-            rows = [f"{c}|Up 5 seconds|neo-mission-base:latest" for c in running_containers]
+            rows = [f"{c}|Up 5 seconds|neo-mission-base:rocky9" for c in running_containers]
             rows.extend(["---DF---", "31G"])
             return 0, "\n".join(rows) + "\n", ""
 
@@ -178,7 +178,11 @@ async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(
         assert not err
         m1 = json.loads(m1_raw)
         assert m1["mission_id"].startswith("neo-mission-investigacion-pandas-")
+        assert m1["image"] == "neo-mission-base:rocky9"
+        assert m1["worker_distro"] == "rocky9"
         assert "MISSION_EXEC_OK" in m1["stdout"]
+        rocky_b64 = base64.b64encode(b"FROM rockylinux").decode("ascii")
+        assert any(rocky_b64 in s for s in ssh_history)
         assert probe_attempts >= 2
         assert backend.qemu_create_calls[0]["memory"] == "2048"
         assert backend.qemu_create_calls[0]["ciuser"] == "rocky"

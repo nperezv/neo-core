@@ -18,9 +18,8 @@ _MISSION_ID_RE = re.compile(r"^neo-mission-[a-z0-9][a-z0-9-]{1,36}$")
 _URL_RE = re.compile(r"^https?://[^\s]+$")
 _TPL_FILE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]+$")
 _PROFILES = frozenset({"research", "download", "browser"})
-_BASE_IMAGE = "neo-mission-base:latest"
 
-_BASE_DOCKERFILE = """\
+_DEBIAN_DOCKERFILE = """\
 FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \\
     ca-certificates curl wget p7zip-full xz-utils unzip qemu-utils \\
@@ -28,6 +27,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \\
 RUN pip install --no-cache-dir httpx beautifulsoup4 pypdf
 WORKDIR /work
 """
+
+_ROCKY9_DOCKERFILE = """\
+FROM rockylinux:9
+RUN dnf install -y -q epel-release && \\
+    dnf install -y -q --allowerasing \\
+        python3.12 python3.12-pip p7zip p7zip-plugins qemu-img curl xz unzip tar && \\
+    ln -sf /usr/bin/python3.12 /usr/local/bin/python3 && \\
+    (command -v 7z >/dev/null 2>&1 || ln -sf /usr/bin/7za /usr/local/bin/7z) && \\
+    python3 -m pip install --no-cache-dir httpx beautifulsoup4 pypdf && \\
+    dnf clean all
+WORKDIR /work
+"""
+
+
+def _base_image_spec(distro: str) -> tuple[str, str]:
+    clean = distro.strip().lower()
+    if clean.startswith(("rocky", "alma", "rhel", "centos")):
+        return "neo-mission-base:rocky9", _ROCKY9_DOCKERFILE
+    return "neo-mission-base:debian12", _DEBIAN_DOCKERFILE
+
 
 _PLAYWRIGHT_DOWNLOAD_SCRIPT = """\
 import base64, json, os, pathlib, sys
@@ -233,7 +252,9 @@ class LabMissionManager:
         """Ensure the neo-lab Docker worker VM exists, is running, and has mission images ready."""
         vm = await self._ensure_worker_vm_running()
         vmid = int(vm["vmid"])
-        df_b64 = base64.b64encode(_BASE_DOCKERFILE.encode("utf-8")).decode("ascii")
+        worker_distro = self._settings.pve_lab_worker_distro.strip() or "rocky9"
+        base_image, base_dockerfile = _base_image_spec(worker_distro)
+        df_b64 = base64.b64encode(base_dockerfile.encode("utf-8")).decode("ascii")
         browser_img = shlex.quote(self._settings.pve_lab_worker_browser_image.strip())
         pull_browser_cmd = (
             f"sudo docker image inspect {browser_img} >/dev/null 2>&1 "
@@ -282,12 +303,12 @@ class LabMissionManager:
                 f"  sudo firewall-cmd --quiet --add-port={http_port}/tcp || true",
                 f"  sudo firewall-cmd --quiet --permanent --add-port={http_port}/tcp || true",
                 "fi",
-                f"if ! sudo docker image inspect {_BASE_IMAGE} >/dev/null 2>&1; then",
+                f"if ! sudo docker image inspect {base_image} >/dev/null 2>&1; then",
                 f"  echo {shlex.quote(df_b64)} | base64 -d > /var/tmp/neo-worker-build/Dockerfile",
-                f"  sudo docker build -q -t {_BASE_IMAGE} /var/tmp/neo-worker-build",
+                f"  sudo docker build -q -t {base_image} /var/tmp/neo-worker-build",
                 "fi",
                 pull_browser_cmd,
-                f"echo WORKER_READY=1 IMAGES={_BASE_IMAGE}",
+                f"echo WORKER_READY=1 IMAGES={base_image}",
             ]
         )
         ssh_res = await self._pve_lab.ssh_exec(vmid, setup_script, timeout_seconds=420)
@@ -300,8 +321,9 @@ class LabMissionManager:
             "ok": True,
             "vmid": vmid,
             "name": vm["name"],
+            "worker_distro": worker_distro,
             "host": vm["host"],
-            "base_image": _BASE_IMAGE,
+            "base_image": base_image,
             "browser_ready": install_browser,
             "stdout": ssh_res["stdout"].strip(),
         }
@@ -377,7 +399,8 @@ class LabMissionManager:
 
         slug = self._sanitize_slug(name)
         mission_id = f"neo-mission-{slug}-{secrets.token_hex(2)}"
-        image = self._settings.pve_lab_worker_browser_image.strip() if need_browser else _BASE_IMAGE
+        base_image = str(boot["base_image"])
+        image = self._settings.pve_lab_worker_browser_image.strip() if need_browser else base_image
         shm_flag = "--shm-size=512m " if need_browser else ""
         work_dir = f"/var/tmp/neo-missions/{mission_id}"
         cmd = "\n".join(
@@ -399,6 +422,8 @@ class LabMissionManager:
         out: dict[str, Any] = {
             "ok": True,
             "vmid": vmid,
+            "worker_name": boot["name"],
+            "worker_distro": boot["worker_distro"],
             "host": boot["host"],
             "mission_id": mission_id,
             "profile": clean_profile,

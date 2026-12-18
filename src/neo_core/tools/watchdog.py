@@ -307,8 +307,8 @@ async def check_home_assistant_health(
                 ProbeIssue(
                     key=f"ha:entity:{light.entity_id}",
                     source="home_assistant",
-                    severity=EventSeverity.WARNING,
-                    title=f"Entidad HA '{light.entity_id}' en estado {light.state}",
+                    severity=EventSeverity.INFO,
+                    title=f"Luz HA '{light.entity_id}' sin alimentación ({light.state})",
                     details={"entity_id": light.entity_id, "state": light.state},
                 )
             )

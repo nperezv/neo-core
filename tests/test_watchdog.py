@@ -184,6 +184,14 @@ async def test_watchdog_deduplicates_alerts_respects_quiet_hours_and_records_rec
         r3 = await wd.run_once(now=datetime(2026, 12, 9, 10, 0, tzinfo=tz))
         assert "ha:entity:media_player.mi_smart_speaker_lite1372" in r3["recovered"]
 
+        # 4. Physical wall-switched smart lights turning unavailable log silently (INFO),
+        #    NEVER triggering immediate speaker/Telegram notifications even during daytime.
+        states[2]["state"] = "unavailable"
+        immediate_alerts.clear()
+        r4 = await wd.run_once(now=datetime(2026, 12, 9, 12, 0, tzinfo=tz))
+        assert any("light.dicroico_1" in msg for msg in r4["new_alerts"])
+        assert immediate_alerts == []
+
 
 @pytest.mark.asyncio
 async def test_infra_endpoints_and_check_system_health_tool() -> None:

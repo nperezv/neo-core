@@ -1237,14 +1237,9 @@ def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_st
         assert denied["biometric_verified"] is False
         assert denied["biometric_fallback"]
         assert denied["followup_id"] == ""
-        assert denied["reply"].startswith("Lo siento, no estás autorizado.")
-        assert (
-            "Necesito autorización de Nelson Pérez para calcular 5 por 5 en el entorno aislado."
-            in denied["reply"]
-        )
-        assert (
-            "voz verificada o desde el dispositivo de autorización configurado" in denied["reply"]
-        )
+        assert "Nelson" in denied["reply"] and "Pérez" not in denied["reply"]
+        assert "calcular 5 por 5 en el entorno aislado" in denied["reply"]
+        assert "voz verificada" in denied["reply"] and "dispositivo" in denied["reply"]
         assert "señor" not in denied["reply"].lower()
         assert "telegram" not in denied["reply"].lower()
         assert len(gate.pending) == 1
@@ -1252,7 +1247,7 @@ def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_st
         assert not browser.send("inspect")["short_reply"]
         gate.tools.execute.assert_not_called()
 
-        # 2. Repeated unverified attempt while pending still denies without calling caller señor.
+        # 2. Repeated unverified attempt rotates phrasing and still denies without calling señor.
         impostor_pcm_2 = b"\x98\x98" + PCM[2:]
         turns = iter(
             [
@@ -1268,8 +1263,9 @@ def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_st
         repeat = send_stream(
             ask_calc, _seal_command(browser.secret, "hud_main", ask_calc, impostor_pcm_2)
         )
-        assert repeat["reply"].startswith("Lo siento, no estás autorizado.")
-        assert "Nelson Pérez" in repeat["reply"]
+        assert repeat["reply"] != denied["reply"]
+        assert "Nelson" in repeat["reply"] and "Pérez" not in repeat["reply"]
+        assert "voz verificada" in repeat["reply"] and "dispositivo" in repeat["reply"]
         assert "señor" not in repeat["reply"].lower()
         assert "telegram" not in repeat["reply"].lower()
 
@@ -1297,11 +1293,9 @@ def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_st
         denied_del = send_stream(
             ask_del, _seal_command(browser.secret, "hud_main", ask_del, impostor_pcm_3)
         )
-        assert denied_del["reply"].startswith("Lo siento, no estás autorizado.")
-        assert (
-            "Necesito autorización de Nelson Pérez para eliminar el archivo indicado."
-            in denied_del["reply"]
-        )
+        assert "Nelson" in denied_del["reply"] and "Pérez" not in denied_del["reply"]
+        assert "eliminar el archivo indicado" in denied_del["reply"]
+        assert "voz verificada" in denied_del["reply"] and "dispositivo" in denied_del["reply"]
         assert "señor" not in denied_del["reply"].lower()
         assert "telegram" not in denied_del["reply"].lower()
 
@@ -1460,7 +1454,10 @@ def test_ring0_gates_tools_and_redacts_private_context_for_unverified_voice(tmp_
         res_inspect = send_stream(
             ask_inspect, _seal_command(browser.secret, "hud_main", ask_inspect, impostor_pcm_2)
         )
-        assert res_inspect["reply"].startswith("Lo siento, no estás autorizado.")
+        assert "Nelson" in res_inspect["reply"] and "Pérez" not in res_inspect["reply"]
+        assert "voz verificada" in res_inspect["reply"] and "dispositivo" in res_inspect["reply"]
+        assert "señor" not in res_inspect["reply"].lower()
+        assert "telegram" not in res_inspect["reply"].lower()
         assert not gate.pending
         gate.tools.execute.assert_not_called()
 
@@ -1511,6 +1508,42 @@ def test_ring0_gates_tools_and_redacts_private_context_for_unverified_voice(tmp_
         owner_tools, owner_blob = seen_calls[-1]
         assert "pve_lab_inspect" in owner_tools and "sandbox_run" in owner_tools
         assert "Atlas" in owner_blob and "Clave secreta Atlas" in owner_blob
+
+        # 5. Verified owner voice executes VM deletion in one biometric turn.
+        gate.tools.execute.reset_mock()
+        turns = iter(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="vm1",
+                            name="pve_lab_lifecycle",
+                            arguments={"action": "destroy", "vmid": 9000},
+                        )
+                    ],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                ),
+                LLMResponse(
+                    text="La VM 9000 ha sido eliminada, señor.",
+                    tool_calls=[],
+                    model="claude-haiku-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                ),
+            ]
+        )
+        ask_destroy = "Neo elimina la vm 9000 soy yo Nelson"
+        vm_pcm = PCM[:2] + b"\x05" + PCM[3:]
+        res_destroy = send_stream(
+            ask_destroy, _seal_command(browser.secret, "hud_main", ask_destroy, vm_pcm)
+        )
+        assert res_destroy["biometric_verified"] is True
+        assert not gate.pending
+        gate.tools.execute.assert_awaited_once()
+        assert gate.tools.execute.await_args.args[1]["confirmed"] is True
 
 
 def test_is_destructive_tool_covers_real_proxmox_actions():

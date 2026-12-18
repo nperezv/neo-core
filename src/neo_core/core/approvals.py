@@ -63,6 +63,20 @@ _DIRECT = {
     "list_background_jobs",
 }
 _READ_ROUTINES = {"list", "preferences", "deliveries"}
+_JARVIS_UNAUTHORIZED_REPLIES = (
+    "Me temo que esa voz no figura como autorizada. Para {action} necesito la voz "
+    "verificada de {owner} o confirmación desde el dispositivo de autorización configurado.",
+    "Buen intento, aunque algo lejos de convencer al micrófono. Para {action} hace falta "
+    "la voz verificada de {owner} o el dispositivo autorizado.",
+    "Reconozco la iniciativa, pero no la biometría. Sin la voz verificada de {owner} o el "
+    "dispositivo de autorización, me temo que para {action} esa puerta sigue cerrada.",
+    "Lo siento, esa orden supera su nivel de acceso en la casa. Para {action} necesito "
+    "autorización de {owner} con su voz verificada o desde el dispositivo configurado.",
+    "Con luces o música sin problema, pero para {action} necesito a {owner} al habla con "
+    "voz verificada o confirmándolo en su dispositivo autorizado.",
+    "Acceso denegado, me temo. Para {action} tendrá que intervenir {owner} con su voz "
+    "verificada o mediante el dispositivo de autorización configurado.",
+)
 # Ring-0 household tools safe on unverified voice turns (home domotics, weather, web, speaker).
 _RING0_HOUSEHOLD_TOOLS: frozenset[str] = frozenset(
     {
@@ -355,6 +369,7 @@ class Approvals:
         self.audio = OwnerAudio(cfg)
         self.receipts: dict[Origin, tuple[float, str, Decision]] = {}
         self.running: set[Origin] = set()
+        self._last_unauthorized: str = ""
 
     @property
     def linked_identity(self) -> str | None:
@@ -641,15 +656,16 @@ class Approvals:
             return payload, err
 
     def _owner_name(self) -> str:
-        return (self.cfg.user_name or "").strip() or "el propietario"
+        parts = (self.cfg.user_name or "").strip().split()
+        return parts[0] if parts else "el propietario"
 
     def unauthorized_turn_message(self, action: str = "esa operación") -> str:
-        """Return the JARVIS unauthorized refusal naming the owner and approved channels."""
-        return (
-            f"Lo siento, no estás autorizado. Necesito autorización de {self._owner_name()} "
-            f"para {action}. Puede autorizarlo con su voz verificada o desde el dispositivo "
-            "de autorización configurado."
-        )
+        """Return a varied dry-humour JARVIS refusal naming only the owner's first name."""
+        owner = self._owner_name()
+        choices = [tpl for tpl in _JARVIS_UNAUTHORIZED_REPLIES if tpl != self._last_unauthorized]
+        picked = secrets.choice(choices or _JARVIS_UNAUTHORIZED_REPLIES)
+        self._last_unauthorized = picked
+        return picked.format(owner=owner, action=action)
 
     def _biometric_fallback_decision(
         self,

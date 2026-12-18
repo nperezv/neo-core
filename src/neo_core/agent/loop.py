@@ -420,6 +420,8 @@ class NeoAgent:
         if voice.guidance():
             live_ctx.extra_notes.append(voice.guidance())
         if speaker_unverified:
+            owner_first = self.approvals._owner_name()
+            sample_refusal = self.approvals.unauthorized_turn_message()
             live_ctx.extra_notes.append(
                 "SPEAKER IDENTITY: UNVERIFIED (Ring-0 household access ONLY). "
                 "Allowed without further verification: lighting (`control_lights`, "
@@ -432,8 +434,11 @@ class NeoAgent:
                 "sandbox execution, code/workspace files, protocols, routines/alarms/agenda, "
                 "memories, or private personal data. If the speaker asks for ANY operation or "
                 "inspection outside Ring-0, refuse immediately in the first turn—with NO tools "
-                "and NO confirmation question—using verbatim: "
-                f"«{self.approvals.unauthorized_turn_message()}»"
+                "and NO confirmation question—using calm J.A.R.V.I.S. style with subtle dry "
+                f"humour, calling the owner ONLY «{owner_first}» (never use surname), never "
+                "mentioning Telegram, and stating you need their verified voice or configured "
+                "authorization device (vary naturally every turn; style example: "
+                f"«{sample_refusal}»)"
             )
         live_block = build_live_context_block(
             self._settings, live_ctx, now=now, include_private=not speaker_unverified

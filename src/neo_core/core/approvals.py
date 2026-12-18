@@ -64,18 +64,16 @@ _DIRECT = {
 }
 _READ_ROUTINES = {"list", "preferences", "deliveries"}
 _JARVIS_UNAUTHORIZED_REPLIES = (
-    "Me temo que esa voz no figura como autorizada. Para {action} necesito la voz "
-    "verificada de {owner} o confirmación desde el dispositivo de autorización configurado.",
-    "Buen intento, aunque algo lejos de convencer al micrófono. Para {action} hace falta "
-    "la voz verificada de {owner} o el dispositivo autorizado.",
-    "Reconozco la iniciativa, pero no la biometría. Sin la voz verificada de {owner} o el "
-    "dispositivo de autorización, me temo que para {action} esa puerta sigue cerrada.",
-    "Lo siento, esa orden supera su nivel de acceso en la casa. Para {action} necesito "
-    "autorización de {owner} con su voz verificada o desde el dispositivo configurado.",
-    "Con luces o música sin problema, pero para {action} necesito a {owner} al habla con "
-    "voz verificada o confirmándolo en su dispositivo autorizado.",
-    "Acceso denegado, me temo. Para {action} tendrá que intervenir {owner} con su voz "
-    "verificada o mediante el dispositivo de autorización configurado.",
+    "Me temo que esa orden queda fuera de su nivel de acceso. Para {action} necesito "
+    "autorización de {owner}.",
+    "Buen intento, aunque los sensores no opinan lo mismo. Para {action} hace falta la "
+    "autorización de {owner}.",
+    "Con luces o música encantado, pero para {action} necesito que lo autorice {owner}.",
+    "Reconozco la iniciativa, pero esa puerta sigue cerrada. Para {action} necesito el "
+    "visto bueno de {owner}.",
+    "Lo siento, esa petición supera sus permisos en la casa. Para {action} hace falta que "
+    "{owner} dé el visto bueno.",
+    "Acceso denegado, me temo. Para {action} necesito antes la autorización de {owner}.",
 )
 # Ring-0 household tools safe on unverified voice turns (home domotics, weather, web, speaker).
 _RING0_HOUSEHOLD_TOOLS: frozenset[str] = frozenset(

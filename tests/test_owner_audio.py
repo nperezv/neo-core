@@ -1239,7 +1239,8 @@ def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_st
         assert denied["followup_id"] == ""
         assert "Nelson" in denied["reply"] and "Pérez" not in denied["reply"]
         assert "calcular 5 por 5 en el entorno aislado" in denied["reply"]
-        assert "voz verificada" in denied["reply"] and "dispositivo" in denied["reply"]
+        assert "voz verificada" not in denied["reply"].lower()
+        assert "dispositivo" not in denied["reply"].lower()
         assert "señor" not in denied["reply"].lower()
         assert "telegram" not in denied["reply"].lower()
         assert len(gate.pending) == 1
@@ -1265,7 +1266,8 @@ def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_st
         )
         assert repeat["reply"] != denied["reply"]
         assert "Nelson" in repeat["reply"] and "Pérez" not in repeat["reply"]
-        assert "voz verificada" in repeat["reply"] and "dispositivo" in repeat["reply"]
+        assert "voz verificada" not in repeat["reply"].lower()
+        assert "dispositivo" not in repeat["reply"].lower()
         assert "señor" not in repeat["reply"].lower()
         assert "telegram" not in repeat["reply"].lower()
 
@@ -1295,7 +1297,8 @@ def test_unverified_voice_denies_protected_and_destructive_commands_in_jarvis_st
         )
         assert "Nelson" in denied_del["reply"] and "Pérez" not in denied_del["reply"]
         assert "eliminar el archivo indicado" in denied_del["reply"]
-        assert "voz verificada" in denied_del["reply"] and "dispositivo" in denied_del["reply"]
+        assert "voz verificada" not in denied_del["reply"].lower()
+        assert "dispositivo" not in denied_del["reply"].lower()
         assert "señor" not in denied_del["reply"].lower()
         assert "telegram" not in denied_del["reply"].lower()
 
@@ -1400,8 +1403,8 @@ def test_ring0_gates_tools_and_redacts_private_context_for_unverified_voice(tmp_
             [
                 LLMResponse(
                     text=(
-                        "Lo siento, no estás autorizado. Necesito autorización de Nelson Pérez "
-                        "para esa operación."
+                        "Me temo que esa orden queda fuera de su acceso. "
+                        "Necesito que Nelson la autorice."
                     ),
                     tool_calls=[],
                     model="claude-haiku-5-5",
@@ -1414,7 +1417,7 @@ def test_ring0_gates_tools_and_redacts_private_context_for_unverified_voice(tmp_
         res_vm = send_stream(
             ask_vm, _seal_command(browser.secret, "hud_main", ask_vm, impostor_pcm)
         )
-        assert "no estás autorizado" in res_vm["reply"]
+        assert "Nelson" in res_vm["reply"] and "voz verificada" not in res_vm["reply"].lower()
         exposed_tools, prompt_blob = seen_calls[-1]
         assert set(exposed_tools) <= {
             "control_lights",
@@ -1455,7 +1458,8 @@ def test_ring0_gates_tools_and_redacts_private_context_for_unverified_voice(tmp_
             ask_inspect, _seal_command(browser.secret, "hud_main", ask_inspect, impostor_pcm_2)
         )
         assert "Nelson" in res_inspect["reply"] and "Pérez" not in res_inspect["reply"]
-        assert "voz verificada" in res_inspect["reply"] and "dispositivo" in res_inspect["reply"]
+        assert "voz verificada" not in res_inspect["reply"].lower()
+        assert "dispositivo" not in res_inspect["reply"].lower()
         assert "señor" not in res_inspect["reply"].lower()
         assert "telegram" not in res_inspect["reply"].lower()
         assert not gate.pending

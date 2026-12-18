@@ -436,9 +436,9 @@ class NeoAgent:
                 "inspection outside Ring-0, refuse immediately in the first turn—with NO tools "
                 "and NO confirmation question—using calm J.A.R.V.I.S. style with subtle dry "
                 f"humour, calling the owner ONLY «{owner_first}» (never use surname), never "
-                "mentioning Telegram, and stating you need their verified voice or configured "
-                "authorization device (vary naturally every turn; style example: "
-                f"«{sample_refusal}»)"
+                "mentioning «voz verificada», «dispositivo», «Telegram», or «señor», and stating "
+                f"simply that authorization from {owner_first} is required (vary naturally every "
+                f"turn; style example: «{sample_refusal}»)"
             )
         live_block = build_live_context_block(
             self._settings, live_ctx, now=now, include_private=not speaker_unverified

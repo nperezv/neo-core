@@ -453,7 +453,7 @@ class OwnerAudio:
         origin: Origin,
         *,
         pairing=False,
-        feedback: Callable[[str], Awaitable[str | None]] | None = None,
+        feedback: Callable[..., Awaitable[str | None]] | None = None,
     ) -> bytes:
         if not self.verifier.ready or not 30 <= len(packet) <= MAX_PACKET:
             raise ValueError("Audio unavailable")
@@ -496,15 +496,20 @@ class OwnerAudio:
                 method += " breve" if accept else " · cancelación"
             result = await gate.on_device(proposal.key, proposal.challenge, accept, method=method)
             out = {"settled": True, "message": result.message}
+            speak_mode = str(req.get("speak_mode") or "").strip().lower()
+            wants_browser = (req.get("speak") is True) or (speak_mode in {"browser", "both"})
+            wants_speaker = speak_mode in {"speaker", "both"}
             if (
                 feedback
                 and req["action"] in ("reply", "verify")
-                and req.get("speak") is True
+                and (wants_browser or wants_speaker)
                 and result.method == method
                 and result.executed == "sandbox_run"
             ):
                 out["audio_url"] = await feedback(
-                    result.spoken or "Revise el resultado de la prueba en el panel, señor."
+                    result.spoken or "Revise el resultado de la prueba en el panel, señor.",
+                    browser=wants_browser,
+                    speaker=wants_speaker,
                 )
         iv = secrets.token_bytes(12)
         return iv + cipher.encrypt(

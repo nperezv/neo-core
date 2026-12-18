@@ -680,12 +680,17 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
-    async def _sandbox_feedback(speech: str) -> str | None:
-        try:
-            return await container.broadcaster.render_clip_url(speech, wait=True)
-        except Exception:
-            logger.warning("Voice receipt unavailable. The written receipt remains available.")
-            return None
+    async def _sandbox_feedback(
+        speech: str, *, browser: bool = True, speaker: bool = False
+    ) -> str | None:
+        if speaker:
+            container.dispatch_house_speaker(speech)
+        if browser:
+            try:
+                return await container.broadcaster.render_clip_url(speech, wait=True)
+            except Exception:
+                logger.warning("Voice receipt unavailable. The written receipt remains available.")
+        return None
 
     async def _voice_exchange(request: Request, origin: Origin, pairing: bool = False) -> Response:
         if request.headers.get("content-type") != "application/octet-stream":

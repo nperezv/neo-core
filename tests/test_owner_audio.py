@@ -567,13 +567,21 @@ def test_spoken_feedback_only_announces_a_number_and_cannot_repeat_execution(bro
         "Prueba completada, señor.",
         "El resultado es 4, señor.",
     ]
-    # Strong-phrase verify also speaks the numeric sandbox receipt when requested.
+    # Strong-phrase verify in "both" mode speaks BOTH browser receipt clip and house speaker.
+    from unittest.mock import MagicMock
+
     render.side_effect = None
+    container = browser.client.app.state.container
+    cast_spy = MagicMock(wraps=container.dispatch_house_speaker)
+    container.dispatch_house_speaker = cast_spy
     gate.tools.execute.return_value = (json.dumps({"stdout": "13200", "exit_code": 0}), False)
     p = simple(browser)
-    verify_res = browser.send("verify", digest=p["digest"], pcm=encode(PCM), speak=True)
+    verify_res = browser.send(
+        "verify", digest=p["digest"], pcm=encode(PCM), speak=True, speak_mode="both"
+    )
     assert verify_res["settled"]
     assert verify_res["audio_url"] == "/v1/voice/clips/test.mp3"
+    cast_spy.assert_called_once_with("El resultado es 13200, señor.")
 
 
 def test_wrong_speaker_cannot_retry_brief_or_lose_strong_voice(browser):

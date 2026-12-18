@@ -780,12 +780,15 @@
       } else {
         const key=await keyStore();
         if (epoch!==generation || original!==proposal) return;
-        const speak=(brief && automatic===true) || ["browser","both"].includes(
-          document.getElementById("speak-select").value);
+        const rawMode = document.getElementById("speak-select")?.value || "none";
+        const speakMode = ["none", "browser", "speaker", "both"].includes(rawMode) ? rawMode : "none";
+        const wantsBrowser = (brief && automatic === true) || ["browser", "both"].includes(speakMode);
+        const wantsSpeaker = ["speaker", "both"].includes(speakMode);
+        const speak = wantsBrowser;
         const play=speak ? window.receiptPlayer?.() : null;
         submitted=true;
         const result=await exchange(key,{action:brief?"reply":"verify",digest:original.digest,
-          pcm:b64(pcm),speak});
+          pcm:b64(pcm),speak,speak_mode:wantsSpeaker?(wantsBrowser?"both":"speaker"):(wantsBrowser?"browser":"none")});
         if (result.audio_url && !document.hidden) play?.(result.audio_url);
         if (epoch===generation) {
           el("feedback").textContent="Comprobando el resultado de la operación…";

@@ -121,6 +121,7 @@ elif target_name and picked.name != target_name:
     shutil.move(str(picked), str(out_path))
     picked = out_path
 
+picked.chmod(0o644)
 content_kind = "iso" if picked.suffix.lower() == ".iso" else "import"
 result = {
     "ok": True,
@@ -172,9 +173,10 @@ class LabMissionManager:
     async def _ensure_worker_vm_running(self) -> dict[str, Any]:
         worker = await self._find_worker_guest()
         if worker is None:
+            distro = self._settings.pve_lab_worker_distro.strip() or "rocky9"
             created = await self._pve_lab.create_cloud_vm(
                 name=self._settings.pve_lab_worker_name or "docker-worker",
-                distro="debian12",
+                distro=distro,
                 disk_gb=self._settings.pve_lab_worker_disk_gb,
                 cores=2,
                 memory_mb=self._settings.pve_lab_worker_memory_mb,
@@ -215,18 +217,36 @@ class LabMissionManager:
             if install_browser
             else "true"
         )
+        http_port = int(self._settings.pve_lab_worker_http_port)
         setup_script = "\n".join(
             [
                 "set -e",
                 "mkdir -p /var/tmp/neo-missions /var/tmp/neo-worker-build",
-                "if ! command -v docker >/dev/null 2>&1 || ! command -v 7z >/dev/null 2>&1 "
+                "if ! command -v docker >/dev/null 2>&1 "
+                "|| (! command -v 7z >/dev/null 2>&1 && ! command -v 7za >/dev/null 2>&1) "
                 "|| ! command -v qemu-img >/dev/null 2>&1; then",
-                "  export DEBIAN_FRONTEND=noninteractive",
-                "  sudo apt-get update -qq",
-                "  sudo apt-get install -y -qq "
+                "  if command -v dnf >/dev/null 2>&1; then",
+                "    sudo dnf install -y -q dnf-plugins-core epel-release",
+                "    if [ ! -f /etc/yum.repos.d/docker-ce.repo ]; then",
+                "      sudo dnf config-manager --add-repo "
+                "https://download.docker.com/linux/rhel/docker-ce.repo >/dev/null",
+                "    fi",
+                "    sudo dnf install -y -q "
+                "docker-ce docker-ce-cli containerd.io p7zip p7zip-plugins "
+                "qemu-img curl python3 ca-certificates",
+                "  else",
+                "    export DEBIAN_FRONTEND=noninteractive",
+                "    sudo apt-get update -qq",
+                "    sudo apt-get install -y -qq "
                 "docker.io p7zip-full qemu-utils curl python3 ca-certificates",
+                "  fi",
                 "fi",
                 "sudo systemctl enable --now docker >/dev/null 2>&1 || sudo service docker start",
+                "if command -v firewall-cmd >/dev/null 2>&1 "
+                "&& sudo systemctl is-active --quiet firewalld; then",
+                f"  sudo firewall-cmd --quiet --add-port={http_port}/tcp || true",
+                f"  sudo firewall-cmd --quiet --permanent --add-port={http_port}/tcp || true",
+                "fi",
                 f"if ! sudo docker image inspect {_BASE_IMAGE} >/dev/null 2>&1; then",
                 f"  echo {shlex.quote(df_b64)} | base64 -d > /var/tmp/neo-worker-build/Dockerfile",
                 f"  sudo docker build -q -t {_BASE_IMAGE} /var/tmp/neo-worker-build",
@@ -325,7 +345,7 @@ class LabMissionManager:
                 f"sudo docker run -d --rm --name {shlex.quote(mission_id)} "
                 f"--memory 1024m --cpus 1.5 --pids-limit 256 "
                 f"--security-opt no-new-privileges {shm_flag}"
-                f"-v {shlex.quote(work_dir)}:/work -w /work {shlex.quote(image)} sleep 7200",
+                f"-v {shlex.quote(work_dir)}:/work:z -w /work {shlex.quote(image)} sleep 7200",
             ]
         )
         res = await self._pve_lab.ssh_exec(vmid, cmd, timeout_seconds=90)

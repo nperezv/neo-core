@@ -22,7 +22,7 @@ from tests.test_proxmox_lab import _FakePVEBackend
 async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(tmp_path: Path) -> None:
     backend = _FakePVEBackend()
     backend.import_items.append(
-        {"volid": "local:import/debian-12-genericcloud-amd64.qcow2", "size": 300 * 1024 * 1024}
+        {"volid": "local:import/rocky-9-genericcloud-amd64.qcow2", "size": 300 * 1024 * 1024}
     )
     secrets_dir = tmp_path / "secrets"
     secrets_dir.mkdir(parents=True)
@@ -32,12 +32,14 @@ async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(tmp_path: 
     )
 
     ssh_history: list[str] = []
+    ssh_argvs: list[list[str]] = []
     running_containers: list[str] = []
     captcha_mode = False
 
     async def fake_ssh(argv: list[str], stdin_data: bytes, timeout: float) -> tuple[int, str, str]:
         script = stdin_data.decode("utf-8")
         ssh_history.append(script)
+        ssh_argvs.append(argv)
 
         if "WORKER_READY=1" in script:
             return 0, "WORKER_READY=1 IMAGES=neo-mission-base:latest\n", ""
@@ -156,7 +158,13 @@ async def test_lab_docker_mission_lifecycle_kali_7z_and_captcha_abort(tmp_path: 
         m1 = json.loads(m1_raw)
         assert m1["mission_id"].startswith("neo-mission-investigacion-pandas-")
         assert backend.qemu_create_calls[0]["memory"] == "2048"
+        assert backend.qemu_create_calls[0]["ciuser"] == "rocky"
         assert "bridge=vmbr1,tag=40" in backend.qemu_create_calls[0]["net0"]
+        assert any(f"rocky@{m1['host']}" in argv for argv in ssh_argvs)
+        assert any(
+            "docker-ce" in s and "p7zip-plugins" in s and "firewall-cmd" in s for s in ssh_history
+        )
+        assert any(":/work:z" in s for s in ssh_history)
 
         # Running a task inside the active mission works; invalid mission IDs are rejected.
         ex_raw, err = await registry.execute(

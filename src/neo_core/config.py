@@ -239,6 +239,7 @@ class Settings(BaseSettings):
     pve_lab_bridge: str = "vmbr0"
     pve_lab_vlan_tag: int | None = Field(default=None, ge=1, le=4094)
     pve_lab_worker_name: str = "docker-worker"
+    pve_lab_worker_distro: str = "rocky9"
     pve_lab_worker_memory_mb: int = Field(default=2048, ge=512, le=16384)
     pve_lab_worker_disk_gb: int = Field(default=40, ge=16, le=200)
     pve_lab_worker_http_port: int = Field(default=8877, ge=1024, le=65535)

@@ -575,8 +575,6 @@ class Approvals:
         args: dict,
         snap: dict,
         label: str,
-        *,
-        readings=None,
     ) -> tuple[str, bool]:
         """Execute one biometric-authorized call through the server's commit lock."""
         async with self._commit:
@@ -588,7 +586,6 @@ class Approvals:
                     session_id=origin.session,
                     model_used="biometric-voice",
                     expected=snap,
-                    readings=readings,
                 )
             finally:
                 self.running.discard(origin)

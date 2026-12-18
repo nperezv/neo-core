@@ -554,7 +554,6 @@ class NeoAgent:
                             b_args,
                             b_snap,
                             b_label,
-                            readings=readings,
                         )
                     else:
                         output, is_err = await self._tools.execute(

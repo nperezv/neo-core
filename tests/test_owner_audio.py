@@ -1088,3 +1088,79 @@ def test_single_turn_biometric_executes_protected_tool_and_falls_back_cleanly(br
     assert del_events[-1]["biometric_verified"] is True
     assert del_events[-1]["reply"].startswith("Archivo eliminado, señor.")
     assert not gate.pending
+
+
+def test_biometric_turn_passes_real_tool_registry_protection_gate(tmp_path, monkeypatch):
+    from neo_core.llm.router import LLMResponse, TokenUsage, ToolCall
+
+    root = tmp_path / "models"
+    (root / ES / "am").mkdir(parents=True)
+    (root / ES / "am" / "final.mdl").touch()
+    (root / SPEAKER_MODEL).touch()
+    cfg = Settings(
+        _env_file=None,
+        ha_token="",
+        llm_api_key="sk-ant-test",
+        workspace_root=str(tmp_path / "work"),
+        owner_voice_dir=str(tmp_path / "secrets"),
+        owner_audio_models=str(root),
+    )
+    app = create_app(cfg, store=InMemoryStore(), enable_background=False)
+    with TestClient(app) as client:
+        gate = app.state.container.agent.approvals
+        gate.audio.verifier.extract = lambda pcm, code: VOICE if pcm == PCM else OTHER
+        gate.audio.verifier.command = lambda pcm, prompt: (VOICE, prompt)
+        browser = Browser(client, gate)
+        browser.enroll()
+
+        async def fake_dispatch(name, args, session_id, project, **kwargs):
+            assert name == "sandbox_run"
+            assert args["confirmed"] is True
+            assert kwargs.get("readings") is None
+            return {"ok": True, "exit_code": 0, "stdout": "13200\n"}
+
+        monkeypatch.setattr(gate.tools, "_dispatch", fake_dispatch)
+        turns = iter(
+            [
+                LLMResponse(
+                    text="",
+                    tool_calls=[
+                        ToolCall(
+                            id="s1",
+                            name="sandbox_run",
+                            arguments={"command": "python3 -c 'print(275 * 48)'"},
+                        )
+                    ],
+                    model="claude-sonnet-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                ),
+                LLMResponse(
+                    text="El resultado es 13200, señor.",
+                    tool_calls=[],
+                    model="claude-sonnet-5-5",
+                    provider="anthropic",
+                    usage=TokenUsage(),
+                ),
+            ]
+        )
+
+        async def fake_stream(messages, **kwargs):
+            return next(turns)
+
+        monkeypatch.setattr(app.state.container.router, "complete_stream", fake_stream)
+        prompt = "Neo ejecuta en el entorno aislado una prueba de Python que imprima 275 por 48"
+        packet_b64 = _seal_command(browser.secret, "hud_main", prompt, b"\x05" + PCM[1:])
+        with client.stream(
+            "POST",
+            "/v1/chat/stream",
+            json={"message": prompt, "speak_mode": "browser", "owner_audio": packet_b64},
+        ) as resp:
+            events = [
+                json.loads(line[6:]) for line in resp.iter_lines() if line.startswith("data: ")
+            ]
+        done = events[-1]
+        assert done["type"] == "done"
+        assert done["biometric_verified"] is True
+        assert "13200" in done["reply"]
+        assert not gate.pending
